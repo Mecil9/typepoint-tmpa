@@ -1,0 +1,779 @@
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { snapshotAt } from '../src/core/derive.js';
+import type { ChatAttachment, InboxSource, Language } from '../src/types.js';
+import { HaloCoreCanvas } from './canvas/HaloCoreCanvas.js';
+import { CommandChat } from './components/CommandChat.js';
+import { DiagramsView } from './components/DiagramsView.js';
+import { DossierDrawer, type DossierEntity } from './components/DossierDrawer.js';
+import { GitGraphView } from './components/GitGraphView.js';
+import { IssuesView } from './components/IssuesView.js';
+import { KnowledgeView } from './components/KnowledgeView.js';
+import { MissionView, type HubSubView } from './components/MissionView.js';
+import { NodePlanView } from './components/NodePlanView.js';
+import { PagesView } from './components/PagesView.js';
+import { PlanMatrixView } from './components/PlanMatrixView.js';
+import { ReplayBar } from './components/ReplayBar.js';
+import { ReportsView } from './components/ReportsView.js';
+import { TopBar, type ActiveTab, type TopBarFxConfig } from './components/TopBar.js';
+import { TmpaApiClient } from './lib/api.js';
+import type { DashboardPayload } from './lib/demoClient.js';
+import { localizeDemoPayload } from './lib/demoI18n.js';
+import { uiT } from './lib/i18n.js';
+import { soundFx } from './lib/soundFx.js';
+
+const LANG_STORAGE_KEY = 'tmpa-lang';
+
+function readStoredLang(): Language | null {
+  try {
+    const val = window.localStorage.getItem(LANG_STORAGE_KEY);
+    return val === 'zh' || val === 'en' ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+export function App() {
+  const clientRef = useRef(new TmpaApiClient());
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const haloRef = useRef<HaloCoreCanvas | null>(null);
+  const lastEventNRef = useRef<number>(0);
+  const initialStoredLang = useMemo(() => readStoredLang(), []);
+  const hasStoredLangRef = useRef(initialStoredLang !== null);
+
+  const [data, setData] = useState<DashboardPayload | null>(null);
+  const [staticFallback, setStaticFallback] = useState(false);
+  const [tab, setTab] = useState<ActiveTab>('hub');
+  const [subView, setSubView] = useState<HubSubView>('halo');
+  const [lang, setLang] = useState<Language>(initialStoredLang ?? 'en');
+  const [selectedAgent, setSelectedAgent] = useState<string | null>(null);
+  const [dossier, setDossier] = useState<DossierEntity | null>(null);
+  const [chatPrefill, setChatPrefill] = useState<{
+    text: string;
+    seq: number;
+    source?: InboxSource;
+    contextRef?: string | null;
+  } | null>(null);
+  const [consoleSeq, setConsoleSeq] = useState(0);
+  const [replayTs, setReplayTs] = useState<number | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [hudVisible, setHudVisible] = useState(true);
+  const [railsCollapsed, setRailsCollapsed] = useState(false);
+  const [sfxEnabled, setSfxEnabled] = useState(() => soundFx.isEnabled());
+  const [bgmEnabled, setBgmEnabled] = useState(() => soundFx.isBgmEnabled());
+  const [gitBranch, setGitBranch] = useState<string>('main');
+  const [toast, setToast] = useState<string | null>(null);
+  const [fx, setFx] = useState<TopBarFxConfig>({
+    preset: 'mono',
+    glow: 'high',
+    speed: 1,
+    scanlines: true,
+    cameraDrift: true,
+  });
+
+  useEffect(() => {
+    document.documentElement.dataset.preset = fx.preset;
+  }, [fx.preset]);
+
+  useEffect(() => {
+    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+    try {
+      window.localStorage.setItem(LANG_STORAGE_KEY, lang);
+    } catch {
+      // Ignore storage errors in private browsing modes.
+    }
+  }, [lang]);
+
+  useEffect(() => {
+    let stopSse: (() => void) | null = null;
+    void clientRef.current.initSession().then(({ payload, isStaticFallback }) => {
+      setData(payload);
+      if (!hasStoredLangRef.current) {
+        setLang(payload.project.lang);
+      }
+      setStaticFallback(isStaticFallback);
+      if (!isStaticFallback) {
+        void clientRef.current
+          .fetchGitGraph()
+          .then((g) => {
+            if (g?.main) {
+              const trimmed = /^[0-9a-f]{12,40}$/i.test(g.main.trim())
+                ? g.main.trim().slice(0, 7)
+                : g.main.trim().slice(0, 14);
+              setGitBranch(trimmed);
+            }
+          })
+          .catch(() => {
+            // ignore git optional fallback
+          });
+        stopSse = clientRef.current.connectSse(
+          (nextPayload) =>
+            setData((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    ...nextPayload,
+                    pipeline: nextPayload.pipeline ?? prev.pipeline,
+                    paneHealth: nextPayload.paneHealth ?? prev.paneHealth,
+                    matrix: nextPayload.matrix ?? prev.matrix,
+                    freshness: nextPayload.freshness ?? prev.freshness,
+                  }
+                : nextPayload,
+            ),
+          () => {
+            // Event bursts trigger live comets via latest events array.
+          },
+        );
+      }
+    });
+    const onFs = () => setFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFs);
+    return () => {
+      stopSse?.();
+      document.removeEventListener('fullscreenchange', onFs);
+    };
+  }, []);
+
+  // Keyboard shortcut: H to toggle HUD (unless typing in input/textarea)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || target?.isContentEditable) return;
+      if (e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        setHudVisible((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Global Web Audio hover & tactile click sound effects (zero runtime dependencies)
+  useEffect(() => {
+    const INTERACTIVE_SELECTOR =
+      'button, .route-row, .dispatch-item, .tcell.is-clickable, .issue-card-main, .agent-card, .align-row-main, .heat-cell';
+    let lastHoveredEl: Element | null = null;
+
+    const unlock = () => soundFx.unlock();
+    const onPointerOver = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      const hit = target?.closest?.(INTERACTIVE_SELECTOR) ?? null;
+      if (hit && hit !== lastHoveredEl) {
+        lastHoveredEl = hit;
+        soundFx.playHover();
+      } else if (!hit) {
+        lastHoveredEl = null;
+      }
+    };
+    const onClick = (e: MouseEvent) => {
+      soundFx.unlock();
+      const target = e.target as Element | null;
+      if (target?.closest?.(INTERACTIVE_SELECTOR)) {
+        soundFx.playClick();
+      }
+    };
+
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', unlock, { passive: true });
+    window.addEventListener('pointerover', onPointerOver, { passive: true });
+    window.addEventListener('click', onClick, true);
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+      window.removeEventListener('pointerover', onPointerOver);
+      window.removeEventListener('click', onClick, true);
+    };
+  }, []);
+
+  // Keyboard shortcut: Esc from Roster Wall returns to Hub main arc screen
+  useEffect(() => {
+    if (tab !== 'hub' || subView !== 'roster' || dossier) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || target?.isContentEditable) return;
+      setSubView('halo');
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [tab, subView, dossier]);
+
+  // Mount full-bleed viewport HaloCoreCanvas
+  useEffect(() => {
+    if (!canvasRef.current) return;
+    const handleCanvasSelectAgent = (agentName: string | null) => {
+      setSelectedAgent(agentName);
+      const cur = displayDataRef.current;
+      if (!agentName || !cur) return;
+      const agent = cur.paneHealth.find((p) => p.name === agentName);
+      if (!agent) return;
+      if (agent.currentTaskId != null) {
+        const task = cur.tasks.tasks.find((t) => t.id === agent.currentTaskId);
+        if (task) {
+          setDossier({
+            kind: 'task',
+            task,
+            events: cur.events.filter((e) => e.task === task.id),
+          });
+          return;
+        }
+      }
+      setDossier({
+        kind: 'agent',
+        agent,
+        tasks: cur.tasks.tasks.filter((t) => t.agent === agent.name && t.step !== 'done'),
+        events: cur.events.filter((e) => e.who === agent.name || e.to === agent.name),
+      });
+    };
+    const handleCanvasSelectTask = (taskId: number) => {
+      const cur = displayDataRef.current;
+      if (!cur) return;
+      const task = cur.tasks.tasks.find((t) => t.id === taskId);
+      if (task) {
+        setDossier({
+          kind: 'task',
+          task,
+          events: cur.events.filter((e) => e.task === task.id),
+        });
+      }
+    };
+    const halo = new HaloCoreCanvas(canvasRef.current, handleCanvasSelectAgent, handleCanvasSelectTask);
+    haloRef.current = halo;
+    return () => {
+      halo.destroy();
+      haloRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!playing || !data || data.events.length === 0) return;
+    const minTs = data.events[0].ts;
+    const maxTs = data.events.at(-1)!.ts;
+    const timer = setInterval(() => {
+      setReplayTs((prev) => {
+        const cur = prev ?? minTs;
+        const next = cur + Math.max(2, Math.round((maxTs - minTs) / 40));
+        if (next >= maxTs) {
+          setPlaying(false);
+          return null;
+        }
+        return next;
+      });
+    }, 250);
+    return () => clearInterval(timer);
+  }, [playing, data]);
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
+  };
+
+  const displayData = useMemo(() => (data ? localizeDemoPayload(data, lang) : null), [data, lang]);
+  const displayDataRef = useRef<DashboardPayload | null>(null);
+  displayDataRef.current = displayData;
+
+  const replaySnapshot = useMemo(() => {
+    if (!displayData || replayTs === null) return null;
+    return snapshotAt(displayData, displayData.events, replayTs);
+  }, [displayData, replayTs]);
+
+  // Sync telemetry & visual FX options into the full-bleed Canvas
+  useEffect(() => {
+    const halo = haloRef.current;
+    if (!halo || !displayData) return;
+
+    const visibleTasks = replaySnapshot ? replaySnapshot.tasks : displayData.tasks.tasks;
+    const doneCount = visibleTasks.filter((t) => t.step === 'done').length;
+    const progressRatio = visibleTasks.length ? doneCount / visibleTasks.length : 0;
+    const orchestratorName = displayData.team.orchestrator?.name ?? 'lead';
+
+    const agentsForHalo = replaySnapshot
+      ? displayData.paneHealth.map((p) => ({
+          ...p,
+          status: replaySnapshot.paneStatuses[p.name] ?? p.status,
+        }))
+      : displayData.paneHealth;
+
+    const recentEdges = replaySnapshot
+      ? replaySnapshot.activeEdges
+      : displayData.events
+          .slice(-16)
+          .filter((e) => e.kind === 'dispatch' || e.kind === 'deliver' || e.kind === 'review' || e.kind === 'blocked')
+          .map((e) => ({
+            from: e.who,
+            to: e.to ?? orchestratorName,
+            kind: e.kind,
+            taskId: e.task,
+            ts: e.ts,
+          }));
+
+    halo.setVisualOptions({
+      preset: fx.preset,
+      glow: fx.glow,
+      speed: fx.speed,
+      cameraDrift: fx.cameraDrift,
+      dimmed: tab !== 'hub' || subView !== 'halo',
+      cinemaMode: !hudVisible || railsCollapsed,
+    });
+
+    halo.setData({
+      orchestratorName,
+      agents: agentsForHalo,
+      activeEdges: recentEdges,
+      progressRatio,
+      selectedAgent,
+      lang,
+      tasks: visibleTasks,
+      planItems: displayData.plan.items,
+      issues: displayData.issues,
+      recentEvents: displayData.events.slice(-24),
+    });
+  }, [displayData, replaySnapshot, selectedAgent, fx, tab, subView, lang, hudVisible, railsCollapsed]);
+
+  // Trigger live energy comets & ripples on new events
+  useEffect(() => {
+    const halo = haloRef.current;
+    if (!halo || !data || replaySnapshot || data.events.length === 0) return;
+    const latest = data.events.at(-1)!;
+    if (latest.n <= lastEventNRef.current) return;
+    lastEventNRef.current = latest.n;
+    const orchestratorName = data.team.orchestrator?.name ?? 'lead';
+    halo.pulseBeam(latest.who, latest.to ?? orchestratorName, latest.kind, latest.task);
+  }, [data, replaySnapshot]);
+
+  const handleAskLead = (prefillText: string, source?: InboxSource, contextRef?: string | null) => {
+    setDossier(null);
+    setChatPrefill({ text: prefillText, seq: Date.now(), source, contextRef });
+  };
+
+  const handleVerifySubmit = async (id: number, decision: 'pass' | 'reject' | 'skip', note?: string) => {
+    soundFx.playConfirm(decision === 'reject' ? 'reject' : 'pass');
+    if (staticFallback) {
+      setData((prev) => {
+        if (!prev) return prev;
+        const nextQueue = prev.verifyQueue.map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                status: (decision === 'pass' ? 'passed' : decision === 'reject' ? 'rejected' : 'skipped') as typeof item.status,
+                note: note ?? null,
+              }
+            : item,
+        );
+        return {
+          ...prev,
+          verifyQueue: nextQueue,
+          pipeline: { ...prev.pipeline, you: nextQueue.filter((v) => v.status === 'pending').length },
+        };
+      });
+      showToast(uiT(lang, 'toastVerified'));
+      return;
+    }
+    await clientRef.current.submitVerify(id, decision, note);
+    showToast(uiT(lang, 'toastVerified'));
+  };
+
+  const handleTogglePlanCheck = async (rowId: string, checked: boolean) => {
+    if (staticFallback) {
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              planChecks: {
+                ...(prev.planChecks ?? {}),
+                [rowId]: { rowId, checked, by: 'user', at: Math.round(Date.now() / 1000) },
+              },
+            }
+          : prev,
+      );
+      showToast(uiT(lang, 'toastCheckSaved'));
+      return;
+    }
+    await clientRef.current.checkPlanRow(rowId, checked, 'user');
+    showToast(uiT(lang, 'toastCheckSaved'));
+  };
+
+  const handleSwitchController = async (next: 'lead' | 'deputy') => {
+    if (staticFallback) {
+      setData((prev) => (prev ? { ...prev, activeController: next } : prev));
+      showToast(uiT(lang, 'toastControllerSwitched'));
+      return;
+    }
+    await clientRef.current.setActiveController(next);
+    showToast(uiT(lang, 'toastControllerSwitched'));
+  };
+
+  const handleSendChat = async (
+    text: string,
+    attachments: ChatAttachment[],
+    to?: string,
+    meta?: { source?: InboxSource; contextRef?: string | null },
+  ) => {
+    if (staticFallback) {
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              chat: [
+                ...prev.chat,
+                { id: prev.chat.length + 1, ts: Date.now() / 1000, who: 'user', to: to ?? 'lead', text, attachments },
+              ],
+            }
+          : prev,
+      );
+      return;
+    }
+    await clientRef.current.sendChat(text, attachments, to, meta);
+  };
+
+  const handleUpload = staticFallback
+    ? undefined
+    : async (mime: string, base64Data: string): Promise<ChatAttachment> => {
+        const res = await clientRef.current.uploadAttachment(mime, base64Data);
+        return { id: res.id, mime: res.mime, size: res.size };
+      };
+
+  const handleInspectCommit = async (sha: string) => {
+    if (staticFallback) {
+      setDossier({
+        kind: 'commit',
+        detail: {
+          sha,
+          author: 'lead',
+          date: new Date().toISOString(),
+          subject: 'Static demo commit inspection',
+          stat: 'M\tweb-src/App.tsx\nM\tsrc/server/http.ts',
+          files: ['M\tweb-src/App.tsx', 'M\tsrc/server/http.ts'],
+        },
+      });
+      return;
+    }
+    const detail = await clientRef.current.fetchGitCommit(sha);
+    if (detail) {
+      setDossier({ kind: 'commit', detail });
+    }
+  };
+
+  const handleCopyMd = (text: string) => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      void navigator.clipboard.writeText(text);
+    }
+    showToast(uiT(lang, 'toastCopied'));
+  };
+
+  const toggleLang = () => {
+    setLang((prev) => {
+      const next: Language = prev === 'en' ? 'zh' : 'en';
+      hasStoredLangRef.current = true;
+      try {
+        window.localStorage.setItem(LANG_STORAGE_KEY, next);
+      } catch {
+        // Ignore storage errors in private browsing modes.
+      }
+      return next;
+    });
+  };
+
+  const toggleFullscreen = () => {
+    if (document.fullscreenElement) {
+      void document.exitFullscreen();
+    } else {
+      void document.documentElement.requestFullscreen();
+    }
+  };
+
+  const activePipeline = replaySnapshot ? replaySnapshot.pipeline : displayData?.pipeline;
+  const hotIssuesCount =
+    displayData?.issues?.filter((i) => !i.closed && (i.severity === 'blocker' || i.severity === 'high')).length ?? 0;
+  const activeAgentsCount = displayData?.paneHealth.filter((p) => p.status === 'working').length ?? 0;
+  const openIssuesTotal = displayData?.issues?.filter((i) => !i.closed).length ?? 0;
+  const verifyPendingCount = displayData?.verifyQueue.filter((v) => v.status === 'pending').length ?? 0;
+  const visibleTasksForKpi = replaySnapshot ? replaySnapshot.tasks : displayData?.tasks.tasks ?? [];
+  const doneTasksForKpi = visibleTasksForKpi.filter((t) => t.step === 'done').length;
+  const deliveryPctKpi = visibleTasksForKpi.length ? Math.round((doneTasksForKpi / visibleTasksForKpi.length) * 100) : 0;
+  const blockerCountKpi = displayData?.issues?.filter((i) => !i.closed && i.severity === 'blocker').length ?? 0;
+  const milestonesForKpi = displayData?.plan.milestones ?? [];
+  const currentMilestoneKpi =
+    milestonesForKpi.find((m) => visibleTasksForKpi.some((t) => t.milestoneId === m.id && t.step !== 'done'))?.id ??
+    milestonesForKpi[0]?.id ??
+    'M1';
+  const tokTotal = displayData?.tokenUsage?.total;
+  const totalTokensKpi = tokTotal
+    ? tokTotal.input + tokTotal.cacheRead + tokTotal.cacheWrite + tokTotal.output
+    : 0;
+  const maxConcurrentWorkersKpi = displayData?.project.maxConcurrentWorkers ?? 3;
+  const teamAgentsList = displayData
+    ? [
+        ...(displayData.team.orchestrator ? [displayData.team.orchestrator] : []),
+        ...displayData.team.agents,
+      ]
+    : [];
+
+  return (
+    <div class={`halo-stage-root ${hudVisible ? '' : 'hud-hidden'} ${fullscreen ? 'tv-mode' : ''}`}>
+      <canvas ref={canvasRef} class="halo-canvas-viewport" />
+      <div class={`halo-scanlines ${fx.scanlines ? '' : 'is-off'}`} />
+      <div class="halo-vignette" />
+
+      {!displayData || !activePipeline ? (
+        <div
+          style={{
+            position: 'relative',
+            zIndex: 20,
+            height: '100vh',
+            display: 'grid',
+            placeItems: 'center',
+            color: 'var(--accent-bright)',
+            fontFamily: 'var(--font-mono)',
+          }}
+        >
+          {uiT(lang, 'connectingText')}
+        </div>
+      ) : (
+        <>
+          {!hudVisible && (
+            <button type="button" class="hud-restore-pill" onClick={() => setHudVisible(true)}>
+              ◈ {uiT(lang, 'hudShow')}
+            </button>
+          )}
+
+          <div class="hud-shell">
+            <TopBar
+              projectName={displayData.project.name}
+              runtimeKind={displayData.project.runtime}
+              branchName={gitBranch}
+              pipeline={activePipeline}
+              totalTasks={visibleTasksForKpi.length}
+              doneTasks={doneTasksForKpi}
+              currentMilestone={currentMilestoneKpi}
+              agentCount={displayData.paneHealth.length}
+              activeAgents={activeAgentsCount}
+              maxConcurrentWorkers={maxConcurrentWorkersKpi}
+              openIssues={openIssuesTotal}
+              blockerCount={blockerCountKpi}
+              verifyCount={verifyPendingCount}
+              deliveryPct={deliveryPctKpi}
+              hotIssuesCount={hotIssuesCount}
+              totalTokens={totalTokensKpi}
+              freshness={displayData.freshness}
+              bandText={displayData.nodePlan?.band}
+              minimalHeader={tab === 'hub' && subView === 'halo'}
+              onOpenConsole={() => setConsoleSeq((s) => s + 1)}
+              onOpenRoster={() => {
+                setTab('hub');
+                setSubView('roster');
+              }}
+              sfxEnabled={sfxEnabled}
+              onToggleSfx={() => {
+                const next = soundFx.toggle();
+                setSfxEnabled(next);
+                if (next) soundFx.playClick();
+              }}
+              bgmEnabled={bgmEnabled}
+              onToggleBgm={() => {
+                const next = soundFx.toggleBgm();
+                setBgmEnabled(next);
+                soundFx.playClick();
+              }}
+              tab={tab}
+              onTab={(nextTab) => {
+                setTab(nextTab);
+                if (nextTab === 'hub') {
+                  setSubView('halo');
+                }
+              }}
+              lang={lang}
+              onToggleLang={toggleLang}
+              demo={displayData.demo}
+              fullscreen={fullscreen}
+              onToggleFullscreen={toggleFullscreen}
+              hudVisible={hudVisible}
+              onToggleHud={() => setHudVisible((v) => !v)}
+              fx={fx}
+              onChangeFx={(patch) => setFx((prev) => ({ ...prev, ...patch }))}
+            />
+
+            <main class={`hud-main ${tab === 'hub' && subView === 'halo' ? 'is-hub-mono' : ''}`}>
+              {tab === 'hub' && (
+                <MissionView
+                  subView={subView}
+                  onChangeSubView={setSubView}
+                  railsCollapsed={railsCollapsed}
+                  onToggleRails={() => setRailsCollapsed((v) => !v)}
+                  pipeline={activePipeline}
+                  nodePlan={displayData.nodePlan}
+                  planItems={displayData.plan.items}
+                  tasks={displayData.tasks.tasks}
+                  milestones={displayData.plan.milestones}
+                  paneHealth={displayData.paneHealth}
+                  verifyQueue={displayData.verifyQueue}
+                  events={displayData.events}
+                  issues={displayData.issues}
+                  tokenUsage={displayData.tokenUsage}
+                  freshness={displayData.freshness}
+                  teamAgents={teamAgentsList}
+                  maxConcurrentWorkers={maxConcurrentWorkersKpi}
+                  replay={replaySnapshot}
+                  playing={playing}
+                  replayTs={replayTs}
+                  onTogglePlay={() => {
+                    if (replayTs === null && displayData.events.length > 0) setReplayTs(displayData.events[0].ts);
+                    setPlaying((p) => !p);
+                  }}
+                  onResetLive={() => {
+                    setPlaying(false);
+                    setReplayTs(null);
+                  }}
+                  onOpenConsole={() => setConsoleSeq((s) => s + 1)}
+                  onStartGrill={() =>
+                    handleAskLead(
+                      lang === 'zh'
+                        ? '新需求：请帮我从 0 梳理项目需求并进入 grill-me 访谈'
+                        : 'New requirement: start grill-me discovery for our initial scope',
+                      'chat',
+                    )
+                  }
+                  onJumpTab={setTab}
+                  lang={lang}
+                  selectedAgent={selectedAgent}
+                  onSelectAgent={setSelectedAgent}
+                  onOpenTaskDossier={(task) =>
+                    setDossier({
+                      kind: 'task',
+                      task,
+                      events: displayData.events.filter((e) => e.task === task.id),
+                    })
+                  }
+                  onOpenAgentDossier={(agent) =>
+                    setDossier({
+                      kind: 'agent',
+                      agent,
+                      tasks: displayData.tasks.tasks.filter((t) => t.agent === agent.name && t.step !== 'done'),
+                      events: displayData.events.filter((e) => e.who === agent.name || e.to === agent.name),
+                    })
+                  }
+                  onVerifySubmit={handleVerifySubmit}
+                />
+              )}
+
+              {tab === 'plan' && (
+                <NodePlanView
+                  nodePlan={displayData.nodePlan}
+                  planChecks={displayData.planChecks ?? {}}
+                  lang={lang}
+                  onToggleCheck={handleTogglePlanCheck}
+                />
+              )}
+
+              {tab === 'features' && (
+                <PlanMatrixView plan={displayData.plan} matrix={displayData.matrix} lang={lang} />
+              )}
+
+              {tab === 'issues' && (
+                <IssuesView
+                  issues={displayData.issues ?? []}
+                  lang={lang}
+                  onInspectIssue={(issue) => setDossier({ kind: 'issue', issue })}
+                  onAskLead={(p) => handleAskLead(p, 'issue')}
+                />
+              )}
+
+              {tab === 'kb' && (
+                <KnowledgeView
+                  docs={displayData.kbDocs ?? []}
+                  lang={lang}
+                  onInspectDoc={(doc) => setDossier({ kind: 'kb', doc })}
+                  onAskLead={(p) => handleAskLead(p, 'kb')}
+                />
+              )}
+
+              {tab === 'reports' && (
+                <ReportsView
+                  reports={displayData.reports ?? []}
+                  tokenUsage={displayData.tokenUsage}
+                  lang={lang}
+                  onCopyMd={handleCopyMd}
+                  onAskLead={handleAskLead}
+                />
+              )}
+
+              {tab === 'pages' && (
+                <PagesView
+                  pages={displayData.pageProgress ?? []}
+                  paneHealth={displayData.paneHealth}
+                  lang={lang}
+                />
+              )}
+
+              {tab === 'diagrams' && (
+                <DiagramsView
+                  lang={lang}
+                  fetchDiagrams={staticFallback ? async () => [] : () => clientRef.current.fetchDiagrams()}
+                  onRedraw={async (name) => {
+                    if (!staticFallback) await clientRef.current.rerenderDiagram(name);
+                  }}
+                />
+              )}
+
+              {tab === 'git' && (
+                <GitGraphView
+                  lang={lang}
+                  fetchGitGraph={staticFallback ? async () => null : () => clientRef.current.fetchGitGraph()}
+                  onInspectCommit={handleInspectCommit}
+                />
+              )}
+            </main>
+
+            {(tab !== 'hub' || subView !== 'halo' || replayTs !== null) && (
+              <ReplayBar
+                events={displayData.events}
+                replayTs={replayTs}
+                onChangeReplayTs={(ts) => {
+                  setPlaying(false);
+                  setReplayTs(ts);
+                }}
+                playing={playing}
+                onTogglePlay={() => {
+                  if (replayTs === null && displayData.events.length > 0) setReplayTs(displayData.events[0].ts);
+                  setPlaying((p) => !p);
+                }}
+                lang={lang}
+              />
+            )}
+
+            <CommandChat
+              messages={displayData.chat}
+              inbox={displayData.orchestratorInbox ?? []}
+              activeController={displayData.activeController ?? 'lead'}
+              verifyQueue={displayData.verifyQueue}
+              hideActionPill={tab === 'hub' && subView === 'halo'}
+              hideFab={tab === 'hub' && subView === 'halo'}
+              externalOpenSeq={consoleSeq}
+              prefill={chatPrefill}
+              lang={lang}
+              onSwitchController={handleSwitchController}
+              onSend={handleSendChat}
+              onUpload={handleUpload}
+              onJumpToVerify={() => {
+                setTab('hub');
+                setSubView('halo');
+              }}
+            />
+
+            <DossierDrawer
+              entity={dossier}
+              lang={lang}
+              onClose={() => setDossier(null)}
+              onAskLead={handleAskLead}
+            />
+
+            {toast && <div class="toast">{toast}</div>}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,558 @@
+import { execFile } from 'node:child_process';
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { derivePipeline } from './core/derive.js';
+import { formatDoctorReport, runDoctor } from './core/doctor.js';
+import { normalizeLanguage } from './core/i18n.js';
+import { findProjectRoot, serverMetaPath } from './core/paths.js';
+import { HubRepository } from './db/repository.js';
+import { startDemoSimulator } from './demo/simulator.js';
+import { configureMcpConfigs, installEntries, uninstallEntries } from './install/installer.js';
+import { exportMarkdownBundle } from './io/export.js';
+import {
+  applyImportBundle,
+  importGithubIssues,
+  importLegacyTpmaDir,
+  scanMarkdownChecklist,
+} from './io/import.js';
+import { syncPlanToRepoDocs, syncRepoDocsToHub } from './io/sync.js';
+import { startMcpStdioServer } from './mcp/server.js';
+import {
+  applyTeamProposal,
+  attachMemberPane,
+  continueSession,
+  provisionTaskWorktreeForDispatch,
+  removeTeamMember,
+  verifyAndMergeTask,
+} from './runtime/orchestrator.js';
+import { startTmpaServer } from './server/http.js';
+import type { EventKind, Language, Priority, RuntimeKind, ServerState, TeamState, VerifyMode } from './types.js';
+
+function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
+  const positional: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!afterDoubleDash && arg === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      if (eq > 2) {
+        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+      } else {
+        const key = arg.slice(2);
+        const next = args[i + 1];
+        if (next && !next.startsWith('--')) {
+          flags[key] = next;
+          i += 1;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else {
+      positional.push(arg);
+    }
+  }
+  return { positional, flags };
+}
+
+function openBrowserUrl(url: string): void {
+  const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open';
+  const args = process.platform === 'win32' ? ['/c', 'start', url] : [url];
+  execFile(cmd, args, () => {
+    // Best-effort browser open.
+  });
+}
+
+function requireRoot(cwd: string): string {
+  return findProjectRoot(cwd) ?? resolve(cwd);
+}
+
+function readServerMeta(root: string): ServerState | null {
+  const file = serverMetaPath(root);
+  if (!existsSync(file)) return null;
+  try {
+    return JSON.parse(readFileSync(file, 'utf8')) as ServerState;
+  } catch {
+    return null;
+  }
+}
+
+async function isServerHealthy(port: number): Promise<boolean> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(1500) });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+function printHelp(): void {
+  process.stdout.write(`TypePoint Multi-Agents (tmpa)
+
+Usage:
+  tmpa init [--name NAME] [--lang en|zh] [--verify human|none] [--runtime headless|mcp|herdr|tmux|orca] [--max-workers N] [--goal TEXT]
+  tmpa up [--port 8770]            Start or reuse background mission-control server
+  tmpa serve [--port 8770]         Run mission-control server in foreground
+  tmpa down                        Stop verified background server
+  tmpa url                         Print active mission-control URL
+  tmpa status [--json]             Show project, pipeline, pane health, and verify queue
+  tmpa doctor [--json] [--fix-empty-git] [--lang en|zh]  Inspect runtime, Git, CLI, and multiplexer readiness
+  tmpa mcp                         Start built-in MCP stdio server (for desktop/CLI orchestrators)
+  tmpa demo [--port 0] [--no-open] Launch interactive Sci-Fi HUD demo simulation
+  tmpa install [--lang en|zh] [--mcp] [--all]
+  tmpa uninstall
+  tmpa plan set <plan.json>
+  tmpa team apply <team.json> [--yes]
+  tmpa team attach <member> <paneId>
+  tmpa team remove <member> [--yes]
+  tmpa continue
+  tmpa task add <title> [--priority P0..P3] [--milestone ID] [--depends 1,2]
+  tmpa sync [to-docs|from-docs|both] [--docs-dir DIR] [--json]
+  tmpa dispatch <agent> <taskId> <message>
+  tmpa event <kind> <text> [--task N] [--who NAME] [--file PATH]
+  tmpa verify list | tmpa verify <id> <pass|reject|skip> [--note TEXT]
+  tmpa import <path|github> [--type bundle|md|legacy|github] [--dry-run]
+  tmpa export md [--out-dir DIR]
+`);
+}
+
+export async function runCli(argv: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}): Promise<number> {
+  const cwd = options.cwd ?? process.cwd();
+  const env = options.env ?? process.env;
+  const { positional, flags } = parseFlags(argv);
+  const cmd = positional[0];
+  const asJson = Boolean(flags.json);
+
+  if (!cmd || cmd === '--help' || cmd === '-h' || flags.help) {
+    printHelp();
+    return 0;
+  }
+
+  switch (cmd) {
+    case 'init': {
+      const maxWorkersRaw = flags['max-workers'] ?? flags.maxConcurrentWorkers;
+      const maxConcurrentWorkers = typeof maxWorkersRaw === 'string' ? Number(maxWorkersRaw) : undefined;
+      const repo = HubRepository.init(cwd, {
+        name: typeof flags.name === 'string' ? flags.name : undefined,
+        lang: flags.lang ? normalizeLanguage(flags.lang) : 'en',
+        verifyMode: (flags.verify as VerifyMode) ?? 'human',
+        runtime: (flags.runtime as RuntimeKind) ?? 'mcp',
+        maxConcurrentWorkers: Number.isFinite(maxConcurrentWorkers) ? maxConcurrentWorkers : undefined,
+        goal: typeof flags.goal === 'string' ? flags.goal : undefined,
+      });
+      const project = repo.getProject();
+      repo.close();
+      process.stdout.write(asJson ? JSON.stringify({ ok: true, project }) + '\n' : `Initialized ${project.name} in .tmpa/hub.db\n`);
+      return 0;
+    }
+
+    case 'doctor': {
+      const lang = normalizeLanguage(typeof flags.lang === 'string' ? flags.lang : 'en');
+      const report = runDoctor({
+        cwd,
+        env,
+        fixEmptyGit: Boolean(flags['fix-empty-git'] || flags.fixEmptyGit),
+      });
+      process.stdout.write(asJson ? JSON.stringify(report, null, 2) + '\n' : formatDoctorReport(report, lang));
+      return report.ok ? 0 : 1;
+    }
+
+    case 'mcp': {
+      startMcpStdioServer({ cwd, env });
+      return 0;
+    }
+
+    case 'demo': {
+      const port = typeof flags.port === 'string' ? Number(flags.port) : 0;
+      const lang: Language = flags.lang === 'zh' ? 'zh' : 'en';
+      const session = await startDemoSimulator({ port, lang });
+      process.stdout.write(`TypePoint Multi-Agents Demo running at ${session.handle.url}\nPress Ctrl+C to stop.\n`);
+      if (!flags['no-open']) openBrowserUrl(session.handle.url);
+      await new Promise<void>((resolveStop) => {
+        const stop = async () => {
+          await session.stop();
+          resolveStop();
+        };
+        process.once('SIGINT', () => void stop());
+        process.once('SIGTERM', () => void stop());
+      });
+      return 0;
+    }
+
+    case 'serve': {
+      const root = requireRoot(cwd);
+      const port = typeof flags.port === 'string' ? Number(flags.port) : 8770;
+      const handle = await startTmpaServer(root, { port, env });
+      writeFileSync(
+        serverMetaPath(root),
+        JSON.stringify({ pid: process.pid, port: handle.port, token: handle.token, startedAt: new Date().toISOString() }, null, 2),
+      );
+      process.stdout.write(`Serving ${handle.url}\n`);
+      await new Promise<void>((resolveStop) => {
+        const stop = async () => {
+          try {
+            unlinkSync(serverMetaPath(root));
+          } catch {
+            // ignore
+          }
+          await handle.close();
+          resolveStop();
+        };
+        process.once('SIGINT', () => void stop());
+        process.once('SIGTERM', () => void stop());
+      });
+      return 0;
+    }
+
+    case 'up': {
+      const root = requireRoot(cwd);
+      const existing = readServerMeta(root);
+      if (existing && (await isServerHealthy(existing.port))) {
+        const url = `http://127.0.0.1:${existing.port}`;
+        process.stdout.write(asJson ? JSON.stringify({ url, reused: true, pid: existing.pid }) + '\n' : `${url}\n`);
+        return 0;
+      }
+      const { spawn } = await import('node:child_process');
+      const port = typeof flags.port === 'string' ? flags.port : '8770';
+      const child = spawn(process.execPath, [process.argv[1], 'serve', '--port', port], {
+        cwd: root,
+        env,
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+      for (let i = 0; i < 30; i += 1) {
+        await new Promise((r) => setTimeout(r, 100));
+        const meta = readServerMeta(root);
+        if (meta && (await isServerHealthy(meta.port))) {
+          const url = `http://127.0.0.1:${meta.port}`;
+          process.stdout.write(asJson ? JSON.stringify({ url, reused: false, pid: meta.pid }) + '\n' : `${url}\n`);
+          return 0;
+        }
+      }
+      process.stderr.write('Timed out waiting for tmpa server to become healthy.\n');
+      return 1;
+    }
+
+    case 'url': {
+      const root = requireRoot(cwd);
+      const meta = readServerMeta(root);
+      if (!meta || !(await isServerHealthy(meta.port))) {
+        process.stderr.write('Service is not running. Start with `tmpa up`.\n');
+        return 1;
+      }
+      process.stdout.write(`http://127.0.0.1:${meta.port}\n`);
+      return 0;
+    }
+
+    case 'down': {
+      const root = requireRoot(cwd);
+      const meta = readServerMeta(root);
+      if (!meta) {
+        process.stdout.write('No active server metadata found.\n');
+        return 0;
+      }
+      if (await isServerHealthy(meta.port)) {
+        try {
+          process.kill(meta.pid, 'SIGTERM');
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        unlinkSync(serverMetaPath(root));
+      } catch {
+        // ignore
+      }
+      process.stdout.write(`Stopped server pid ${meta.pid}.\n`);
+      return 0;
+    }
+
+    case 'status': {
+      const root = requireRoot(cwd);
+      const repo = HubRepository.open(root);
+      try {
+        const state = repo.getProjectState();
+        const pipeline = derivePipeline(state.tasks.tasks, state.verifyQueue);
+        if (asJson) {
+          process.stdout.write(JSON.stringify({ project: state.project, pipeline, tasks: state.tasks.tasks, verifyQueue: state.verifyQueue }, null, 2) + '\n');
+        } else {
+          process.stdout.write(
+            `${state.project.name} (${state.project.lang}, verify=${state.project.verifyMode})\n` +
+              `Pipeline: queued=${pipeline.queued} working=${pipeline.working} review=${pipeline.inReview} verify=${pipeline.verify} blocked=${pipeline.blocked} done=${pipeline.done}/${pipeline.total}\n`,
+          );
+        }
+      } finally {
+        repo.close();
+      }
+      return 0;
+    }
+
+    case 'install': {
+      const home = env.HOME || homedir();
+      const lang = flags.lang === 'zh' ? 'zh' : 'en';
+      const entries = installEntries({ home, env, lang, forceAll: Boolean(flags.all) });
+      const mcp = flags.mcp ? configureMcpConfigs({ home, env }) : [];
+      process.stdout.write(JSON.stringify({ entries, mcp }, null, 2) + '\n');
+      return 0;
+    }
+
+    case 'uninstall': {
+      const home = env.HOME || homedir();
+      const entries = uninstallEntries({ home });
+      process.stdout.write(JSON.stringify({ entries }, null, 2) + '\n');
+      return 0;
+    }
+
+    case 'plan': {
+      if (positional[1] !== 'set' || !positional[2]) {
+        process.stderr.write('Usage: tmpa plan set <plan.json>\n');
+        return 1;
+      }
+      const root = requireRoot(cwd);
+      const repo = HubRepository.open(root);
+      try {
+        const input = JSON.parse(readFileSync(resolve(cwd, positional[2]), 'utf8'));
+        const saved = repo.setPlan(input);
+        if (!flags['no-sync']) {
+          syncPlanToRepoDocs(repo);
+        }
+        process.stdout.write(JSON.stringify(saved, null, 2) + '\n');
+      } finally {
+        repo.close();
+      }
+      return 0;
+    }
+
+    case 'team': {
+      const sub = positional[1];
+      const root = requireRoot(cwd);
+      const repo = HubRepository.open(root);
+      try {
+        if (sub === 'apply' && positional[2]) {
+          const proposal = JSON.parse(readFileSync(resolve(cwd, positional[2]), 'utf8')) as TeamState;
+          const res = await applyTeamProposal(repo, proposal, { env, dryRun: !flags.yes, cwd: root });
+          process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+          return 0;
+        }
+        if (sub === 'attach' && positional[2] && positional[3]) {
+          const updated = attachMemberPane(repo, positional[2], positional[3]);
+          process.stdout.write(JSON.stringify(updated, null, 2) + '\n');
+          return 0;
+        }
+        if (sub === 'remove' && positional[2]) {
+          const res = await removeTeamMember(repo, positional[2], { env, dryRun: !flags.yes });
+          process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+          return 0;
+        }
+      } finally {
+        repo.close();
+      }
+      process.stderr.write('Usage: tmpa team apply <file> [--yes] | attach <name> <pane> | remove <name> [--yes]\n');
+      return 1;
+    }
+
+    case 'continue': {
+      const root = requireRoot(cwd);
+      const repo = HubRepository.open(root);
+      try {
+        const summary = await continueSession(repo, { env });
+        process.stdout.write(JSON.stringify(summary, null, 2) + '\n');
+      } finally {
+        repo.close();
+      }
+      return 0;
+    }
+
+    case 'task': {
+      if (positional[1] !== 'add' || !positional[2]) {
+        process.stderr.write('Usage: tmpa task add <title> [--priority P0..P3] [--milestone ID] [--depends 1,2]\n');
+        return 1;
+      }
+      const root = requireRoot(cwd);
+      const repo = HubRepository.open(root);
+      try {
+        const dependsOn = typeof flags.depends === 'string'
+          ? flags.depends
+              .split(',')
+              .map((v) => Number(v.trim()))
+              .filter((n) => Number.isSafeInteger(n) && n > 0)
+          : undefined;
+        const task = repo.addTask(positional[2], {
+          priority: (flags.priority as Priority) ?? 'P1',
+          milestoneId: typeof flags.milestone === 'string' ? flags.milestone : null,
+          dependsOn,
+        });
+        process.stdout.write(JSON.stringify(task, null, 2) + '\n');
+      } finally {
+        repo.close();
+      }
+      return 0;
+    }
+
+    case 'sync': {
+      const modeRaw = positional[1] ?? 'both';
+      if (!['to-docs', 'from-docs', 'both'].includes(modeRaw)) {
+        process.stderr.write('Usage: tmpa sync [to-docs|from-docs|both] [--docs-dir DIR] [--json]\n');
+        return 1;
+      }
+      const root = requireRoot(cwd);
+      const docsDir = typeof flags['docs-dir'] === 'string' ? resolve(cwd, flags['docs-dir']) : undefined;
+      const repo = HubRepository.open(root);
+      try {
+        const payload =
+          modeRaw === 'to-docs'
+            ? { mode: modeRaw, toDocs: syncPlanToRepoDocs(repo, docsDir) }
+            : modeRaw === 'from-docs'
+              ? { mode: modeRaw, fromDocs: syncRepoDocsToHub(repo, docsDir) }
+              : { mode: modeRaw, fromDocs: syncRepoDocsToHub(repo, docsDir), toDocs: syncPlanToRepoDocs(repo, docsDir) };
+        if (asJson) {
+          process.stdout.write(JSON.stringify(payload, null, 2) + '\n');
+        } else {
+          process.stdout.write(JSON.stringify(payload) + '\n');
+        }
+      } finally {
+        repo.close();
+      }
+      return 0;
+    }
+
+    case 'dispatch': {
+      const [, agent, taskStr, ...rest] = positional;
+      if (!agent || !taskStr || rest.length === 0) {
+        process.stderr.write('Usage: tmpa dispatch <agent> <taskId> <message>\n');
+        return 1;
+      }
+      const root = requireRoot(cwd);
+      const repo = HubRepository.open(root);
+      try {
+        const team = repo.getTeam();
+        const lead = team.orchestrator?.name ?? 'lead';
+        const taskId = Number(taskStr);
+        const res = repo.recordEvent({
+          who: lead,
+          kind: 'dispatch',
+          to: agent,
+          task: taskId,
+          text: rest.join(' '),
+        });
+        const worktree = provisionTaskWorktreeForDispatch(repo, taskId, agent, { env });
+        process.stdout.write(JSON.stringify(worktree.ok ? { ...res, worktree } : res, null, 2) + '\n');
+      } finally {
+        repo.close();
+      }
+      return 0;
+    }
+
+    case 'event': {
+      const [, kind, ...rest] = positional;
+      if (!kind) {
+        process.stderr.write('Usage: tmpa event <kind> <text> [--task N] [--who NAME]\n');
+        return 1;
+      }
+      const root = requireRoot(cwd);
+      const repo = HubRepository.open(root);
+      try {
+        const res = repo.recordEvent({
+          kind: kind as EventKind,
+          who: typeof flags.who === 'string' ? flags.who : 'user',
+          text: rest.join(' '),
+          task: typeof flags.task === 'string' ? Number(flags.task) : null,
+          file: typeof flags.file === 'string' ? flags.file : null,
+        });
+        process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+      } finally {
+        repo.close();
+      }
+      return 0;
+    }
+
+    case 'verify': {
+      const root = requireRoot(cwd);
+      const repo = HubRepository.open(root);
+      try {
+        if (positional[1] === 'list' || !positional[1]) {
+          process.stdout.write(JSON.stringify(repo.listVerifyQueue('pending'), null, 2) + '\n');
+          return 0;
+        }
+        const id = Number(positional[1]);
+        const decision = positional[2] as 'pass' | 'reject' | 'skip';
+        if (!Number.isSafeInteger(id) || !['pass', 'reject', 'skip'].includes(decision)) {
+          process.stderr.write('Usage: tmpa verify <id> <pass|reject|skip> [--note TEXT]\n');
+          return 1;
+        }
+        const out = verifyAndMergeTask(
+          repo,
+          {
+            id,
+            decision,
+            note: typeof flags.note === 'string' ? flags.note : undefined,
+          },
+          { env },
+        );
+        process.stdout.write(JSON.stringify(out, null, 2) + '\n');
+      } finally {
+        repo.close();
+      }
+      return 0;
+    }
+
+    case 'import': {
+      const target = positional[1];
+      if (!target) {
+        process.stderr.write('Usage: tmpa import <path|github> [--type bundle|md|legacy|github] [--dry-run]\n');
+        return 1;
+      }
+      const root = requireRoot(cwd);
+      const type = String(flags.type ?? (target === 'github' ? 'github' : target.endsWith('.md') ? 'md' : target.endsWith('.json') ? 'bundle' : 'legacy'));
+      let bundle: unknown;
+      if (type === 'github') {
+        bundle = await importGithubIssues(root, { env });
+      } else if (type === 'md') {
+        bundle = scanMarkdownChecklist(resolve(cwd, target), { root });
+      } else if (type === 'legacy') {
+        bundle = importLegacyTpmaDir(resolve(cwd, target));
+      } else {
+        bundle = JSON.parse(readFileSync(resolve(cwd, target), 'utf8'));
+      }
+      const repo = HubRepository.open(root);
+      try {
+        const summary = applyImportBundle(repo, bundle, { dryRun: Boolean(flags['dry-run']) });
+        process.stdout.write(JSON.stringify(summary, null, 2) + '\n');
+      } finally {
+        repo.close();
+      }
+      return 0;
+    }
+
+    case 'export': {
+      if (positional[1] !== 'md') {
+        process.stderr.write('Usage: tmpa export md [--out-dir DIR]\n');
+        return 1;
+      }
+      const root = requireRoot(cwd);
+      const repo = HubRepository.open(root);
+      try {
+        const outDir = typeof flags['out-dir'] === 'string' ? resolve(cwd, flags['out-dir']) : root;
+        const bundle = exportMarkdownBundle(repo.getProjectState(), repo.readEvents(0, 500).items);
+        writeFileSync(join(outDir, 'ROADMAP.md'), bundle.roadmapMd, 'utf8');
+        writeFileSync(join(outDir, 'REPORT.md'), bundle.reportMd, 'utf8');
+        process.stdout.write(`Exported ROADMAP.md and REPORT.md to ${outDir}\n`);
+      } finally {
+        repo.close();
+      }
+      return 0;
+    }
+
+    default:
+      process.stderr.write(`Unknown command: ${cmd}\n`);
+      printHelp();
+      return 1;
+  }
+}

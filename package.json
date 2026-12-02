@@ -1,0 +1,59 @@
+{
+  "name": "typepoint-tmpa",
+  "version": "0.1.0",
+  "description": "TypePoint Multi-Agents — Mission control for multi-agent software delivery via MCP, herdr, tmux, and an event-driven HUD.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "bin": {
+    "tmpa": "dist/bin/tmpa.js",
+    "tpma": "dist/bin/tmpa.js"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build:core": "tsc -p tsconfig.json",
+    "build:web": "vite build",
+    "build": "npm run build:core && npm run build:web",
+    "test": "npm run build:core && node --test dist/test/*.test.js",
+    "demo": "npm run build && node dist/bin/tmpa.js demo",
+    "prepare": "npm run build",
+    "prepack": "npm run build"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Mecil9/typepoint-tmpa.git"
+  },
+  "homepage": "https://github.com/Mecil9/typepoint-tmpa#readme",
+  "bugs": {
+    "url": "https://github.com/Mecil9/typepoint-tmpa/issues"
+  },
+  "keywords": [
+    "ai-agents",
+    "multi-agent",
+    "mcp",
+    "orchestrator",
+    "git-worktree",
+    "mission-control",
+    "claude-code",
+    "codex"
+  ],
+  "files": [
+    "dist/bin/",
+    "dist/src/",
+    "dist/web/",
+    "commands/",
+    "plugins/",
+    "LICENSE",
+    "README.md",
+    "README.zh.md"
+  ],
+  "dependencies": {},
+  "devDependencies": {
+    "@preact/preset-vite": "^2.9.3",
+    "@types/node": "^22.15.0",
+    "preact": "^10.25.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.2.0"
+  }
+}

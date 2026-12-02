@@ -1,0 +1,262 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "TypePoint Multi-Agents (tmpa) Architecture",
+    "subtitle": "5-Layer Local Mission Control — Desktop Orchestrators · Zero-Dep Node Core · SQLite WAL · Multi-CLI Workshop",
+    "output": "architecture.html"
+  },
+  "components": [
+    {
+      "id": "desktop_orch",
+      "type": "frontend",
+      "label": "Desktop Orchestrators",
+      "sublabel": "Antigravity · Claude · Codex · DeepSeek",
+      "tag": "Zero-Config Plugins",
+      "pos": [40, 70],
+      "size": [240, 68]
+    },
+    {
+      "id": "web_hud",
+      "type": "frontend",
+      "label": "Mission Control HUD",
+      "sublabel": "Preact + HaloCoreCanvas 60fps",
+      "tag": "TV / Replay / Verify 1/N",
+      "pos": [380, 70],
+      "size": [245, 68]
+    },
+    {
+      "id": "tp_hw",
+      "type": "external",
+      "label": "TypePoint Hardware",
+      "sublabel": "Smart Finger Ring + App",
+      "tag": "Haptic & Voice Reply",
+      "pos": [725, 70],
+      "size": [230, 68]
+    },
+    {
+      "id": "mcp_srv",
+      "type": "security",
+      "label": "Built-in MCP Server",
+      "sublabel": "JSON-RPC 2.0 stdio",
+      "tag": "11 Agent Tools",
+      "pos": [60, 260],
+      "size": [195, 68]
+    },
+    {
+      "id": "core_engine",
+      "type": "backend",
+      "label": "Delivery State Machine",
+      "sublabel": "Tasks · Review · Verify Gate",
+      "tag": "Zero Runtime Deps",
+      "pos": [315, 260],
+      "size": [220, 68]
+    },
+    {
+      "id": "http_sse",
+      "type": "messagebus",
+      "label": "HTTP + SSE & Watchdog",
+      "sublabel": "127.0.0.1 · /api/stream",
+      "tag": "Freshness & Quiet Alert",
+      "pos": [595, 260],
+      "size": [200, 68]
+    },
+    {
+      "id": "io_engine",
+      "type": "backend",
+      "label": "Import / Export Engine",
+      "sublabel": "ImportBundle v1 · MD",
+      "tag": "Dry-run & Idempotent",
+      "pos": [855, 260],
+      "size": [190, 68]
+    },
+    {
+      "id": "sqlite_db",
+      "type": "database",
+      "label": "SQLite WAL (.tmpa/hub.db)",
+      "sublabel": "Node built-in node:sqlite",
+      "tag": "Single Source of Truth",
+      "pos": [45, 470],
+      "size": [205, 68]
+    },
+    {
+      "id": "repo_docs",
+      "type": "cloud",
+      "label": "Git Repo Markdown",
+      "sublabel": "PRD · ROADMAP · REPORT",
+      "tag": "Read-Only & Export",
+      "pos": [345, 470],
+      "size": [190, 68]
+    },
+    {
+      "id": "runtime_orch",
+      "type": "backend",
+      "label": "Runtime Adapters",
+      "sublabel": "herdr · tmux · Attach",
+      "tag": "Safe Pane Ownership",
+      "pos": [585, 470],
+      "size": [200, 68]
+    },
+    {
+      "id": "notify_sink",
+      "type": "messagebus",
+      "label": "Notification Sinks",
+      "sublabel": "Desktop · Webhook · Ring",
+      "tag": "Event Driven",
+      "pos": [845, 470],
+      "size": [200, 68]
+    },
+    {
+      "id": "worker_clis",
+      "type": "external",
+      "label": "Multi-Model Worker CLIs (Isolated Panes)",
+      "sublabel": "Claude Code · Codex CLI · DeepSeek · Gemini · pi · OpenCode",
+      "tag": "Cross-Model Peer Review",
+      "pos": [585, 635],
+      "size": [460, 66]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "security-group",
+      "label": "L2 · TMPA Core Server (127.0.0.1 · Host + Token Guard)",
+      "wraps": ["mcp_srv", "core_engine", "http_sse", "io_engine"]
+    },
+    {
+      "kind": "region",
+      "label": "L3 · Local Data Layer",
+      "wraps": ["sqlite_db", "repo_docs"]
+    },
+    {
+      "kind": "region",
+      "label": "L4 · Worker Workshop & Notifications",
+      "wraps": ["runtime_orch", "notify_sink", "worker_clis"]
+    }
+  ],
+  "connections": [
+    {
+      "from": "desktop_orch",
+      "to": "mcp_srv",
+      "label": "MCP stdio",
+      "variant": "emphasis",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelAt": [158, 198]
+    },
+    {
+      "from": "web_hud",
+      "to": "http_sse",
+      "label": "REST / SSE",
+      "variant": "emphasis",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "route": "orthogonal-v",
+      "labelAt": [600, 198]
+    },
+    {
+      "from": "mcp_srv",
+      "to": "core_engine",
+      "variant": "emphasis",
+      "fromSide": "right",
+      "toSide": "left"
+    },
+    {
+      "from": "core_engine",
+      "to": "http_sse",
+      "variant": "emphasis",
+      "fromSide": "right",
+      "toSide": "left"
+    },
+    {
+      "from": "http_sse",
+      "to": "io_engine",
+      "variant": "dashed",
+      "fromSide": "right",
+      "toSide": "left"
+    },
+    {
+      "from": "core_engine",
+      "to": "sqlite_db",
+      "label": "SQL WAL",
+      "variant": "emphasis",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "route": "orthogonal-v",
+      "labelAt": [245, 396]
+    },
+    {
+      "from": "sqlite_db",
+      "to": "repo_docs",
+      "label": "export",
+      "variant": "dashed",
+      "fromSide": "right",
+      "toSide": "left",
+      "labelAt": [298, 492]
+    },
+    {
+      "from": "core_engine",
+      "to": "runtime_orch",
+      "label": "dispatch",
+      "variant": "emphasis",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "route": "orthogonal-v",
+      "labelAt": [575, 396]
+    },
+    {
+      "from": "http_sse",
+      "to": "notify_sink",
+      "label": "alerts",
+      "variant": "security",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "route": "orthogonal-v",
+      "labelAt": [855, 396]
+    },
+    {
+      "from": "runtime_orch",
+      "to": "worker_clis",
+      "label": "panes / prompts",
+      "variant": "emphasis",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelAt": [685, 584]
+    },
+    {
+      "from": "notify_sink",
+      "to": "tp_hw",
+      "label": "webhook",
+      "variant": "security",
+      "fromSide": "right",
+      "toSide": "right",
+      "via": [[1105, 504], [1105, 104]],
+      "labelAt": [1105, 290]
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "L1 · Command & HUD",
+      "items": [
+        "Desktop AI chats act as Orchestrator via MCP (zero manual config)",
+        "60fps HaloCoreCanvas + Verify Now 1/N queue + Time-Travel Replay"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "L2 & L3 · Core & Data",
+      "items": [
+        "Zero runtime dependencies on Node >= 22 (node:sqlite WAL + HTTP SSE)",
+        "Strict state machine prevents busy overwrites and self-review"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "L4 · Workshop & Hardware",
+      "items": [
+        "Auto-manages Claude, Codex, DeepSeek, Gemini via herdr or tmux",
+        "Webhook sink pushes urgent approvals to TypePoint ring haptic & voice"
+      ]
+    }
+  ]
+}

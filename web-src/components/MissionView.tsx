@@ -1,0 +1,762 @@
+import type {
+  Agent,
+  Event,
+  FreshnessReport,
+  IssueRecord,
+  Language,
+  Milestone,
+  NodePlanOverview,
+  PaneHealthRow,
+  PipelineCounts,
+  PlanItem,
+  ReplaySnapshot,
+  Task,
+  TokenUsageReport,
+  VerifyItem,
+} from '../../src/types.js';
+import { buildAgentColorMap, isDeputyAgent, isOrchestratorAgent } from '../lib/agentColors.js';
+import { uiAgentStatus, uiEventKind, uiPlanStatus, uiStep, uiT } from '../lib/i18n.js';
+import type { ActiveTab } from './TopBar.js';
+
+export type HubSubView = 'halo' | 'roster';
+
+interface MissionViewProps {
+  subView: HubSubView;
+  onChangeSubView: (next: HubSubView) => void;
+  railsCollapsed: boolean;
+  onToggleRails: () => void;
+  pipeline: PipelineCounts;
+  nodePlan?: NodePlanOverview | null;
+  planItems?: PlanItem[];
+  tasks: Task[];
+  milestones: Milestone[];
+  paneHealth: PaneHealthRow[];
+  verifyQueue: VerifyItem[];
+  events: Event[];
+  issues?: IssueRecord[];
+  tokenUsage?: TokenUsageReport | null;
+  freshness?: FreshnessReport;
+  teamAgents?: Agent[];
+  maxConcurrentWorkers?: number;
+  replay: ReplaySnapshot | null;
+  playing?: boolean;
+  replayTs?: number | null;
+  onTogglePlay?: () => void;
+  onResetLive?: () => void;
+  onOpenConsole?: () => void;
+  onStartGrill?: () => void;
+  onJumpTab?: (tab: ActiveTab) => void;
+  lang: Language;
+  selectedAgent: string | null;
+  onSelectAgent: (name: string | null) => void;
+  onOpenTaskDossier: (task: Task) => void;
+  onOpenAgentDossier: (agent: PaneHealthRow) => void;
+  onVerifySubmit: (id: number, decision: 'pass' | 'reject' | 'skip', note?: string) => Promise<void>;
+}
+
+function formatTokensShort(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
+  return String(n);
+}
+
+function stepProgressBlocks(step: string | undefined, agentStatus: string): number {
+  if (step === 'done' || step === 'verify' || step === 'accepted') return 5;
+  if (step === 'delivered' || step === 'in_review' || step === 'reviewed') return 4;
+  if (step === 'working') return 3;
+  if (step === 'dispatched') return 2;
+  if (step === 'queued') return 1;
+  if (agentStatus === 'done') return 5;
+  if (agentStatus === 'working') return 3;
+  return 1;
+}
+
+export function MissionView(props: MissionViewProps) {
+  const {
+    subView,
+    onChangeSubView,
+    pipeline,
+    nodePlan,
+    planItems = [],
+    tasks,
+    milestones,
+    paneHealth,
+    verifyQueue,
+    events,
+    issues = [],
+    tokenUsage = null,
+    freshness,
+    teamAgents = [],
+    maxConcurrentWorkers = 3,
+    replay,
+    playing = false,
+    replayTs = null,
+    onTogglePlay,
+    onResetLive,
+    onOpenConsole,
+    onStartGrill,
+    onJumpTab,
+    lang,
+    selectedAgent,
+    onSelectAgent,
+    onOpenTaskDossier,
+    onOpenAgentDossier,
+    onVerifySubmit,
+  } = props;
+
+  const visibleTasks = replay ? replay.tasks : tasks;
+  const openTasks = visibleTasks.filter((t) => t.step !== 'done');
+  const doneCount = visibleTasks.filter((t) => t.step === 'done').length;
+
+  const pendingVerify = verifyQueue.filter((v) => v.status === 'pending');
+  const focusVerify = pendingVerify[0] ?? null;
+  const activeTask =
+    (selectedAgent && visibleTasks.find((t) => t.agent === selectedAgent && t.step !== 'done')) ||
+    openTasks[0] ||
+    visibleTasks[0] ||
+    null;
+
+  const workingAgents = paneHealth.filter((p) => p.status === 'working').length;
+  const recentEvents = [...events].slice(-10).reverse();
+  const agentColorMap = buildAgentColorMap(paneHealth);
+
+  const maxSlots = Math.max(1, maxConcurrentWorkers);
+  const openIssues = issues.filter((i) => !i.closed);
+  const blockerIssues = openIssues.filter((i) => i.severity === 'blocker').length;
+  const todoBubblesCount = pipeline.queued + openIssues.length;
+  const badQuietCount = paneHealth.filter((p) => p.quietLevel === 'bad' || p.status === 'blocked').length;
+  const warnQuietCount = paneHealth.filter((p) => p.quietLevel === 'warn').length;
+
+  const orchName = teamAgents.find((a) => a.role.toLowerCase().includes('orchestrator'))?.name ?? 'lead';
+  const workerAgentsList = teamAgents.filter((a) => !isOrchestratorAgent(a, orchName) && !isDeputyAgent(a, orchName));
+  const reviewerCount = teamAgents.filter((a) => a.review).length;
+  const uniqueCliCount = new Set(workerAgentsList.map((a) => a.kind)).size;
+  const singleModelIsolation = uniqueCliCount === 1 && reviewerCount >= 1;
+
+  const activeOwnerPane = activeTask?.agent ? paneHealth.find((p) => p.name === activeTask.agent) : undefined;
+  const activeTeamAgent = activeTask?.agent ? teamAgents.find((a) => a.name === activeTask.agent) : undefined;
+  const worktreeLabel =
+    activeOwnerPane?.worktree ||
+    activeTeamAgent?.worktree ||
+    (activeTask ? `tmpa/t-${activeTask.id}` : 'main');
+  const latestTaskEvent =
+    [...events].reverse().find((e) => (activeTask ? e.task === activeTask.id : true)) ?? null;
+  const latestTaskFile =
+    [...events].reverse().find((e) => (activeTask ? e.task === activeTask.id && Boolean(e.file) : Boolean(e.file)))
+      ?.file ??
+    activeOwnerPane?.deliverable ??
+    activeTeamAgent?.deliverable ??
+    'src/ · docs/';
+
+  const tokBuckets = (tokenUsage?.byTool ?? []).slice(0, 3).map((b) => ({
+    name: b.name,
+    total: b.input + b.cacheRead + b.cacheWrite + b.output,
+  }));
+  const tokTotal = tokenUsage?.total
+    ? tokenUsage.total.input +
+      tokenUsage.total.cacheRead +
+      tokenUsage.total.cacheWrite +
+      tokenUsage.total.output
+    : tokBuckets.reduce((acc, b) => acc + b.total, 0);
+  const tokMax = Math.max(1, ...tokBuckets.map((b) => b.total));
+
+  const milestoneRows = milestones.slice(0, 3).map((m) => {
+    const mTasks = visibleTasks.filter((t) => t.milestoneId === m.id);
+    const mItems = planItems.filter((p) => p.milestone === m.id);
+    const total = mTasks.length > 0 ? mTasks.length : mItems.length;
+    const done =
+      mTasks.length > 0
+        ? mTasks.filter((t) => t.step === 'done').length
+        : mItems.filter((p) => p.status === 'done').length;
+    const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+    return { id: m.id, title: m.title, done, total, pct };
+  });
+
+  const groupedAgents = new Map<string, { color: string; rows: PaneHealthRow[] }>();
+  for (const row of paneHealth) {
+    const gName = row.groupName || 'Team';
+    const cur = groupedAgents.get(gName) ?? { color: row.groupColor || 'cyan', rows: [] };
+    cur.rows.push(row);
+    groupedAgents.set(gName, cur);
+  }
+
+  if (subView === 'roster') {
+    return (
+      <div class="hub-root">
+        <div class="scroll-page" style={{ background: 'rgba(5, 5, 7, 0.92)', padding: '12px' }}>
+          <div class="roster-top-controls" style={{ justifyContent: 'space-between' }}>
+            <button type="button" class="btn-mono is-primary" onClick={() => onChangeSubView('halo')}>
+              {uiT(lang, 'backToHub')}
+            </button>
+            <div class="subview-switch">
+              <button type="button" class="fx-chip" onClick={() => onChangeSubView('halo')}>
+                ✦ {uiT(lang, 'subOpticalHalo')}
+              </button>
+              <button type="button" class="fx-chip is-active" onClick={() => onChangeSubView('roster')}>
+                ▦ {uiT(lang, 'subRosterWall')}
+              </button>
+            </div>
+          </div>
+
+          <section class="pipe7-grid">
+            <div class={`pipe7-station ${pipeline.you > 0 ? 'is-warn' : ''}`}>
+              <b>{uiT(lang, 'pipeYou')}</b>
+              <em>{pipeline.you}</em>
+            </div>
+            <div class="pipe7-station is-on">
+              <b>{uiT(lang, 'pipeLead')}</b>
+              <em>{pipeline.dispatched}</em>
+            </div>
+            <div class={`pipe7-station ${pipeline.working > 0 ? 'is-on' : ''}`}>
+              <b>{uiT(lang, 'pipeWorking')}</b>
+              <em>{pipeline.working}</em>
+            </div>
+            <div class={`pipe7-station ${pipeline.delivered + pipeline.inReview > 0 ? 'is-on' : ''}`}>
+              <b>{uiT(lang, 'pipeReview')}</b>
+              <em>{pipeline.delivered + pipeline.inReview}</em>
+            </div>
+            <div class={`pipe7-station ${pipeline.reviewed + pipeline.accepted > 0 ? 'is-on' : ''}`}>
+              <b>{uiT(lang, 'pipeFinal')}</b>
+              <em>{pipeline.reviewed + pipeline.accepted}</em>
+            </div>
+            <div class={`pipe7-station ${pipeline.verify > 0 ? 'is-warn' : ''}`}>
+              <b>{uiT(lang, 'pipeVerify')}</b>
+              <em>{pipeline.verify}</em>
+            </div>
+            <div class="pipe7-station is-ok">
+              <b>{uiT(lang, 'pipeDone')}</b>
+              <em>{pipeline.done}/{pipeline.total}</em>
+            </div>
+          </section>
+
+          {nodePlan && nodePlan.nodes.length > 0 && (
+            <section class="node-strip-grid">
+              {nodePlan.nodes.map((n) => (
+                <div
+                  key={n.id}
+                  class={`node-mini-card ${n.id === nodePlan.currentNodeId ? 'is-cur' : ''} ${n.status === 'done' ? 'is-done' : ''}`}
+                >
+                  <div class="task-card-top">
+                    <b>{n.name}</b>
+                    <span class={`badge ${n.status === 'done' ? 'done' : n.status === 'doing' ? 'working' : ''}`}>
+                      {uiPlanStatus(lang, n.status)}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '11px', color: 'var(--text-dim)' }}>{n.subtitle}</div>
+                </div>
+              ))}
+            </section>
+          )}
+
+          {Array.from(groupedAgents.entries()).map(([groupName, grp]) => (
+            <section key={groupName} class={`group-band g-${grp.color}`}>
+              <div class="group-band-head">
+                <i class="group-dot" />
+                <b>{groupName}</b>
+                <small>
+                  {grp.rows.length} {uiT(lang, 'membersUnit')} ·{' '}
+                  {grp.rows.filter((r) => r.status === 'working').length} {uiT(lang, 'pipeWorking')}
+                </small>
+              </div>
+              <div class="team-grid">
+                {grp.rows.map((member) => (
+                  <div
+                    key={member.name}
+                    class={`agent-card is-clickable ${member.quietLevel === 'bad' ? 'bad' : member.quietLevel === 'warn' ? 'warn' : ''}`}
+                    onClick={() => onOpenAgentDossier(member)}
+                  >
+                    <div class="task-card-top">
+                      <strong style={{ fontSize: '13px', color: 'var(--accent-bright)' }}>@{member.name}</strong>
+                      <span class={`badge ${member.status}`}>{uiAgentStatus(lang, member.status)}</span>
+                    </div>
+                    <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
+                      {member.role}
+                    </div>
+                    <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', marginBottom: '6px' }}>
+                      <span class="badge">{member.kind}</span>
+                      <span class="badge">{member.runtime}</span>
+                      {member.model && <span class="badge">{member.model}</span>}
+                    </div>
+                    {member.deliverable && (
+                      <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                        {uiT(lang, 'dossierDeliverable')}: {member.deliverable}
+                      </div>
+                    )}
+                    {member.currentTaskTitle && (
+                      <div style={{ fontSize: '11px', color: 'var(--ok)', marginTop: '3px' }}>
+                        #{member.currentTaskId} {member.currentTaskTitle}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </section>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  const isFreshProject = !replay && visibleTasks.length === 0 && planItems.length === 0;
+
+  return (
+    <div class="hub-monolith">
+      {/* Upper ~63% Open Hero Optical Arc Overlay */}
+      <section class="hero-stage-overlay">
+        {isFreshProject && (
+          <div class="ready-onboard-card" aria-label={uiT(lang, 'readyTitle')}>
+            <div class="ready-onboard-head">{uiT(lang, 'readyTitle')}</div>
+            <div class="ready-onboard-sub">{uiT(lang, 'readySub')}</div>
+            <div class="ready-onboard-actions">
+              <button type="button" class="btn btn-pass" onClick={() => onOpenConsole?.()}>
+                {uiT(lang, 'readyActionChat')}
+              </button>
+              <button type="button" class="btn btn-hud" onClick={() => onStartGrill?.()}>
+                {uiT(lang, 'readyActionGrill')}
+              </button>
+            </div>
+          </div>
+        )}
+        <div class="hero-bottom-caption">
+          <div class="hero-stat-line">
+            <b>
+              {doneCount} / {visibleTasks.length}
+            </b>{' '}
+            {uiT(lang, 'pipeDone').toUpperCase()} · <span class="is-rose">{pendingVerify.length}</span>{' '}
+            {uiT(lang, 'pipeVerify').toUpperCase()}
+          </div>
+          <div class="hero-sub-line">{uiT(lang, 'heroSubCaption')}</div>
+        </div>
+      </section>
+
+      {/* Lower ~37% 4x2 Editorial Hairline Telemetry Grid */}
+      <section class="telemetry-grid-8" aria-label="Mission Telemetry Grid">
+        {/* Cell 1: Real-time Event Bus */}
+        <div class="tcell" style={{ ['--stagger' as string]: 0 }}>
+          <div class="tcell-head">
+            <span>{uiT(lang, 'gridFeed')}</span>
+            <small>{events.length}</small>
+          </div>
+          <div class="tcell-body tcell-feed">
+            {recentEvents.slice(0, 5).map((e, idx) => {
+              const tone =
+                e.kind === 'blocked' || e.kind === 'verify_reject'
+                  ? 'is-rose'
+                  : e.kind === 'verify_pass' || e.kind === 'done' || e.kind === 'accept'
+                  ? 'is-mint'
+                  : '';
+              const evRgb = agentColorMap.get(e.who) ?? '156, 163, 175';
+              const linkedTask = e.task != null ? visibleTasks.find((t) => t.id === e.task) : undefined;
+              return (
+                <div
+                  key={e.n}
+                  class={`feed-row ${idx === 0 ? 'is-new' : ''} ${linkedTask ? 'is-clickable' : ''}`}
+                  onClick={() => {
+                    if (linkedTask) onOpenTaskDossier(linkedTask);
+                  }}
+                >
+                  <span class="feed-seq">{String(e.n).padStart(3, '0')}</span>
+                  <span class={`feed-kind ${tone}`}>{uiEventKind(lang, e.kind)}</span>
+                  <span class="feed-msg">
+                    <i class="agent-dot-sm" style={{ background: `rgb(${evRgb})` }} />
+                    <span>
+                      @{e.who}
+                      {e.task ? ` #${e.task}` : ''}: {e.text}
+                    </span>
+                  </span>
+                </div>
+              );
+            })}
+            <div class="feed-foot">
+              <span>LATEST {Math.min(5, recentEvents.length)}</span>
+              <span>BUS #{events.at(-1)?.n ?? 0}</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Cell 2: @deputy Watcher Telemetry + Replay Controls */}
+        <div class="tcell" style={{ ['--stagger' as string]: 1 }}>
+          <div class="tcell-head">
+            <span>{uiT(lang, 'gridVector')}</span>
+            <small>{todoBubblesCount} BUBBLES</small>
+          </div>
+          <div class="tcell-body tcell-vector">
+            <div class="deputy-rows">
+              <div class="deputy-row">
+                <span>{lang === 'zh' ? '守护心跳' : 'HEARTBEAT'}</span>
+                <b class="is-mint">
+                  <i class="fresh-dot is-mint" /> WATCHER LIVE
+                </b>
+              </div>
+              <div class="deputy-row">
+                <span>{lang === 'zh' ? '并发槽位' : 'CONCURRENCY'}</span>
+                <div class="deputy-slot-wrap">
+                  <span class="slot-segs">
+                    {Array.from({ length: maxSlots }, (_, i) => (
+                      <i
+                        key={i}
+                        class={
+                          i < workingAgents
+                            ? workingAgents >= maxSlots
+                              ? 'is-rose'
+                              : 'is-mint'
+                            : ''
+                        }
+                      />
+                    ))}
+                  </span>
+                  <b class={workingAgents >= maxSlots ? 'is-rose' : 'is-mint'}>
+                    {workingAgents}/{maxSlots}
+                  </b>
+                </div>
+              </div>
+              <div class="deputy-row">
+                <span>{lang === 'zh' ? '静默巡检' : 'SILENCE WATCH'}</span>
+                <b class={badQuietCount > 0 ? 'is-rose' : warnQuietCount > 0 ? 'is-amber' : 'is-mint'}>
+                  {badQuietCount > 0
+                    ? `${badQuietCount} ${lang === 'zh' ? '红警 >90m' : 'BAD >90m'}`
+                    : warnQuietCount > 0
+                    ? `${warnQuietCount} ${lang === 'zh' ? '黄警 >45m' : 'WARN >45m'}`
+                    : lang === 'zh'
+                    ? '全员正常 · <45m'
+                    : 'CLEAR · <45m'}
+                </b>
+              </div>
+            </div>
+            <div class="vec-mode-row">
+              <button
+                type="button"
+                class={`vec-pill ${replayTs === null ? 'is-on' : ''}`}
+                onClick={() => onResetLive?.()}
+              >
+                {uiT(lang, 'replayLive')}
+              </button>
+              <button
+                type="button"
+                class={`vec-pill ${playing ? 'is-on' : ''}`}
+                onClick={() => onTogglePlay?.()}
+              >
+                {playing ? uiT(lang, 'pauseLabel') : 'REPLAY'}
+              </button>
+              <button
+                type="button"
+                class={`vec-pill ${replayTs !== null && !playing ? 'is-on' : ''}`}
+                onClick={() => onTogglePlay?.()}
+              >
+                {uiT(lang, 'pauseLabel')}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Cell 3: Active Task & Worktree Live Context */}
+        <div
+          class="tcell is-clickable"
+          style={{ ['--stagger' as string]: 2 }}
+          onClick={() => {
+            if (activeTask) onOpenTaskDossier(activeTask);
+          }}
+        >
+          <div class="tcell-head">
+            <span>{uiT(lang, 'gridWorkspace')}</span>
+            <small>{activeTask ? `#${activeTask.id}` : 'IDLE'}</small>
+          </div>
+          <div class="tcell-body tcell-code">
+            <div class="code-lines">
+              <div class="code-line">
+                <em>001</em>
+                <span>
+                  task = <b>&quot;{activeTask ? activeTask.title : lang === 'zh' ? '等待立项派单' : 'awaiting kickoff'}&quot;</b>
+                </span>
+              </div>
+              <div class="code-line">
+                <em>002</em>
+                <span>
+                  wt = <b class="is-mint">{worktreeLabel}</b> · owner{' '}
+                  <b>@{activeTask?.agent ?? 'lead'}</b>
+                </span>
+              </div>
+              <div class="code-line">
+                <em>003</em>
+                <span>
+                  files = <b>{latestTaskFile}</b> ·{' '}
+                  <b class="is-rose">{activeTask ? uiStep(lang, activeTask.step) : 'idle'}</b>
+                </span>
+              </div>
+              <div class="code-line">
+                <em>004</em>
+                <span>
+                  log ={' '}
+                  <b class="is-mint">
+                    &quot;{(latestTaskEvent?.text ?? 'monitoring').slice(0, 32)}&quot;
+                  </b>
+                  <span class="mono-cursor">█</span>
+                </span>
+              </div>
+            </div>
+            <div class="code-foot">
+              <span>
+                {activeTask?.priority ?? 'P0'} · {activeTask?.milestoneId ?? 'M1'}
+              </span>
+              <span>{uiT(lang, 'dossierTitle').toUpperCase()} ▸</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Cell 4: Human Focus Verify Queue + Real 5-Stage Pipeline Strip */}
+        <div class="tcell" style={{ ['--stagger' as string]: 3 }}>
+          <div class="tcell-head">
+            <span>{uiT(lang, 'gridVerify')}</span>
+            <small>{pendingVerify.length} PEND</small>
+          </div>
+          <div class="tcell-body tcell-verify">
+            {focusVerify ? (
+              <div class="verify-inline">
+                <div class="verify-inline-title" title={focusVerify.summary}>
+                  {focusVerify.sourceAgent && (
+                    <i
+                      class="agent-dot-sm"
+                      style={{
+                        background: `rgb(${agentColorMap.get(focusVerify.sourceAgent) ?? '156, 163, 175'})`,
+                      }}
+                    />
+                  )}
+                  <span>{focusVerify.title}</span>
+                </div>
+                <div class="verify-inline-btns">
+                  <button
+                    type="button"
+                    class="btn-mono is-mint"
+                    onClick={() => void onVerifySubmit(focusVerify.id, 'pass')}
+                  >
+                    {uiT(lang, 'passBtn')}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-mono is-rose"
+                    onClick={() => void onVerifySubmit(focusVerify.id, 'reject')}
+                  >
+                    {uiT(lang, 'rejectBtn')}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-mono"
+                    onClick={() => void onVerifySubmit(focusVerify.id, 'skip')}
+                  >
+                    {uiT(lang, 'skipBtn')}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div class="verify-inline-empty">{uiT(lang, 'verifyEmpty')}</div>
+            )}
+            <div class="pipe-mini-strip" title="Live 5-stage task breakdown">
+              <span>
+                {lang === 'zh' ? '待' : 'Q'} <b>{pipeline.queued}</b>
+              </span>
+              <span class="is-mint">
+                {lang === 'zh' ? '开' : 'W'} <b>{pipeline.working + pipeline.dispatched}</b>
+              </span>
+              <span>
+                {lang === 'zh' ? '审' : 'R'} <b>{pipeline.delivered + pipeline.inReview + pipeline.reviewed}</b>
+              </span>
+              <span class="is-rose">
+                {lang === 'zh' ? '验' : 'V'} <b>{pipeline.verify}</b>
+              </span>
+              <span class="is-mint">
+                {lang === 'zh' ? '完' : 'D'} <b>{pipeline.done}</b>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Cell 5: Task Pipeline / Routes */}
+        <div class="tcell" style={{ ['--stagger' as string]: 4 }}>
+          <div class="tcell-head">
+            <span>{uiT(lang, 'gridRoutes')}</span>
+            <small>{visibleTasks.length} ITEMS</small>
+          </div>
+          <div class="tcell-body tcell-routes">
+            {visibleTasks.slice(0, 4).map((t) => {
+              const agRgb = t.agent ? agentColorMap.get(t.agent) : undefined;
+              return (
+                <div key={t.id} class="route-row is-clickable" onClick={() => onOpenTaskDossier(t)}>
+                  <span class="route-id">#{t.id}</span>
+                  <span class="route-title">
+                    <em class={`route-pri ${t.priority === 'P0' ? 'is-p0' : ''}`}>{t.priority}</em>
+                    <span>{t.title}</span>
+                  </span>
+                  <span class="route-agent">
+                    <i
+                      class="agent-dot-sm"
+                      style={{ background: agRgb ? `rgb(${agRgb})` : 'var(--text-muted)' }}
+                    />
+                    <span>@{t.agent ?? '—'}</span>
+                  </span>
+                  <span class={`route-step ${t.step === 'done' ? 'is-mint' : t.step === 'verify' || t.step === 'blocked' ? 'is-rose' : ''}`}>
+                    {uiStep(lang, t.step)}
+                  </span>
+                </div>
+              );
+            })}
+            <div class="routes-foot">
+              <span>{doneCount}/{visibleTasks.length} {uiT(lang, 'pipeDone').toUpperCase()}</span>
+              <span>{openTasks.length} ACTIVE</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Cell 6: Model Token Cost & Docs <-> Hub Sync */}
+        <div class="tcell is-clickable" style={{ ['--stagger' as string]: 5 }} onClick={() => onJumpTab?.('reports')}>
+          <div class="tcell-head">
+            <span>{uiT(lang, 'gridTelemetry')}</span>
+            <small>{formatTokensShort(tokTotal)} TOK</small>
+          </div>
+          <div class="tcell-body tcell-axis">
+            <div class="tok-rows">
+              {tokBuckets.length > 0 ? (
+                tokBuckets.map((tb) => {
+                  const pct = Math.max(8, Math.round((tb.total / tokMax) * 100));
+                  return (
+                    <div key={tb.name} class="tok-row">
+                      <span class="tok-name">{tb.name}</span>
+                      <div class="tok-bar">
+                        <i style={{ width: `${pct}%` }} />
+                      </div>
+                      <b>{formatTokensShort(tb.total)}</b>
+                    </div>
+                  );
+                })
+              ) : (
+                <div class="tok-empty">{lang === 'zh' ? '暂无模型 Token 记录' : 'No token records yet'}</div>
+              )}
+            </div>
+            <div class="doc-sync-row">
+              <span>docs/ ↔ hub.db</span>
+              <b class={freshness?.stale ? 'is-rose' : 'is-mint'}>
+                {freshness?.stale
+                  ? lang === 'zh'
+                    ? '待刷新'
+                    : 'STALE'
+                  : lang === 'zh'
+                  ? `已同步 · ${freshness?.ageSec ?? 0}s`
+                  : `SYNCED · ${freshness?.ageSec ?? 0}s`}
+              </b>
+            </div>
+            <div class="axis-foot">
+              <span>{tokBuckets.length} MODELS</span>
+              <span>SSE LIVE</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Cell 7: Agent Seats, Real Task Step Bars & Health */}
+        <div class="tcell" style={{ ['--stagger' as string]: 6 }}>
+          <div class="tcell-head">
+            <span>{uiT(lang, 'gridDispatch')}</span>
+            <small>{paneHealth.length}</small>
+          </div>
+          <div class="tcell-body tcell-dispatch">
+            <div class="dispatch-cols">
+              {paneHealth.slice(0, 8).map((ag, idx) => {
+                const agTask =
+                  ag.currentTaskId != null ? visibleTasks.find((t) => t.id === ag.currentTaskId) : undefined;
+                const isWork = ag.status === 'working';
+                const isBad = ag.status === 'blocked' || ag.quietLevel === 'bad';
+                const isWarn = ag.quietLevel === 'warn';
+                const filled = stepProgressBlocks(agTask?.step, ag.status);
+                const agRgb = agentColorMap.get(ag.name) ?? '156, 163, 175';
+                return (
+                  <div
+                    key={ag.name}
+                    class="dispatch-item is-clickable"
+                    onClick={() => {
+                      onSelectAgent(selectedAgent === ag.name ? null : ag.name);
+                      onOpenAgentDossier(ag);
+                    }}
+                  >
+                    <span class="disp-idx">{String(idx + 1).padStart(2, '0')}</span>
+                    <span class="disp-name">
+                      <i
+                        class="agent-dot-sm"
+                        style={{ background: `rgb(${agRgb})`, boxShadow: `0 0 6px rgba(${agRgb}, 0.6)` }}
+                      />
+                      <span>{ag.name}</span>
+                    </span>
+                    <span class="seg-blocks">
+                      {[0, 1, 2, 3, 4].map((b) => (
+                        <i
+                          key={b}
+                          class={
+                            b < filled
+                              ? isBad
+                                ? 'is-rose'
+                                : isWarn
+                                ? 'is-amber'
+                                : isWork
+                                ? 'is-mint'
+                                : 'is-on'
+                              : ''
+                          }
+                        />
+                      ))}
+                    </span>
+                    <span class={`disp-st ${isBad ? 'is-rose' : isWarn ? 'is-amber' : isWork ? 'is-mint' : ''}`}>
+                      {uiAgentStatus(lang, ag.status)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+            <div class="dispatch-foot">
+              <span>
+                {workingAgents} {uiT(lang, 'pipeWorking').toUpperCase()}
+                {singleModelIsolation ? (lang === 'zh' ? ' · 单模型隔离' : ' · 1-MODEL') : ''}
+              </span>
+              <span>{Math.max(0, paneHealth.length - workingAgents)} IDLE</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Cell 8: Milestones Progress & Quality Gates */}
+        <div class="tcell is-clickable" style={{ ['--stagger' as string]: 7 }} onClick={() => onJumpTab?.('plan')}>
+          <div class="tcell-head">
+            <span>{uiT(lang, 'gridMatrix')}</span>
+            <small>{milestones.length} MS</small>
+          </div>
+          <div class="tcell-body tcell-matrix">
+            <div class="ms-rows">
+              {milestoneRows.map((ms) => (
+                <div key={ms.id} class="ms-row">
+                  <span class="ms-id">{ms.id.toUpperCase()}</span>
+                  <div class="ms-bar">
+                    <i
+                      class={ms.pct === 100 ? 'is-mint' : ''}
+                      style={{ width: `${Math.max(ms.pct, ms.total > 0 ? 6 : 0)}%` }}
+                    />
+                  </div>
+                  <b>{ms.pct}%</b>
+                </div>
+              ))}
+            </div>
+            <div class="gate-pills">
+              <span class="gate-pill is-mint">{lang === 'zh' ? 'WT 隔离' : 'WT ISO'}</span>
+              <span class={`gate-pill ${reviewerCount > 0 ? 'is-mint' : 'is-rose'}`}>
+                {lang === 'zh' ? `独立审 ${reviewerCount}` : `REV ${reviewerCount}`}
+              </span>
+              <span class={`gate-pill ${blockerIssues > 0 ? 'is-rose' : 'is-mint'}`}>
+                {lang === 'zh' ? `阻塞 ${blockerIssues}` : `BLK ${blockerIssues}`}
+              </span>
+              <span class="gate-pill">{lang === 'zh' ? '禁Push' : 'NO-PUSH'}</span>
+            </div>
+            <div class="matrix-foot">
+              <span>{doneCount} DONE</span>
+              <span class="is-mint">{openTasks.length} OPEN</span>
+              <span class="is-rose">{pendingVerify.length} REVIEW</span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}

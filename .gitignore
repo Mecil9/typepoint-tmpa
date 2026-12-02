@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.tmpa/
+.tpma/
+.stitch/
+*.db-wal
+*.db-shm
+*.tgz
+.DS_Store

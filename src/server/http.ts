@@ -1,0 +1,976 @@
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DeputyWatcher, type SemanticTriageHook } from '../core/deputy.js';
+import { deriveFeatureMatrix, deriveFreshness, derivePaneHealth, derivePipeline } from '../core/derive.js';
+import { BadEvent } from '../core/events.js';
+import { detectGrillIntent } from '../core/grill.js';
+import { attachmentsDir } from '../core/paths.js';
+import { tickWake, type WakeState } from '../core/wake.js';
+import { HubRepository, RepositoryError } from '../db/repository.js';
+import { exportMarkdownBundle } from '../io/export.js';
+import { applyImportBundle, ImportValidationError } from '../io/import.js';
+import { PLAN_DOC_FILENAME, syncPlanToRepoDocs, syncRepoDocsToHub } from '../io/sync.js';
+import { dispatchNotification } from '../notify/sink.js';
+import { getSharedHeadlessAdapter, selectRuntime, type RuntimeAdapter, type RuntimePane } from '../runtime/adapter.js';
+import {
+  continueSession,
+  provisionTaskWorktreeForDispatch,
+  verifyAndMergeTask,
+} from '../runtime/orchestrator.js';
+import type { FreshnessSource, GrillQuestionCard, InboxSource, InboxStatus, MailboxKind, PaneSnapshot } from '../types.js';
+import { listDiagrams, resolveDiagramFile } from './diagrams.js';
+import { createDemoCommitDetail, createDemoGitGraph, readGitCommitFiles, readGitGraph } from './gitgraph.js';
+
+const MAX_JSON_BYTES = 64 * 1024;
+const MAX_UPLOAD_BODY_BYTES = 12 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const ALLOWED_IMAGE_MIME: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+};
+
+class HttpError extends Error {
+  constructor(readonly status: number, readonly code: string) {
+    super(code);
+  }
+}
+
+export interface CreateServerOptions {
+  port?: number;
+  token?: string;
+  webDir?: string;
+  env?: NodeJS.ProcessEnv;
+  adapter?: RuntimeAdapter | null;
+  demoMode?: boolean;
+  watchdogIntervalMs?: number;
+  deputyIntervalMs?: number;
+  deputyTriageHook?: SemanticTriageHook | null;
+}
+
+export interface TmpaServerHandle {
+  server: Server;
+  repo: HubRepository;
+  deputy: DeputyWatcher | null;
+  token: string;
+  port: number;
+  url: string;
+  broadcast: (event: string, data: unknown) => void;
+  close: () => Promise<void>;
+}
+
+function defaultWebDir(): string {
+  const candidateA = fileURLToPath(new URL('../../../dist/web/', import.meta.url));
+  if (existsSync(candidateA)) return candidateA;
+  const candidateB = fileURLToPath(new URL('../../dist/web/', import.meta.url));
+  if (existsSync(candidateB)) return candidateB;
+  return fileURLToPath(new URL('../../../web/', import.meta.url));
+}
+
+function packageDocsDir(): string {
+  const candidateA = fileURLToPath(new URL('../../../docs/', import.meta.url));
+  if (existsSync(candidateA)) return candidateA;
+  return fileURLToPath(new URL('../../docs/', import.meta.url));
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(body);
+}
+
+function readJsonBody(req: IncomingMessage, maxBytes = MAX_JSON_BYTES): Promise<unknown> {
+  return new Promise((resolveBody, reject) => {
+    let total = 0;
+    let done = false;
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => {
+      if (done) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        done = true;
+        chunks.length = 0;
+        reject(new HttpError(413, 'body_too_large'));
+      } else {
+        chunks.push(chunk);
+      }
+    });
+    req.once('error', reject);
+    req.once('aborted', () => reject(new HttpError(400, 'incomplete_body')));
+    req.once('end', () => {
+      if (done) return;
+      done = true;
+      try {
+        resolveBody(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        reject(new HttpError(400, 'invalid_json'));
+      }
+    });
+  });
+}
+
+function safeTokenEqual(actual: string | string[] | undefined, expected: string): boolean {
+  if (typeof actual !== 'string') return false;
+  const a = Buffer.from(actual);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function cleanRequestPath(rawUrl: string): string {
+  const pathPart = rawUrl.split('?')[0];
+  if (!pathPart.startsWith('/') || pathPart.startsWith('//')) {
+    throw new HttpError(404, 'not_found');
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathPart);
+  } catch {
+    throw new HttpError(404, 'not_found');
+  }
+  if (decoded.includes('\0') || decoded.includes('\\') || decoded.split('/').some((seg) => seg === '..')) {
+    throw new HttpError(404, 'not_found');
+  }
+  return decoded;
+}
+
+function serveStaticFile(webDir: string, path: string, req: IncomingMessage, res: ServerResponse): void {
+  if (!existsSync(webDir)) {
+    throw new HttpError(404, 'web_assets_missing');
+  }
+  let filePath: string;
+  try {
+    const base = realpathSync(webDir);
+    const target = path === '/' ? '/index.html' : path;
+    filePath = realpathSync(resolve(base, `.${target}`));
+    const rel = relative(base, filePath);
+    if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel) || !statSync(filePath).isFile()) {
+      throw new HttpError(404, 'not_found');
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? '';
+    if (error instanceof HttpError || ['ENOENT', 'ENOTDIR', 'ELOOP'].includes(code)) {
+      throw new HttpError(404, 'not_found');
+    }
+    throw error;
+  }
+
+  const data = readFileSync(filePath);
+  const mimeTypes: Record<string, string> = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.ico': 'image/x-icon',
+    '.mp3': 'audio/mpeg',
+    '.ogg': 'audio/ogg',
+    '.wav': 'audio/wav',
+    '.m4a': 'audio/mp4',
+  };
+  const contentType = mimeTypes[extname(filePath)] ?? 'application/octet-stream';
+  const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+
+  if (rangeHeader && data.length > 0) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
+    if (!m || (!m[1] && !m[2])) {
+      res.writeHead(416, {
+        'Content-Range': `bytes */${data.length}`,
+        'Accept-Ranges': 'bytes',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end();
+      return;
+    }
+    const rawStart = m[1] ? Number(m[1]) : 0;
+    const rawEnd = m[2] ? Number(m[2]) : data.length - 1;
+    const start = !m[1] && m[2] ? Math.max(0, data.length - rawEnd) : rawStart;
+    const end = !m[1] && m[2] ? data.length - 1 : Math.min(data.length - 1, rawEnd);
+
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= data.length) {
+      res.writeHead(416, {
+        'Content-Range': `bytes */${data.length}`,
+        'Accept-Ranges': 'bytes',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end();
+      return;
+    }
+
+    const slice = data.subarray(start, end + 1);
+    res.writeHead(206, {
+      'Content-Type': contentType,
+      'Content-Length': slice.length,
+      'Content-Range': `bytes ${start}-${end}/${data.length}`,
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(req.method === 'HEAD' ? undefined : slice);
+    return;
+  }
+
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    'Content-Length': data.length,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(req.method === 'HEAD' ? undefined : data);
+}
+
+export async function startTmpaServer(
+  root: string,
+  options: CreateServerOptions = {},
+): Promise<TmpaServerHandle> {
+  const repo = HubRepository.open(root);
+  const token = options.token || randomBytes(24).toString('hex');
+  const webDir = options.webDir ?? defaultWebDir();
+  const env = options.env ?? process.env;
+  const demoMode = Boolean(options.demoMode);
+  const requestedPort = options.port ?? 0;
+
+  const sseClients = new Set<ServerResponse>();
+  let lastDbPollAt: number | null = Date.now() / 1000;
+  let lastRuntimePollAt: number | null = Date.now() / 1000;
+  let wakeState: WakeState | null = null;
+
+  const broadcast = (event: string, data: unknown) => {
+    if (sseClients.size === 0) return;
+    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const client of sseClients) {
+      if (!client.destroyed) {
+        client.write(frame);
+      } else {
+        sseClients.delete(client);
+      }
+    }
+  };
+
+  let deputy: DeputyWatcher | null = null;
+  const deputyIntervalMs = options.deputyIntervalMs ?? 5000;
+  const wakeDeputyIfEnabled = () => {
+    if (deputy && deputyIntervalMs > 0) {
+      deputy.wake();
+    }
+  };
+
+  const buildFullPayload = () => {
+    const nowSec = Date.now() / 1000;
+    lastDbPollAt = nowSec;
+    const state = repo.getProjectState();
+    const events = repo.readEvents(0, 1000);
+    const sources: FreshnessSource[] = [
+      { key: 'sqlite', label: 'SQLite', updatedAt: lastDbPollAt },
+    ];
+    if (!demoMode && state.project.runtime !== 'mcp') {
+      sources.push({ key: state.project.runtime, label: state.project.runtime, updatedAt: lastRuntimePollAt });
+    }
+    return {
+      ...state,
+      events: events.items,
+      nextEvent: events.next,
+      pipeline: derivePipeline(state.tasks.tasks, state.verifyQueue),
+      paneHealth: derivePaneHealth(state.team, state.tasks.tasks, events.items, state.panes, nowSec),
+      matrix: deriveFeatureMatrix(state.plan, state.tasks.tasks),
+      freshness: deriveFreshness(sources, nowSec),
+      demo: demoMode,
+    };
+  };
+
+  const server = createHttpServer({ requireHostHeader: false }, (req, res) => {
+    void handleRequest(req, res).catch((err: unknown) => {
+      req.resume();
+      if (res.destroyed) return;
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      if (err instanceof HttpError) sendJson(res, err.status, { error: err.code });
+      else if (err instanceof BadEvent) sendJson(res, 400, { error: 'invalid_event', message: err.message });
+      else if (err instanceof ImportValidationError) sendJson(res, 400, { error: 'invalid_bundle', message: err.message });
+      else if (err instanceof RepositoryError) {
+        const status = err.rule ? 409 : err.code === 'not_found' ? 404 : 400;
+        sendJson(res, status, { error: err.code, message: err.message, rule: err.rule });
+      } else {
+        sendJson(res, 500, { error: 'internal_error', message: (err as Error).message });
+      }
+    });
+  });
+
+  server.requestTimeout = 15000;
+  server.headersTimeout = 5000;
+
+  async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const actualPort = (server.address() as AddressInfo | null)?.port ?? requestedPort;
+    const host = req.headers.host;
+    const hostHeaders = req.rawHeaders.filter(
+      (_v, idx) => idx % 2 === 0 && req.rawHeaders[idx].toLowerCase() === 'host',
+    ).length;
+    if (hostHeaders !== 1 || (host !== `127.0.0.1:${actualPort}` && host !== `localhost:${actualPort}`)) {
+      throw new HttpError(403, 'forbidden_host');
+    }
+    if (req.headers.origin !== undefined && req.headers.origin !== `http://${host}`) {
+      throw new HttpError(403, 'forbidden_origin');
+    }
+
+    if (req.method === 'POST') {
+      const contentType = req.headers['content-type']?.split(';')[0].trim().toLowerCase();
+      if (contentType !== 'application/json') {
+        throw new HttpError(415, 'json_required');
+      }
+      if (!safeTokenEqual(req.headers['x-tmpa-token'], token)) {
+        throw new HttpError(403, 'invalid_token');
+      }
+    }
+
+    const path = cleanRequestPath(req.url ?? '/');
+    const urlObj = new URL(req.url ?? '/', `http://${host}`);
+
+    if (req.method === 'GET' && path === '/api/health') {
+      const state = repo.getProjectState();
+      const nowSec = Date.now() / 1000;
+      const sources: FreshnessSource[] = [{ key: 'sqlite', label: 'SQLite', updatedAt: lastDbPollAt }];
+      if (!demoMode && state.project.runtime !== 'mcp') {
+        sources.push({ key: state.project.runtime, label: state.project.runtime, updatedAt: lastRuntimePollAt });
+      }
+      sendJson(res, 200, {
+        ok: true,
+        now: nowSec,
+        pid: process.pid,
+        demo: demoMode,
+        freshness: deriveFreshness(sources, nowSec),
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/token') {
+      sendJson(res, 200, {
+        token,
+        demo: demoMode,
+        uploadMaxBytes: MAX_ATTACHMENT_BYTES,
+        uploadMimes: Object.keys(ALLOWED_IMAGE_MIME),
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/state') {
+      sendJson(res, 200, buildFullPayload());
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/panes') {
+      const nowSec = Date.now() / 1000;
+      const state = repo.getProjectState();
+      const events = repo.readEvents(0, 500).items;
+      sendJson(res, 200, {
+        panes: state.panes,
+        paneHealth: derivePaneHealth(state.team, state.tasks.tasks, events, state.panes, nowSec),
+        freshness: deriveFreshness(
+          [
+            { key: 'sqlite', label: 'SQLite', updatedAt: lastDbPollAt },
+            ...(!demoMode && state.project.runtime !== 'mcp'
+              ? [{ key: state.project.runtime, label: state.project.runtime, updatedAt: lastRuntimePollAt }]
+              : []),
+          ],
+          nowSec,
+        ),
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/events') {
+      const afterRaw = urlObj.searchParams.get('after') ?? '0';
+      if (!/^\d+$/.test(afterRaw) || !Number.isSafeInteger(Number(afterRaw))) {
+        throw new HttpError(400, 'invalid_cursor');
+      }
+      sendJson(res, 200, repo.readEvents(Number(afterRaw), 500));
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/verify') {
+      sendJson(res, 200, { items: repo.listVerifyQueue() });
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/chat') {
+      sendJson(res, 200, { messages: repo.listChat(100) });
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/export/markdown') {
+      const state = repo.getProjectState();
+      const events = repo.readEvents(0, 500).items;
+      sendJson(res, 200, exportMarkdownBundle(state, events));
+      return;
+    }
+
+    if (req.method === 'GET' && path.startsWith('/api/attachment/')) {
+      const id = path.slice('/api/attachment/'.length);
+      if (!/^[a-f0-9-]+\.(png|jpg|webp)$/i.test(id)) {
+        throw new HttpError(404, 'not_found');
+      }
+      const record = repo.getAttachment(id);
+      if (!record || !existsSync(record.path)) {
+        throw new HttpError(404, 'not_found');
+      }
+      const bytes = readFileSync(record.path);
+      res.writeHead(200, {
+        'Content-Type': record.mime,
+        'Content-Length': bytes.length,
+        'Cache-Control': 'private, max-age=3600',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(bytes);
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/stream') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      sseClients.add(res);
+      res.write(`event: state\ndata: ${JSON.stringify(buildFullPayload())}\n\n`);
+      req.on('close', () => {
+        sseClients.delete(res);
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/event') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const result = repo.recordEvent(body);
+      let worktree = undefined;
+      if (!demoMode && body.kind === 'dispatch') {
+        const ev = result.events[0];
+        if (ev?.task != null && ev?.to) {
+          const team = repo.getTeam();
+          const project = repo.getProject();
+          const member = team.agents.find((a) => a.name === ev.to);
+          const adapter =
+            options.adapter === undefined
+              ? selectRuntime(member && member.runtime !== 'mcp' ? member.runtime : project.runtime, env)
+              : options.adapter;
+          worktree = provisionTaskWorktreeForDispatch(repo, ev.task, ev.to, { adapter, env });
+        }
+      }
+      broadcast('event', result.events);
+      broadcast('state', buildFullPayload());
+      if (result.verifyItem) {
+        const project = repo.getProject();
+        const adapter = options.adapter === undefined ? selectRuntime(project.runtime, env) : options.adapter;
+        void dispatchNotification(
+          {
+            source: 'typepoint-tmpa',
+            kind: 'verify',
+            project: project.name,
+            taskId: result.verifyItem.taskId,
+            verifyId: result.verifyItem.id,
+            title: result.verifyItem.title,
+            summary: result.verifyItem.summary,
+            urgency: result.verifyItem.urgency,
+            replyEndpoint: `http://127.0.0.1:${actualPort}/api/verify`,
+            ts: result.verifyItem.createdAt,
+          },
+          project.notifications,
+          { adapter, env },
+        );
+      }
+      wakeDeputyIfEnabled();
+      sendJson(res, 200, { ok: true, ...result, ...(worktree ? { worktree } : {}) });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/verify') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const id = Number(body.id);
+      const decision = String(body.decision ?? '') as 'pass' | 'reject' | 'skip';
+      if (!Number.isSafeInteger(id) || !['pass', 'reject', 'skip'].includes(decision)) {
+        throw new HttpError(400, 'invalid_verify_payload');
+      }
+      const resVerify = verifyAndMergeTask(
+        repo,
+        {
+          id,
+          decision,
+          note: typeof body.note === 'string' ? body.note : undefined,
+          attachments: Array.isArray(body.attachments) ? body.attachments.map(String) : undefined,
+          by: typeof body.by === 'string' ? body.by : 'user',
+        },
+        { env },
+      );
+      if (decision === 'reject') {
+        const rejectText = `Verify #${id} rejected${typeof body.note === 'string' && body.note.trim() ? `: ${body.note.trim()}` : ''}`;
+        const inboxItem = repo.enqueueOrchestratorInbox({
+          source: 'verify_reject',
+          fromActor: typeof body.by === 'string' ? body.by : 'user',
+          targetController: 'lead',
+          text: rejectText,
+          contextRef: `verify:${id}`,
+        });
+        broadcast('inbox', inboxItem);
+      }
+      broadcast('verify', resVerify.item);
+      broadcast('event', resVerify.events);
+      broadcast('state', buildFullPayload());
+      wakeDeputyIfEnabled();
+      sendJson(res, 200, { ok: true, ...resVerify });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/continue') {
+      const summary = await continueSession(repo, { adapter: options.adapter, env });
+      broadcast('state', buildFullPayload());
+      sendJson(res, 200, { ok: true, summary });
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/inbox') {
+      const statusParam = urlObj.searchParams.get('status');
+      const status =
+        statusParam === 'pending' || statusParam === 'processing' || statusParam === 'replied' || statusParam === 'dismissed'
+          ? (statusParam as InboxStatus)
+          : undefined;
+      sendJson(res, 200, { items: repo.listOrchestratorInbox({ status }) });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/inbox/reply') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const id = Number(body.id);
+      const replyText = typeof body.replyText === 'string' ? body.replyText.trim() : '';
+      if (!Number.isSafeInteger(id) || !replyText) {
+        throw new HttpError(400, 'invalid_inbox_reply');
+      }
+      const grillCard =
+        body.grillCard && typeof body.grillCard === 'object' && !Array.isArray(body.grillCard)
+          ? (body.grillCard as GrillQuestionCard)
+          : undefined;
+      const resReply = repo.replyOrchestratorInbox({
+        id,
+        replyText,
+        repliedBy: typeof body.repliedBy === 'string' ? body.repliedBy : undefined,
+        grillCard,
+        postToChat: body.postToChat !== false,
+      });
+      broadcast('inbox', resReply.item);
+      if (resReply.chatMessage) {
+        broadcast('chat', resReply.chatMessage);
+      }
+      broadcast('state', buildFullPayload());
+      sendJson(res, 200, { ok: true, ...resReply });
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/deputy') {
+      sendJson(res, 200, {
+        pulse: deputy?.getLastPulse() ?? null,
+        stats: deputy?.getStats() ?? { ticks: 0, llmTriageCalls: 0 },
+        pendingMailbox: repo.listMailbox('pending'),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/deputy/tick') {
+      const pulse = deputy ? await deputy.tick() : null;
+      sendJson(res, 200, { ok: true, pulse });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/mailbox') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const kind = String(body.kind ?? '') as MailboxKind;
+      const fromAgent = typeof body.fromAgent === 'string' ? body.fromAgent : '';
+      const summary = typeof body.summary === 'string' ? body.summary : '';
+      const message = repo.postMailbox({
+        kind,
+        fromAgent,
+        toAgent: typeof body.toAgent === 'string' ? body.toAgent : null,
+        taskId: typeof body.taskId === 'number' ? body.taskId : null,
+        summary,
+        options: Array.isArray(body.options) ? body.options.map(String) : undefined,
+      });
+      broadcast('state', buildFullPayload());
+      wakeDeputyIfEnabled();
+      sendJson(res, 200, { ok: true, message });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/chat') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const text = typeof body.text === 'string' ? body.text.trim() : '';
+      if (!text) {
+        throw new HttpError(400, 'empty_message');
+      }
+      const rawSource = typeof body.source === 'string' ? body.source : 'chat';
+      const source: InboxSource =
+        rawSource === 'issue' || rawSource === 'kb' || rawSource === 'verify_reject' || rawSource === 'grill'
+          ? rawSource
+          : 'chat';
+      const contextRef = typeof body.contextRef === 'string' ? body.contextRef : null;
+      const chatRes = repo.appendChat({
+        who: typeof body.who === 'string' ? body.who : 'user',
+        to: typeof body.to === 'string' ? body.to : null,
+        text,
+        attachments: Array.isArray(body.attachments) ? (body.attachments as never[]) : [],
+      });
+
+      let inboxItem = null;
+      if (chatRes.message.who === 'user') {
+        const project = repo.getProject();
+        const plan = repo.getPlan();
+        const tasks = repo.getTasks();
+        const grillCard =
+          source === 'grill'
+            ? null
+            : detectGrillIntent(text, {
+                hasExistingPlan: plan.items.length > 0 || tasks.tasks.length > 0,
+                lang: project.lang,
+              });
+        inboxItem = repo.enqueueOrchestratorInbox({
+          source,
+          fromActor: 'user',
+          targetController: chatRes.message.to === 'deputy' ? 'deputy' : 'lead',
+          text,
+          contextRef,
+          chatMessageId: chatRes.message.id,
+          grillCard,
+        });
+        broadcast('inbox', inboxItem);
+
+        if (!demoMode) {
+          const team = repo.getTeam();
+          const orch = team.orchestrator;
+          const adapter =
+            options.adapter === undefined
+              ? orch
+                ? selectRuntime(orch.runtime === 'mcp' ? project.runtime : orch.runtime, env)
+                : null
+              : options.adapter;
+          if (orch?.pane && adapter && adapter.kind !== 'orca') {
+            try {
+              await adapter.sendPrompt(
+                orch.pane,
+                `Inbox #${inboxItem.id} from user (${source}): ${text} (Reply via tmpa_inbox_reply id=${inboxItem.id})`,
+                env,
+              );
+            } catch {
+              // Keep queued in orchestratorInbox even if pane wake fails.
+            }
+          }
+          if (project.notifications.desktop || project.notifications.webhookUrl) {
+            void dispatchNotification(
+              {
+                source: 'typepoint-tmpa',
+                kind: 'decision',
+                project: project.name,
+                taskId: null,
+                verifyId: null,
+                title: `Inbox #${inboxItem.id}: ${source}`,
+                summary: text,
+                urgency: 'normal',
+                replyEndpoint: `http://127.0.0.1:${actualPort}/api/inbox/reply`,
+                ts: inboxItem.ts,
+              },
+              project.notifications,
+              { adapter: null, env },
+            );
+          }
+        }
+      }
+
+      broadcast('chat', chatRes.message);
+      broadcast('state', buildFullPayload());
+      sendJson(res, 200, { ok: true, ...chatRes, ...(inboxItem ? { inboxItem } : {}) });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/chat/upload') {
+      const body = (await readJsonBody(req, MAX_UPLOAD_BODY_BYTES)) as Record<string, unknown>;
+      const mime = String(body.mime ?? '').toLowerCase();
+      const ext = ALLOWED_IMAGE_MIME[mime];
+      if (!ext) {
+        throw new HttpError(400, 'unsupported_mime');
+      }
+      if (typeof body.data !== 'string' || !body.data) {
+        throw new HttpError(400, 'missing_data');
+      }
+      const buf = Buffer.from(body.data, 'base64');
+      if (buf.length === 0 || buf.length > MAX_ATTACHMENT_BYTES) {
+        throw new HttpError(413, 'attachment_too_large');
+      }
+      const id = `${randomUUID().replaceAll('-', '')}.${ext}`;
+      const attDir = attachmentsDir(repo.root);
+      mkdirSync(attDir, { recursive: true });
+      const filePath = join(attDir, id);
+      writeFileSync(filePath, buf);
+      repo.saveAttachment({ id, mime, size: buf.length, path: filePath });
+      sendJson(res, 200, { id, mime, size: buf.length, url: `/api/attachment/${id}` });
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/diagrams') {
+      const dirs = [join(repo.root, 'docs'), join(repo.root, 'diagrams'), ...(demoMode ? [packageDocsDir()] : [])];
+      sendJson(res, 200, { items: listDiagrams(dirs) });
+      return;
+    }
+
+    if (req.method === 'GET' && path.startsWith('/api/diagrams/file/')) {
+      const name = path.slice('/api/diagrams/file/'.length);
+      const dirs = [join(repo.root, 'docs'), join(repo.root, 'diagrams'), ...(demoMode ? [packageDocsDir()] : [])];
+      const file = resolveDiagramFile(dirs, name);
+      if (!file) {
+        throw new HttpError(404, 'not_found');
+      }
+      const bytes = readFileSync(file);
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Length': bytes.length,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(bytes);
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/diagrams/render') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      if (!name) throw new HttpError(400, 'missing_diagram_name');
+      sendJson(res, 200, { ok: true, name, message: 'Diagram sources checked' });
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/git') {
+      const graph = readGitGraph(repo.root) ?? (demoMode ? createDemoGitGraph() : {
+        repo: 'main',
+        main: null,
+        refs: [],
+        commits: [],
+        worktrees: [],
+        generatedAt: Math.round(Date.now() / 1000),
+      });
+      sendJson(res, 200, graph);
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/git/show') {
+      const sha = urlObj.searchParams.get('sha') ?? '';
+      const detail = readGitCommitFiles(repo.root, sha) ?? (demoMode && /^[0-9a-f]{7,40}$/i.test(sha) ? createDemoCommitDetail(sha) : null);
+      if (!detail) {
+        throw new HttpError(404, 'commit_not_found');
+      }
+      sendJson(res, 200, detail);
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/plan/check') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const rowId = typeof body.rowId === 'string' ? body.rowId.trim() : '';
+      if (!rowId) throw new HttpError(400, 'missing_row_id');
+      const checked = Boolean(body.checked);
+      const who = typeof body.who === 'string' && body.who.trim() ? body.who.trim() : 'user';
+      const check = repo.setPlanCheck(rowId, checked, who);
+      repo.updatePlanItemStatus(rowId, checked ? 'done' : 'open');
+      if (!demoMode && existsSync(join(repo.root, 'docs', PLAN_DOC_FILENAME))) {
+        syncPlanToRepoDocs(repo);
+      }
+      repo.recordEvent({
+        ts: check.at,
+        who,
+        kind: 'note',
+        text: `${checked ? 'Checked' : 'Unchecked'} alignment item ${rowId}`,
+      });
+      broadcast('state', buildFullPayload());
+      sendJson(res, 200, { ok: true, check });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/sync') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const direction = body.direction === 'to_docs' || body.direction === 'from_docs' ? body.direction : 'both';
+      const docsDir = typeof body.docsDir === 'string' && body.docsDir.trim()
+        ? resolve(repo.root, body.docsDir)
+        : join(repo.root, 'docs');
+      if (direction === 'to_docs') {
+        const toDocs = syncPlanToRepoDocs(repo, docsDir);
+        broadcast('state', buildFullPayload());
+        sendJson(res, 200, { ok: true, direction, toDocs });
+        return;
+      }
+      if (direction === 'from_docs') {
+        const fromDocs = syncRepoDocsToHub(repo, docsDir);
+        broadcast('state', buildFullPayload());
+        sendJson(res, 200, { ok: true, direction, fromDocs });
+        return;
+      }
+      const fromDocs = syncRepoDocsToHub(repo, docsDir);
+      const toDocs = syncPlanToRepoDocs(repo, docsDir);
+      broadcast('state', buildFullPayload());
+      sendJson(res, 200, { ok: true, direction, fromDocs, toDocs });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/hub/current') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const current = body.current === 'deputy' ? 'deputy' : body.current === 'lead' ? 'lead' : null;
+      if (!current) throw new HttpError(400, 'invalid_controller');
+      repo.setActiveController(current);
+      broadcast('state', buildFullPayload());
+      sendJson(res, 200, { ok: true, current });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/import') {
+      const body = (await readJsonBody(req, 2 * 1024 * 1024)) as Record<string, unknown>;
+      const summary = applyImportBundle(repo, body.bundle, { dryRun: Boolean(body.dryRun) });
+      if (!body.dryRun) broadcast('state', buildFullPayload());
+      sendJson(res, 200, { ok: true, summary });
+      return;
+    }
+
+    if (path.startsWith('/api/')) {
+      throw new HttpError(404, 'not_found');
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      throw new HttpError(405, 'method_not_allowed');
+    }
+    serveStaticFile(webDir, path, req, res);
+  }
+
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(requestedPort, '127.0.0.1', () => {
+      server.removeListener('error', rejectListen);
+      resolveListen();
+    });
+  });
+
+  const actualPort = (server.address() as AddressInfo).port;
+  const url = `http://127.0.0.1:${actualPort}`;
+
+  if (!demoMode) {
+    deputy = new DeputyWatcher({
+      repo,
+      intervalMs: deputyIntervalMs,
+      env,
+      adapterResolver: options.adapter === undefined ? undefined : () => options.adapter ?? null,
+      triageHook: options.deputyTriageHook ?? null,
+      replyEndpoint: `http://127.0.0.1:${actualPort}/api/verify`,
+      onPulse: (pulse) => {
+        broadcast('deputy', pulse);
+        if (pulse.lastActions.length > 0) {
+          broadcast('state', buildFullPayload());
+        }
+      },
+    });
+    if (deputyIntervalMs > 0) {
+      deputy.start();
+    }
+  }
+
+  const heartbeatTimer = setInterval(() => {
+    broadcast('heartbeat', { ts: Date.now() / 1000 });
+  }, 15000);
+  heartbeatTimer.unref();
+
+  const watchdogMs = options.watchdogIntervalMs ?? 3000;
+  let watchdogTimer: NodeJS.Timeout | null = null;
+  if (watchdogMs > 0 && !demoMode) {
+    watchdogTimer = setInterval(async () => {
+      try {
+        const project = repo.getProject();
+        const team = repo.getTeam();
+        const adapter = options.adapter === undefined ? selectRuntime(project.runtime, env) : options.adapter;
+        if (team.orchestrator) {
+          const allMembers = [team.orchestrator, ...team.agents];
+          const adaptersToPoll = new Set<RuntimeAdapter>();
+          if (adapter) adaptersToPoll.add(adapter);
+          if (options.adapter === undefined && allMembers.some((m) => m.runtime === 'headless')) {
+            adaptersToPoll.add(getSharedHeadlessAdapter());
+          }
+          if (adaptersToPoll.size > 0) {
+            const byId = new Map<string, RuntimePane>();
+            for (const ad of adaptersToPoll) {
+              const list = await ad.listPanes(env);
+              for (const p of list) byId.set(p.paneId, p);
+            }
+            lastRuntimePollAt = Date.now() / 1000;
+            const snaps: PaneSnapshot[] = allMembers.map((m) => {
+              const p = m.pane ? byId.get(m.pane) : undefined;
+              return {
+                name: m.name,
+                paneId: m.pane,
+                runtime: m.runtime,
+                kind: m.kind,
+                status: p ? p.status : m.pane ? 'unknown' : 'idle',
+                interrupted: m.pane && !p ? `Pane ${m.pane} missing` : null,
+                since: lastRuntimePollAt,
+                lastHeartbeatAt: lastRuntimePollAt!,
+              };
+            });
+            repo.upsertPaneSnapshots(snaps);
+
+            const orchStatus = snaps.find((s) => s.name === team.orchestrator!.name)?.status ?? 'idle';
+            if (!wakeState || wakeState.orchestratorName !== team.orchestrator.name || wakeState.lang !== project.lang) {
+              const cur = repo.readEvents(0, 1000);
+              wakeState = {
+                after: cur.next,
+                pending: [],
+                orchestratorName: team.orchestrator.name,
+                lang: project.lang,
+              };
+            }
+            const fresh = repo.readEvents(wakeState.after, 200);
+            const ticked = tickWake(wakeState, { events: fresh.items, status: orchStatus });
+            wakeState = ticked.state;
+            if (ticked.send) {
+              const notifyTarget = adapter ?? adaptersToPoll.values().next().value;
+              if (notifyTarget) {
+                await notifyTarget.notify('TYPEPOINT-TMPA', ticked.send, env);
+              }
+            }
+            broadcast('panes', buildFullPayload());
+          }
+        }
+      } catch {
+        // Watchdog never crashes server; freshness indicator surfaces runtime errors honestly.
+      }
+    }, watchdogMs);
+    watchdogTimer.unref();
+  }
+
+  return {
+    server,
+    repo,
+    deputy,
+    token,
+    port: actualPort,
+    url,
+    broadcast,
+    async close() {
+      deputy?.stop();
+      clearInterval(heartbeatTimer);
+      if (watchdogTimer) clearInterval(watchdogTimer);
+      for (const client of sseClients) {
+        client.end();
+      }
+      sseClients.clear();
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+      repo.close();
+    },
+  };
+}

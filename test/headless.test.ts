@@ -1,0 +1,486 @@
+import assert from 'node:assert/strict';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { HubRepository } from '../src/db/repository.js';
+import { applySchema } from '../src/db/schema.js';
+import { RuntimeError, selectRuntime } from '../src/runtime/adapter.js';
+import { HeadlessAdapter } from '../src/runtime/headless.js';
+import { OrcaAdapter } from '../src/runtime/orca.js';
+import { applyTeamProposal } from '../src/runtime/orchestrator.js';
+import type { TeamState } from '../src/types.js';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = 'tmpa-hl-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeFakeBinEnv(binDir: string): NodeJS.ProcessEnv {
+  const nodeDir = dirname(process.execPath);
+  return {
+    ...process.env,
+    PATH: `${binDir}:${nodeDir}:/usr/bin:/bin`,
+  };
+}
+
+function writeFakeCli(binDir: string, name: string, scriptBody: string): string {
+  const file = join(binDir, name);
+  writeFileSync(file, `#!/usr/bin/env node\n${scriptBody}\n`, { mode: 0o755 });
+  chmodSync(file, 0o755);
+  return file;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('WP-3 headless CLI runtime, concurrency guardrails, and reserved orca slot', () => {
+  it('spawns headless CLI, captures streamed output, estimates tokens, and syncs telemetry to HubRepository', async () => {
+    const dir = makeTempDir();
+    const binDir = join(dir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    writeFakeCli(
+      binDir,
+      'claude',
+      `
+const prompt = process.argv.at(-3) || process.argv.at(-1) || '';
+process.stdout.write('chunk-1: working on ' + prompt.slice(0, 32) + '\\n');
+setTimeout(() => {
+  process.stdout.write('chunk-2: 完成任务输出\\n');
+  process.exit(0);
+}, 30);
+`,
+    );
+
+    const env = makeFakeBinEnv(binDir);
+    const repo = HubRepository.init(dir, { name: 'hl-stream', runtime: 'headless', verifyMode: 'none' });
+    const adapter = new HeadlessAdapter({ maxConcurrentWorkers: 3, repo });
+
+    try {
+      const team = await applyTeamProposal(
+        repo,
+        {
+          orchestrator: {
+            name: 'lead',
+            role: 'Orchestrator',
+            kind: 'claude',
+            runtime: 'mcp',
+            model: null,
+            permission: 'default',
+            review: false,
+            pane: null,
+            session: null,
+            createdBy: 'user',
+          },
+          agents: [
+            {
+              name: 'fe',
+              role: 'Frontend Engineer',
+              kind: 'claude',
+              runtime: 'headless',
+              model: null,
+              permission: 'default',
+              review: false,
+              pane: null,
+              session: null,
+              createdBy: 'tmpa',
+            },
+          ],
+        },
+        { adapter, env, cwd: dir },
+      );
+
+      const fe = team.team.agents[0];
+      assert.ok(fe.pane?.startsWith('hl-'));
+      await adapter.sendPrompt(fe.pane!, 'Implement header status bar', env);
+      await adapter.waitForAllIdle(5000);
+
+      const slot = adapter.getSlot(fe.pane!);
+      assert.ok(slot);
+      assert.equal(slot.status, 'idle');
+      assert.equal(slot.lastExitCode, 0);
+      assert.ok(slot.estimatedTokens > 0);
+      assert.equal(slot.logs.length, 2);
+
+      const persistedTeam = repo.getTeam();
+      const persistedFe = persistedTeam.agents.find((a) => a.name === 'fe');
+      assert.ok(persistedFe);
+      assert.equal(persistedFe.lastExitCode, 0);
+      assert.ok((persistedFe.estimatedTokens ?? 0) > 0);
+    } finally {
+      await adapter.waitForAllIdle(2000).catch(() => {});
+      repo.close();
+    }
+  });
+
+  it('transitions to blocked on non-zero CLI exit and records task blocked event', async () => {
+    const dir = makeTempDir();
+    const binDir = join(dir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    writeFakeCli(
+      binDir,
+      'codex',
+      `
+process.stderr.write('Fatal CLI compilation failure\\n');
+process.exit(2);
+`,
+    );
+
+    const env = makeFakeBinEnv(binDir);
+    const repo = HubRepository.init(dir, { name: 'hl-fail', runtime: 'headless', verifyMode: 'none' });
+    const adapter = new HeadlessAdapter({ maxConcurrentWorkers: 3, repo });
+
+    try {
+      await applyTeamProposal(
+        repo,
+        {
+          orchestrator: {
+            name: 'lead',
+            role: 'Orchestrator',
+            kind: 'claude',
+            runtime: 'mcp',
+            model: null,
+            permission: 'default',
+            review: false,
+            pane: null,
+            session: null,
+            createdBy: 'user',
+          },
+          agents: [
+            {
+              name: 'be',
+              role: 'Backend Engineer',
+              kind: 'codex',
+              runtime: 'headless',
+              model: null,
+              permission: 'default',
+              review: false,
+              pane: null,
+              session: null,
+              createdBy: 'tmpa',
+            },
+          ],
+        },
+        { adapter, env, cwd: dir },
+      );
+
+      const task = repo.addTask('Compile backend module');
+      repo.recordEvent({ who: 'lead', kind: 'dispatch', to: 'be', task: task.id, text: 'Run build' });
+      repo.recordEvent({ who: 'be', kind: 'start', task: task.id, text: 'Running' });
+
+      const bePane = repo.getTeam().agents[0].pane!;
+      await adapter.sendPrompt(bePane, 'Run build', env, { taskId: task.id });
+      await adapter.waitForAllIdle(5000);
+
+      const slot = adapter.getSlot(bePane)!;
+      assert.equal(slot.status, 'blocked');
+      assert.equal(slot.lastExitCode, 2);
+      assert.match(slot.lastError ?? '', /exited with code 2/i);
+
+      const updatedTask = repo.getTasks().tasks.find((t) => t.id === task.id)!;
+      assert.equal(updatedTask.step, 'blocked');
+    } finally {
+      await adapter.waitForAllIdle(2000).catch(() => {});
+      repo.close();
+    }
+  });
+
+  it('aborts interactive trust prompts cleanly into blocked without writing to stdin', async () => {
+    const dir = makeTempDir();
+    const binDir = join(dir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const stdinMarker = join(dir, 'stdin-bytes.txt');
+    writeFakeCli(
+      binDir,
+      'claude',
+      `
+const fs = require('node:fs');
+process.stdin.on('data', (chunk) => {
+  fs.appendFileSync(${JSON.stringify(stdinMarker)}, chunk);
+  process.exit(99);
+});
+process.stdout.write('Do you trust the files in this folder? [y/N]\\n');
+setTimeout(() => process.exit(0), 2000);
+`,
+    );
+
+    const env = makeFakeBinEnv(binDir);
+    const repo = HubRepository.init(dir, { name: 'hl-trust', runtime: 'headless', verifyMode: 'none' });
+    const adapter = new HeadlessAdapter({ repo });
+
+    try {
+      const paneId = await adapter.splitPane('', 'right', dir);
+      await adapter.startAgent('sec', 'claude', paneId, [], env);
+      await adapter.sendPrompt(paneId, 'Audit workspace', env);
+      await adapter.waitForAllIdle(5000);
+
+      const slot = adapter.getSlot(paneId)!;
+      assert.equal(slot.status, 'blocked');
+      assert.match(slot.lastError ?? '', /trust/i);
+      let wroteStdin = false;
+      try {
+        readFileSync(stdinMarker, 'utf8');
+        wroteStdin = true;
+      } catch {
+        wroteStdin = false;
+      }
+      assert.equal(wroteStdin, false);
+    } finally {
+      await adapter.waitForAllIdle(2000).catch(() => {});
+      repo.close();
+    }
+  });
+
+  it('isolates single-model multi-role sessions with distinct env, session IDs, and prompts', async () => {
+    const dir = makeTempDir();
+    const binDir = join(dir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const traceFile = join(dir, 'invocations.jsonl');
+
+    writeFakeCli(
+      binDir,
+      'claude',
+      `
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(traceFile)}, JSON.stringify({
+  agent: process.env.TMPA_AGENT_NAME,
+  role: process.env.TMPA_AGENT_ROLE,
+  review: process.env.TMPA_AGENT_REVIEW,
+  session: process.env.TMPA_SESSION_ID,
+  argv: process.argv.slice(2),
+}) + '\\n');
+process.stdout.write('done\\n');
+`,
+    );
+
+    const env = makeFakeBinEnv(binDir);
+    const repo = HubRepository.init(dir, { name: 'hl-single-model', runtime: 'headless', verifyMode: 'none' });
+    const adapter = new HeadlessAdapter({ maxConcurrentWorkers: 3, repo });
+
+    try {
+      const proposal: TeamState = {
+        orchestrator: {
+          name: 'lead',
+          role: 'Orchestrator',
+          kind: 'claude',
+          runtime: 'mcp',
+          model: null,
+          permission: 'default',
+          review: false,
+          pane: null,
+          session: null,
+          createdBy: 'user',
+        },
+        agents: [
+          {
+            name: 'dev',
+            role: 'Implementer',
+            kind: 'claude',
+            runtime: 'headless',
+            model: null,
+            permission: 'default',
+            review: false,
+            pane: null,
+            session: null,
+            createdBy: 'tmpa',
+          },
+          {
+            name: 'rv',
+            role: 'Independent Reviewer',
+            kind: 'claude',
+            runtime: 'headless',
+            model: null,
+            permission: 'default',
+            review: true,
+            pane: null,
+            session: null,
+            createdBy: 'tmpa',
+          },
+        ],
+      };
+
+      const applied = await applyTeamProposal(repo, proposal, { adapter, env, cwd: dir });
+      const devPane = applied.team.agents.find((a) => a.name === 'dev')!.pane!;
+      const rvPane = applied.team.agents.find((a) => a.name === 'rv')!.pane!;
+
+      await adapter.sendPrompt(devPane, 'Implement feature X', env);
+      await adapter.sendPrompt(rvPane, 'Review feature X', env);
+      await adapter.waitForAllIdle(5000);
+
+      const records = readFileSync(traceFile, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { agent: string; role: string; review: string; session: string; argv: string[] });
+
+      assert.equal(records.length, 2);
+      const devRec = records.find((r) => r.agent === 'dev')!;
+      const rvRec = records.find((r) => r.agent === 'rv')!;
+      assert.equal(devRec.review, '0');
+      assert.equal(rvRec.review, '1');
+      assert.notEqual(devRec.session, rvRec.session);
+      assert.match(devRec.argv.join(' '), /Single-Model Multi-Role Isolation/);
+      assert.match(rvRec.argv.join(' '), /independent reviewer/i);
+    } finally {
+      await adapter.waitForAllIdle(2000).catch(() => {});
+      repo.close();
+    }
+  });
+
+  it('caps concurrent headless workers at maxConcurrentWorkers=3 and queues the 4th run', async () => {
+    const dir = makeTempDir();
+    const binDir = join(dir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const activeDir = join(dir, 'active-locks');
+    mkdirSync(activeDir, { recursive: true });
+    const maxFile = join(dir, 'peak.txt');
+
+    writeFakeCli(
+      binDir,
+      'claude',
+      `
+const fs = require('node:fs');
+const path = require('node:path');
+const lockDir = ${JSON.stringify(activeDir)};
+const peakFile = ${JSON.stringify(maxFile)};
+const myLock = path.join(lockDir, process.env.TMPA_AGENT_NAME + '-' + process.pid);
+fs.writeFileSync(myLock, '1');
+const current = fs.readdirSync(lockDir).length;
+let prev = 0;
+try { prev = Number(fs.readFileSync(peakFile, 'utf8')); } catch {}
+if (current > prev) fs.writeFileSync(peakFile, String(current));
+setTimeout(() => {
+  try { fs.unlinkSync(myLock); } catch {}
+  process.stdout.write('completed ' + process.env.TMPA_AGENT_NAME + '\\n');
+  process.exit(0);
+}, 120);
+`,
+    );
+
+    const env = makeFakeBinEnv(binDir);
+    const repo = HubRepository.init(dir, {
+      name: 'hl-cap',
+      runtime: 'headless',
+      maxConcurrentWorkers: 3,
+      verifyMode: 'none',
+    });
+    const adapter = new HeadlessAdapter({ maxConcurrentWorkers: 3, repo });
+
+    try {
+      const workers = ['w1', 'w2', 'w3', 'w4'].map((name) => ({
+        name,
+        role: 'Worker',
+        kind: 'claude' as const,
+        runtime: 'headless' as const,
+        model: null,
+        permission: 'default' as const,
+        review: false,
+        pane: null,
+        session: null,
+        createdBy: 'tmpa' as const,
+      }));
+
+      const applied = await applyTeamProposal(
+        repo,
+        {
+          orchestrator: {
+            name: 'lead',
+            role: 'Orchestrator',
+            kind: 'claude',
+            runtime: 'mcp',
+            model: null,
+            permission: 'default',
+            review: false,
+            pane: null,
+            session: null,
+            createdBy: 'user',
+          },
+          agents: workers,
+        },
+        { adapter, env, cwd: dir },
+      );
+
+      assert.ok(applied.warnings.some((w) => w.includes('maxConcurrentWorkers=3')));
+
+      for (const w of applied.team.agents) {
+        await adapter.sendPrompt(w.pane!, `Run job for ${w.name}`, env);
+      }
+
+      const midMetrics = adapter.getMetrics();
+      assert.equal(midMetrics.activeRuns, 3);
+      assert.equal(midMetrics.queuedRuns, 1);
+
+      await adapter.waitForAllIdle(5000);
+
+      const endMetrics = adapter.getMetrics();
+      assert.equal(endMetrics.activeRuns, 0);
+      assert.equal(endMetrics.queuedRuns, 0);
+      assert.equal(endMetrics.peakConcurrent, 3);
+
+      const peakObserved = Number(readFileSync(maxFile, 'utf8'));
+      assert.ok(peakObserved <= 3 && peakObserved >= 2);
+    } finally {
+      await adapter.waitForAllIdle(2000).catch(() => {});
+      repo.close();
+    }
+  });
+
+  it('selects headless fallback without multiplexers, reserves orca adapter, and migrates legacy DB projects table', async () => {
+    const dir = makeTempDir();
+    const binDir = join(dir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    writeFakeCli(binDir, 'claude', 'process.exit(0);');
+    writeFakeCli(binDir, 'orca-mcp', 'process.exit(0);');
+
+    const envWithCliNoMux: NodeJS.ProcessEnv = {
+      PATH: `${binDir}:/usr/bin:/bin`,
+    };
+    const autoAdapter = selectRuntime('mcp', envWithCliNoMux);
+    assert.equal(autoAdapter?.kind, 'headless');
+
+    const orcaAdapter = selectRuntime('orca', envWithCliNoMux);
+    assert.ok(orcaAdapter instanceof OrcaAdapter);
+    assert.equal(orcaAdapter.isAvailable(envWithCliNoMux), true);
+    await assert.rejects(
+      () => orcaAdapter.splitPane('', 'right', dir),
+      (err: unknown) => err instanceof RuntimeError && err.code === 'orca_adapter_reserved',
+    );
+
+    // Verify legacy DB CHECK(runtime IN ('herdr','tmux','mcp')) migration
+    const dbDir = makeTempDir('tmpa-mig-');
+    mkdirSync(join(dbDir, '.tmpa'), { recursive: true });
+    const rawDb = new DatabaseSync(join(dbDir, '.tmpa', 'hub.db'));
+    rawDb.exec(`
+      CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        lang TEXT NOT NULL CHECK (lang IN ('en', 'zh')),
+        verify_mode TEXT NOT NULL CHECK (verify_mode IN ('none', 'human')),
+        runtime TEXT NOT NULL CHECK (runtime IN ('herdr', 'tmux', 'mcp')),
+        import_sources_json TEXT NOT NULL,
+        notifications_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO projects VALUES ('default', 'legacy', 'zh', 'human', 'mcp', '[]', '{}', '2026-01-01', '2026-01-01');
+    `);
+    applySchema(rawDb);
+    rawDb.close();
+
+    const repo = HubRepository.open(dbDir);
+    try {
+      const updated = repo.updateProjectSettings({ runtime: 'headless', maxConcurrentWorkers: 4 });
+      assert.equal(updated.runtime, 'headless');
+      assert.equal(updated.maxConcurrentWorkers, 4);
+    } finally {
+      repo.close();
+    }
+  });
+});

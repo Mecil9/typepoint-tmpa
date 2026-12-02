@@ -1,0 +1,88 @@
+:root,
+html[data-preset="mono"] {
+  --bg-void: #050507;
+  --bg-deep: #07070b;
+  --surface-panel: #09090f;
+  --surface-control: #0d0d14;
+  --surface-hover: #14141e;
+  --hud-bg: rgba(7, 7, 11, 0.96);
+  --hud-bg-strong: #09090f;
+  --hud-bg-elevated: #0e0e16;
+  --hud-border: #22222a;
+  --hud-border-strong: #4a4a58;
+
+  --accent: #f4f4f6;
+  --accent-bright: #ffffff;
+  --accent-secondary: #c4b5fd;
+  --accent-soft: rgba(255, 255, 255, 0.08);
+  --accent-glow: rgba(255, 255, 255, 0.22);
+
+  --ok: #93e5c6;
+  --ok-soft: rgba(147, 229, 198, 0.14);
+  --warn: #e592b6;
+  --warn-soft: rgba(229, 146, 182, 0.16);
+  --danger: #f472b6;
+  --danger-soft: rgba(244, 114, 182, 0.18);
+
+  --text-primary: #f4f4f6;
+  --text-secondary: #adaebe;
+  --text-muted: #828294;
+
+  /* Compatibility aliases for subcomponents */
+  --cyan: var(--accent);
+  --emerald: var(--ok);
+  --amber: var(--warn);
+  --crimson: var(--danger);
+  --text-dim: var(--text-secondary);
+  --panel: var(--hud-bg);
+  --line: var(--hud-border);
+  --radius: var(--radius-md);
+
+  --font-sans: "Space Grotesk", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, monospace;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --shadow-hud: none;
+}
+
+html[data-preset="cyan"] {
+  --hud-border: rgba(56, 189, 248, 0.24);
+  --hud-border-strong: rgba(56, 189, 248, 0.54);
+  --accent: #22d3ee;
+  --accent-bright: #7dd3fc;
+  --accent-secondary: #3b82f6;
+  --accent-soft: rgba(34, 211, 238, 0.14);
+  --accent-glow: rgba(34, 211, 238, 0.34);
+}
+
+html[data-preset="amber"] {
+  --hud-border: rgba(245, 158, 11, 0.26);
+  --hud-border-strong: rgba(251, 191, 36, 0.52);
+  --accent: #f59e0b;
+  --accent-bright: #fde68a;
+  --accent-secondary: #fb7185;
+  --accent-soft: rgba(245, 158, 11, 0.14);
+  --accent-glow: rgba(245, 158, 11, 0.34);
+}
+
+html[data-preset="violet"] {
+  --hud-border: rgba(168, 85, 247, 0.26);
+  --hud-border-strong: rgba(192, 132, 252, 0.52);
+  --accent: #a855f7;
+  --accent-bright: #e9d5ff;
+  --accent-secondary: #22d3ee;
+  --accent-soft: rgba(168, 85, 247, 0.16);
+  --accent-glow: rgba(168, 85, 247, 0.36);
+}
+
+html[data-preset="crimson"] {
+  --hud-border: rgba(244, 63, 94, 0.26);
+  --hud-border-strong: rgba(251, 113, 133, 0.52);
+  --accent: #f43f5e;
+  --accent-bright: #fda4af;
+  --accent-secondary: #fb7185;
+  --accent-soft: rgba(244, 63, 94, 0.16);
+  --accent-glow: rgba(244, 63, 94, 0.36);
+}

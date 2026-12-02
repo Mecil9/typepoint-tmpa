@@ -1,0 +1,500 @@
+import { useState } from 'preact/hooks';
+import type { FreshnessReport, Language, PipelineCounts } from '../../src/types.js';
+import type { HaloGlow, HaloPreset } from '../canvas/HaloCoreCanvas.js';
+import { uiT } from '../lib/i18n.js';
+
+export type ActiveTab =
+  | 'hub'
+  | 'plan'
+  | 'features'
+  | 'issues'
+  | 'kb'
+  | 'reports'
+  | 'pages'
+  | 'diagrams'
+  | 'git';
+
+export interface TopBarFxConfig {
+  preset: HaloPreset;
+  glow: HaloGlow;
+  speed: number;
+  scanlines: boolean;
+  cameraDrift: boolean;
+}
+
+function formatTokensShort(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
+  return String(n);
+}
+
+interface TopBarProps {
+  projectName: string;
+  runtimeKind?: string;
+  branchName?: string;
+  pipeline: PipelineCounts;
+  totalTasks: number;
+  doneTasks?: number;
+  currentMilestone?: string;
+  agentCount: number;
+  activeAgents: number;
+  maxConcurrentWorkers?: number;
+  openIssues: number;
+  blockerCount?: number;
+  verifyCount: number;
+  deliveryPct: number;
+  hotIssuesCount: number;
+  totalTokens?: number;
+  freshness: FreshnessReport;
+  bandText?: string;
+  minimalHeader?: boolean;
+  onOpenConsole?: () => void;
+  onOpenRoster?: () => void;
+  sfxEnabled: boolean;
+  onToggleSfx: () => void;
+  bgmEnabled: boolean;
+  onToggleBgm: () => void;
+  tab: ActiveTab;
+  onTab: (tab: ActiveTab) => void;
+  lang: Language;
+  onToggleLang: () => void;
+  demo: boolean;
+  fullscreen: boolean;
+  onToggleFullscreen: () => void;
+  hudVisible: boolean;
+  onToggleHud: () => void;
+  fx: TopBarFxConfig;
+  onChangeFx: (patch: Partial<TopBarFxConfig>) => void;
+}
+
+export function TopBar(props: TopBarProps) {
+  const {
+    projectName,
+    runtimeKind = 'mcp',
+    branchName = 'main',
+    pipeline,
+    totalTasks,
+    doneTasks = 0,
+    currentMilestone = 'M1',
+    agentCount,
+    activeAgents,
+    maxConcurrentWorkers = 3,
+    openIssues,
+    blockerCount = 0,
+    verifyCount,
+    deliveryPct,
+    hotIssuesCount,
+    totalTokens = 0,
+    freshness,
+    minimalHeader = false,
+    onOpenConsole,
+    onOpenRoster,
+    sfxEnabled,
+    onToggleSfx,
+    bgmEnabled,
+    onToggleBgm,
+    tab,
+    onTab,
+    lang,
+    onToggleLang,
+    demo,
+    fullscreen,
+    onToggleFullscreen,
+    onToggleHud,
+    fx,
+    onChangeFx,
+  } = props;
+
+  const [fxOpen, setFxOpen] = useState(false);
+  const [viewsOpen, setViewsOpen] = useState(false);
+
+  const freshLabel = freshness.stale
+    ? `${uiT(lang, 'freshStale')}`
+    : `${uiT(lang, 'freshOk')}${freshness.ageSec != null ? ` ${freshness.ageSec}s` : ''}`;
+
+  const tabs: Array<{ id: ActiveTab; label: string; badge?: number; tone?: 'warn' | 'bad' }> = [
+    { id: 'hub', label: uiT(lang, 'tabHub'), badge: pipeline.you > 0 ? pipeline.you : undefined, tone: 'warn' },
+    { id: 'plan', label: uiT(lang, 'tabPlan') },
+    { id: 'features', label: uiT(lang, 'tabFeatures') },
+    { id: 'issues', label: uiT(lang, 'tabIssues'), badge: hotIssuesCount > 0 ? hotIssuesCount : undefined, tone: 'bad' },
+    { id: 'kb', label: uiT(lang, 'tabKb') },
+    { id: 'reports', label: uiT(lang, 'tabReports') },
+    { id: 'pages', label: uiT(lang, 'tabPages') },
+    { id: 'diagrams', label: uiT(lang, 'tabDiagrams') },
+    { id: 'git', label: uiT(lang, 'tabGit') },
+  ];
+
+  const slotPct = Math.min(100, Math.round((activeAgents / Math.max(1, maxConcurrentWorkers)) * 100));
+  const issuePct = openIssues > 0 ? Math.min(100, openIssues * 14) : 0;
+  const verifyPct = verifyCount > 0 ? Math.min(100, verifyCount * 22) : 0;
+  const tokenPct = totalTokens > 0 ? Math.min(100, Math.max(14, Math.round(totalTokens / 3500))) : 8;
+
+  const renderFxControls = () => (
+    <>
+      <div>
+        <div class="fx-section-label">{uiT(lang, 'fxPreset')}</div>
+        <div class="fx-seg fx-seg-4">
+          <button
+            type="button"
+            class={`fx-chip ${fx.preset === 'mono' ? 'is-active' : ''}`}
+            onClick={() => onChangeFx({ preset: 'mono' })}
+          >
+            {uiT(lang, 'fxMono')}
+          </button>
+          <button
+            type="button"
+            class={`fx-chip ${fx.preset === 'cyan' ? 'is-active' : ''}`}
+            onClick={() => onChangeFx({ preset: 'cyan' })}
+          >
+            {uiT(lang, 'fxCyan')}
+          </button>
+          <button
+            type="button"
+            class={`fx-chip ${fx.preset === 'amber' ? 'is-active' : ''}`}
+            onClick={() => onChangeFx({ preset: 'amber' })}
+          >
+            {uiT(lang, 'fxAmber')}
+          </button>
+          <button
+            type="button"
+            class={`fx-chip ${fx.preset === 'violet' ? 'is-active' : ''}`}
+            onClick={() => onChangeFx({ preset: 'violet' })}
+          >
+            {uiT(lang, 'fxViolet')}
+          </button>
+          <button
+            type="button"
+            class={`fx-chip ${fx.preset === 'crimson' ? 'is-active' : ''}`}
+            onClick={() => onChangeFx({ preset: 'crimson' })}
+          >
+            {uiT(lang, 'fxCrimson')}
+          </button>
+        </div>
+      </div>
+
+      <div>
+        <div class="fx-section-label">{uiT(lang, 'fxGlow')}</div>
+        <div class="fx-seg">
+          <button
+            type="button"
+            class={`fx-chip ${fx.glow === 'low' ? 'is-active' : ''}`}
+            onClick={() => onChangeFx({ glow: 'low' })}
+          >
+            {uiT(lang, 'fxLow')}
+          </button>
+          <button
+            type="button"
+            class={`fx-chip ${fx.glow === 'high' ? 'is-active' : ''}`}
+            onClick={() => onChangeFx({ glow: 'high' })}
+          >
+            {uiT(lang, 'fxHigh')}
+          </button>
+          <button
+            type="button"
+            class={`fx-chip ${fx.glow === 'overdrive' ? 'is-active' : ''}`}
+            onClick={() => onChangeFx({ glow: 'overdrive' })}
+          >
+            {uiT(lang, 'fxOverdrive')}
+          </button>
+        </div>
+      </div>
+
+      <div>
+        <div class="fx-section-label">{uiT(lang, 'fxSpeed')}</div>
+        <div class="fx-seg">
+          {[0.5, 1, 1.6].map((spd) => (
+            <button
+              key={spd}
+              type="button"
+              class={`fx-chip ${fx.speed === spd ? 'is-active' : ''}`}
+              onClick={() => onChangeFx({ speed: spd })}
+            >
+              {spd}×
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <label class="fx-toggle-row">
+        <span>{uiT(lang, 'fxScanlines')}</span>
+        <input
+          type="checkbox"
+          checked={fx.scanlines}
+          onChange={(e) => onChangeFx({ scanlines: (e.target as HTMLInputElement).checked })}
+        />
+      </label>
+
+      <label class="fx-toggle-row">
+        <span>{uiT(lang, 'fxAutoCam')}</span>
+        <input
+          type="checkbox"
+          checked={fx.cameraDrift}
+          onChange={(e) => onChangeFx({ cameraDrift: (e.target as HTMLInputElement).checked })}
+        />
+      </label>
+    </>
+  );
+
+  return (
+    <>
+      <header class={`topbar-wrap ${minimalHeader ? 'is-minimal' : ''}`}>
+        {/* Row 1: Single-Row Minimal Editorial Header & 5-Column Clickable Telemetry KPI Strip */}
+        <div class="kpi-header">
+          <div class="kpi-brand">
+            <div class="kpi-brand-title">TYPEPOINT / MULTI-AGENTS</div>
+            <div class="kpi-brand-sub kpi-brand-meta">
+              <i class={`fresh-dot ${freshness.stale ? 'is-rose' : 'is-mint'}`} />
+              <span>
+                {projectName.toUpperCase()} · {branchName} · {runtimeKind.toUpperCase()} ·{' '}
+                {freshness.stale ? 'STALE' : 'LIVE'}
+              </span>
+            </div>
+          </div>
+
+          <button type="button" class="kpi-cell is-clickable" onClick={() => onTab('plan')}>
+            <span class="kpi-label">{uiT(lang, 'kpiMilestone')}</span>
+            <strong class="kpi-val">
+              {currentMilestone} · {deliveryPct}% <small>{doneTasks}/{totalTasks}</small>
+            </strong>
+            <div class="kpi-rule">
+              <i style={{ width: `${Math.min(100, Math.max(10, deliveryPct))}%` }} />
+            </div>
+          </button>
+
+          <button type="button" class="kpi-cell is-clickable" onClick={() => onOpenRoster?.()}>
+            <span class="kpi-label">{uiT(lang, 'kpiConcurrency')}</span>
+            <strong class={`kpi-val ${activeAgents >= maxConcurrentWorkers ? 'is-rose' : activeAgents > 0 ? 'is-mint' : ''}`}>
+              {activeAgents}/{maxConcurrentWorkers}{' '}
+              <small>RUN · {agentCount}{lang === 'zh' ? ' 席' : ''}</small>
+            </strong>
+            <div class="kpi-rule">
+              <i class={activeAgents >= maxConcurrentWorkers ? 'is-rose' : 'is-mint'} style={{ width: `${slotPct}%` }} />
+            </div>
+          </button>
+
+          <button type="button" class="kpi-cell is-clickable" onClick={() => onTab('hub')}>
+            <span class="kpi-label">{uiT(lang, 'kpiVerify')}</span>
+            <strong class={`kpi-val ${verifyCount > 0 ? 'is-mint' : ''}`}>
+              {verifyCount} <small>{verifyCount > 0 ? (lang === 'zh' ? '待处理' : 'ACTION') : 'CLEAR'}</small>
+            </strong>
+            <div class="kpi-rule">
+              <i class="is-mint" style={{ width: `${verifyPct}%` }} />
+            </div>
+          </button>
+
+          <button type="button" class="kpi-cell is-clickable" onClick={() => onTab('issues')}>
+            <span class="kpi-label">{uiT(lang, 'kpiIssues')}</span>
+            <strong class={`kpi-val ${blockerCount > 0 ? 'is-rose' : ''}`}>
+              {openIssues} <small>{blockerCount > 0 ? `${blockerCount} BLK` : 'OK'}</small>
+            </strong>
+            <div class="kpi-rule">
+              <i class={blockerCount > 0 ? 'is-rose' : ''} style={{ width: `${issuePct}%` }} />
+            </div>
+          </button>
+
+          <button type="button" class="kpi-cell is-clickable" onClick={() => onTab('reports')}>
+            <span class="kpi-label">{uiT(lang, 'kpiTokens')}</span>
+            <strong class="kpi-val">
+              {formatTokensShort(totalTokens)} <small>{demo ? 'DEMO' : 'SESSION'}</small>
+            </strong>
+            <div class="kpi-rule">
+              <i style={{ width: `${tokenPct}%` }} />
+            </div>
+          </button>
+        </div>
+
+        {/* Row 2: Slim 9-Tab Bar (hidden on minimal Hub main screen, shown on all subviews/tabs) */}
+        {!minimalHeader && (
+          <div class="topbar nav-strip">
+            <nav class="nav-tabs" aria-label="Primary">
+              {tabs.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  class={`tab-btn ${tab === item.id ? 'on' : ''}`}
+                  onClick={() => onTab(item.id)}
+                >
+                  <span>{item.label}</span>
+                  {item.badge !== undefined && <em class={`tab-count ${item.tone ?? ''}`}>{item.badge}</em>}
+                </button>
+              ))}
+            </nav>
+
+            <div class="topbar-actions">
+              <span class={`pill ${freshness.stale ? 'bad' : ''}`} title={freshLabel}>
+                <i /> {freshLabel}
+              </span>
+
+              {demo && <span class="pill demo">{uiT(lang, 'demoMode')}</span>}
+
+              <div class="fx-anchor">
+                <button
+                  type="button"
+                  class={`btn btn-hud ${fxOpen ? 'is-on' : ''}`}
+                  onClick={() => setFxOpen((v) => !v)}
+                >
+                  ✦ {uiT(lang, 'fxBtn')}
+                </button>
+
+                {fxOpen && (
+                  <div class="fx-popover" role="dialog" aria-label={uiT(lang, 'fxTitle')}>
+                    <div class="fx-header">
+                      <span>{uiT(lang, 'fxTitle')}</span>
+                      <button type="button" class="btn" style={{ padding: '1px 6px' }} onClick={() => setFxOpen(false)}>
+                        ✕
+                      </button>
+                    </div>
+                    {renderFxControls()}
+                  </div>
+                )}
+              </div>
+
+              <button type="button" class="btn btn-hud" onClick={onToggleHud} title="Shortcut: H">
+                {uiT(lang, 'hudHide')}
+              </button>
+
+              <button
+                type="button"
+                class={`btn btn-hud ${bgmEnabled ? 'is-on' : ''}`}
+                onClick={onToggleBgm}
+              >
+                {bgmEnabled ? `♪ ${uiT(lang, 'bgmOn')}` : `✕ ${uiT(lang, 'bgmOff')}`}
+              </button>
+
+              <button
+                type="button"
+                class={`btn btn-hud ${sfxEnabled ? 'is-on' : ''}`}
+                onClick={onToggleSfx}
+              >
+                {sfxEnabled ? `♫ ${uiT(lang, 'sfxOn')}` : `✕ ${uiT(lang, 'sfxOff')}`}
+              </button>
+
+              <button type="button" class="btn btn-hud" onClick={onToggleLang}>
+                {lang === 'en' ? '中文' : 'EN'}
+              </button>
+
+              <button type="button" class="btn btn-hud" onClick={onToggleFullscreen}>
+                {fullscreen ? uiT(lang, 'tvExit') : uiT(lang, 'tvEnter')}
+              </button>
+            </div>
+          </div>
+        )}
+      </header>
+
+      {/* Floating Minimal Top-Right High-Frequency Shortcuts + Views + Ask Lead */}
+      {minimalHeader && (
+        <div class="hero-corner-bar">
+          <button type="button" class="btn-mono" onClick={() => onTab('plan')}>
+            {uiT(lang, 'tabPlan')}
+          </button>
+
+          <button
+            type="button"
+            class={`btn-mono ${hotIssuesCount > 0 ? 'is-rose' : ''}`}
+            onClick={() => onTab('issues')}
+          >
+            {uiT(lang, 'tabIssues')}
+            {openIssues > 0 ? ` ${openIssues}` : ''}
+          </button>
+
+          <div class="views-anchor">
+            <button
+              type="button"
+              class={`btn-mono ${viewsOpen ? 'is-primary' : ''}`}
+              onClick={() => {
+                setViewsOpen((v) => !v);
+                setFxOpen(false);
+              }}
+            >
+              ☰ {uiT(lang, 'viewsBtn')}
+            </button>
+
+            {viewsOpen && (
+              <div class="views-dropdown" role="dialog" aria-label={uiT(lang, 'viewsBtn')}>
+                <div class="fx-header">
+                  <span>{freshLabel}{demo ? ` · ${uiT(lang, 'demoMode')}` : ''}</span>
+                  <button type="button" class="btn" style={{ padding: '1px 6px' }} onClick={() => setViewsOpen(false)}>
+                    ✕
+                  </button>
+                </div>
+
+                <nav class="nav-tabs views-nav-grid" aria-label="Primary">
+                  {tabs.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      class={`tab-btn ${tab === item.id ? 'on' : ''}`}
+                      onClick={() => {
+                        onTab(item.id);
+                        setViewsOpen(false);
+                      }}
+                    >
+                      <span>{item.label}</span>
+                      {item.badge !== undefined && <em class={`tab-count ${item.tone ?? ''}`}>{item.badge}</em>}
+                    </button>
+                  ))}
+                </nav>
+
+                <div class="views-action-row">
+                  <button
+                    type="button"
+                    class="btn-mono"
+                    onClick={() => {
+                      onOpenRoster?.();
+                      setViewsOpen(false);
+                    }}
+                  >
+                    ▦ {uiT(lang, 'subRosterWall')}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-mono"
+                    onClick={() => onToggleLang()}
+                  >
+                    {lang === 'en' ? '中文' : 'EN'}
+                  </button>
+                  <button
+                    type="button"
+                    class={`btn-mono ${bgmEnabled ? 'is-mint' : ''}`}
+                    onClick={onToggleBgm}
+                  >
+                    {bgmEnabled ? `♪ ${uiT(lang, 'bgmOn')}` : `✕ ${uiT(lang, 'bgmOff')}`}
+                  </button>
+                  <button
+                    type="button"
+                    class={`btn-mono ${sfxEnabled ? 'is-mint' : ''}`}
+                    onClick={onToggleSfx}
+                  >
+                    {sfxEnabled ? `♫ ${uiT(lang, 'sfxOn')}` : `✕ ${uiT(lang, 'sfxOff')}`}
+                  </button>
+                  <button type="button" class="btn-mono" onClick={() => { onToggleHud(); setViewsOpen(false); }}>
+                    {uiT(lang, 'hudHide')}
+                  </button>
+                  <button type="button" class="btn-mono" onClick={onToggleFullscreen}>
+                    {fullscreen ? uiT(lang, 'tvExit') : uiT(lang, 'tvEnter')}
+                  </button>
+                </div>
+
+                <div class="views-fx-block">
+                  <button
+                    type="button"
+                    class={`btn-mono ${fxOpen ? 'is-primary' : ''}`}
+                    style={{ width: '100%' }}
+                    onClick={() => setFxOpen((v) => !v)}
+                  >
+                    ✦ {uiT(lang, 'fxTitle')} {fxOpen ? '▲' : '▼'}
+                  </button>
+                  {fxOpen && <div class="views-fx-body">{renderFxControls()}</div>}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <button type="button" class="btn-mono is-primary" onClick={() => onOpenConsole?.()}>
+            ▸ {uiT(lang, 'askLeadShort')}
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
