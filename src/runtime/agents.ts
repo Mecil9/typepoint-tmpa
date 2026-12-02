@@ -59,17 +59,47 @@ export class UnsupportedAgentFeature extends Error {
   }
 }
 
-export function executableExists(name: string, env: NodeJS.ProcessEnv = process.env): boolean {
+export function withStandardUserPath(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const dirs = (env.PATH ?? '').split(delimiter).filter(Boolean);
-  return dirs.some((dir) => {
+  if (!env.HOME || dirs.length === 0) {
+    return env;
+  }
+  const extraDirs = [
+    join(env.HOME, '.local', 'bin'),
+    join(env.HOME, '.npm-global', 'bin'),
+    ...(process.platform === 'darwin' ? ['/opt/homebrew/bin', '/usr/local/bin'] : []),
+  ];
+  const merged = [...dirs];
+  for (const dir of extraDirs) {
+    if (!merged.includes(dir)) {
+      merged.push(dir);
+    }
+  }
+  return { ...env, PATH: merged.join(delimiter) };
+}
+
+function searchDirsForBinary(dirs: readonly string[], name: string): string | null {
+  for (const dir of dirs) {
     const file = join(dir, name);
     try {
       accessSync(file, constants.X_OK);
-      return statSync(file).isFile();
+      if (statSync(file).isFile()) {
+        return file;
+      }
     } catch {
-      return false;
+      // ignore non-existent or non-executable entries
     }
-  });
+  }
+  return null;
+}
+
+export function resolveExecutablePath(name: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  const dirs = (env.PATH ?? '').split(delimiter).filter(Boolean);
+  return searchDirsForBinary(dirs, name);
+}
+
+export function executableExists(name: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return resolveExecutablePath(name, env) !== null;
 }
 
 export function resolveAgentBinary(kind: AgentKind, env: NodeJS.ProcessEnv = process.env): string | null {
@@ -77,6 +107,23 @@ export function resolveAgentBinary(kind: AgentKind, env: NodeJS.ProcessEnv = pro
   if (!spec) return null;
   for (const bin of spec.binaries) {
     if (executableExists(bin, env)) return bin;
+  }
+  return null;
+}
+
+export function resolveAgentBinaryPath(kind: AgentKind, env: NodeJS.ProcessEnv = process.env): string | null {
+  const spec = SPECS[kind];
+  if (!spec) return null;
+  const baseDirs = (env.PATH ?? '').split(delimiter).filter(Boolean);
+  const dirs = [...baseDirs];
+  if (env.HOME && baseDirs.length > 0) {
+    for (const extra of [join(env.HOME, '.local', 'bin'), join(env.HOME, '.npm-global', 'bin')]) {
+      if (!dirs.includes(extra)) dirs.push(extra);
+    }
+  }
+  for (const bin of spec.binaries) {
+    const full = searchDirsForBinary(dirs, bin);
+    if (full) return full;
   }
   return null;
 }
@@ -131,7 +178,7 @@ export function buildHeadlessInvocation(
   options: { env?: NodeJS.ProcessEnv; sessionId?: string } = {},
 ): HeadlessInvocation {
   const env = options.env ?? process.env;
-  const command = resolveAgentBinary(agent.kind, env) ?? SPECS[agent.kind].binaries[0];
+  const command = resolveAgentBinaryPath(agent.kind, env) ?? SPECS[agent.kind].binaries[0];
   const launchArgs = agentLaunchArgs(agent);
   let args: string[];
 
@@ -152,6 +199,7 @@ export function buildHeadlessInvocation(
       break;
   }
 
+  const augmentedPath = withStandardUserPath(env).PATH;
   return {
     command,
     args,
@@ -161,23 +209,41 @@ export function buildHeadlessInvocation(
       TMPA_AGENT_REVIEW: agent.review ? '1' : '0',
       TMPA_SESSION_ID: options.sessionId ?? `${agent.name}-session`,
       CI: '1',
+      ...(augmentedPath ? { PATH: augmentedPath } : {}),
     },
   };
 }
 
-const INTERACTIVE_BLOCK_PATTERNS: ReadonlyArray<{ pattern: RegExp; reason: string }> = [
+const ALWAYS_INTERACTIVE_BLOCK_PATTERNS: ReadonlyArray<{ pattern: RegExp; reason: string }> = [
   { pattern: /do you trust|trust this (folder|directory|workspace)/i, reason: 'Interactive workspace trust confirmation required' },
   { pattern: /proceed\?\s*\[[yY]\/[nN]\]|continue\?\s*\[[yY]\/[nN]\]/, reason: 'Interactive y/N confirmation prompt detected' },
-  { pattern: /please log\s*in|sign in to continue|login required|run .*login/i, reason: 'CLI login required' },
-  { pattern: /authentication required|invalid api key|missing api key|api key not set|unauthorized\b/i, reason: 'Missing or invalid CLI credentials' },
   { pattern: /press enter to continue|waiting for human input/i, reason: 'CLI waiting for interactive confirmation' },
 ];
 
+const CREDENTIAL_BLOCK_PATTERNS: ReadonlyArray<{ pattern: RegExp; reason: string }> = [
+  { pattern: /please log\s*in|sign in to continue|login required|run .*login/i, reason: 'CLI login required' },
+  { pattern: /authentication required|invalid api key|missing api key|api key not set|unauthorized\b/i, reason: 'Missing or invalid CLI credentials' },
+];
+
+const OPTIONAL_MCP_HINT_PATTERN = /\bmcp\b|mcp\.|mcp[_-](?:server|client)/i;
+
 export function detectInteractiveBlock(output: string): string | null {
   if (!output) return null;
-  for (const entry of INTERACTIVE_BLOCK_PATTERNS) {
-    if (entry.pattern.test(output)) {
-      return entry.reason;
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    for (const entry of ALWAYS_INTERACTIVE_BLOCK_PATTERNS) {
+      if (entry.pattern.test(line)) {
+        return entry.reason;
+      }
+    }
+    if (OPTIONAL_MCP_HINT_PATTERN.test(line)) {
+      continue;
+    }
+    for (const entry of CREDENTIAL_BLOCK_PATTERNS) {
+      if (entry.pattern.test(line)) {
+        return entry.reason;
+      }
     }
   }
   return null;

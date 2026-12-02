@@ -98,7 +98,7 @@ export class TmpaApiClient {
     text: string,
     attachments: unknown[] = [],
     to?: string,
-    meta?: { source?: InboxSource; contextRef?: string | null },
+    meta?: { source?: InboxSource; contextRef?: string | null; autoReply?: boolean },
   ) {
     return this.postJson('/api/chat', {
       who: 'user',
@@ -107,6 +107,7 @@ export class TmpaApiClient {
       attachments,
       ...(meta?.source ? { source: meta.source } : {}),
       ...(meta?.contextRef ? { contextRef: meta.contextRef } : {}),
+      ...(meta?.autoReply ? { autoReply: true } : {}),
     });
   }
 

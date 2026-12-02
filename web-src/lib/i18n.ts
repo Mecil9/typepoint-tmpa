@@ -207,6 +207,11 @@ export const UI_TEXT = {
     readySub: 'Describe your goal here or in your host AI (Claude Code / Codex / Cursor / WorkBuddy). Built-in grill-me will clarify scope and sync docs/ + HUD.',
     readyActionChat: '▸ Open Command Console',
     readyActionGrill: '✦ Start Requirement Grill',
+    chatAutoReplyOn: 'Auto-Reply',
+    chatAutoReplyOff: 'Inbox Only',
+    chatAutoReplyTip: 'Automatically invokes a local CLI to answer when host orchestrator has no terminal pane',
+    chatInboxOnlyTip: 'MCP host cannot be pushed directly — click copy to nudge host orchestrator',
+    chatCopyWakeBtn: 'Copy Nudge',
   },
   zh: {
     brand: 'TypePoint Multi-Agents',
@@ -414,6 +419,11 @@ export const UI_TEXT = {
     readySub: '在总控对话窗或宿主 AI（Claude Code / Codex / Cursor / WorkBuddy）描述你的目标，内置 grill-me 将自动追问对齐并写入 docs/ 与大屏。',
     readyActionChat: '▸ 打开总控对话',
     readyActionGrill: '✦ 发起新需求访谈',
+    chatAutoReplyOn: '自动响应',
+    chatAutoReplyOff: '仅留言',
+    chatAutoReplyTip: '宿主总控无终端窗格时，自动调用本机 CLI 实时处理并回复',
+    chatInboxOnlyTip: 'MCP 宿主总控无法反向推送唤醒，可一键复制提醒或开启自动响应',
+    chatCopyWakeBtn: '复制提醒',
   },
 } as const;
 

@@ -51,6 +51,7 @@ interface MissionViewProps {
   onSelectAgent: (name: string | null) => void;
   onOpenTaskDossier: (task: Task) => void;
   onOpenAgentDossier: (agent: PaneHealthRow) => void;
+  onOpenVerifyDossier?: (item: VerifyItem) => void;
   onVerifySubmit: (id: number, decision: 'pass' | 'reject' | 'skip', note?: string) => Promise<void>;
 }
 
@@ -101,6 +102,7 @@ export function MissionView(props: MissionViewProps) {
     onSelectAgent,
     onOpenTaskDossier,
     onOpenAgentDossier,
+    onOpenVerifyDossier,
     onVerifySubmit,
   } = props;
 
@@ -203,13 +205,13 @@ export function MissionView(props: MissionViewProps) {
               <b>{uiT(lang, 'pipeYou')}</b>
               <em>{pipeline.you}</em>
             </div>
-            <div class="pipe7-station is-on">
-              <b>{uiT(lang, 'pipeLead')}</b>
-              <em>{pipeline.dispatched}</em>
+            <div class={`pipe7-station ${pipeline.queued > 0 ? 'is-on' : ''}`}>
+              <b>{uiT(lang, 'pipeQueued')}</b>
+              <em>{pipeline.queued}</em>
             </div>
-            <div class={`pipe7-station ${pipeline.working > 0 ? 'is-on' : ''}`}>
+            <div class={`pipe7-station ${(pipeline.working + pipeline.dispatched) > 0 ? 'is-on' : ''}`}>
               <b>{uiT(lang, 'pipeWorking')}</b>
-              <em>{pipeline.working}</em>
+              <em>{pipeline.working + pipeline.dispatched}</em>
             </div>
             <div class={`pipe7-station ${pipeline.delivered + pipeline.inReview > 0 ? 'is-on' : ''}`}>
               <b>{uiT(lang, 'pipeReview')}</b>
@@ -507,21 +509,41 @@ export function MissionView(props: MissionViewProps) {
         <div class="tcell" style={{ ['--stagger' as string]: 3 }}>
           <div class="tcell-head">
             <span>{uiT(lang, 'gridVerify')}</span>
-            <small>{pendingVerify.length} PEND</small>
+            <small style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+              <span>{pendingVerify.length} PEND</span>
+              {focusVerify && onOpenVerifyDossier && (
+                <button
+                  type="button"
+                  class="verify-detail-btn"
+                  onClick={() => onOpenVerifyDossier(focusVerify)}
+                >
+                  {lang === 'zh' ? '详情 ▸' : 'DETAILS ▸'}
+                </button>
+              )}
+            </small>
           </div>
           <div class="tcell-body tcell-verify">
             {focusVerify ? (
               <div class="verify-inline">
-                <div class="verify-inline-title" title={focusVerify.summary}>
-                  {focusVerify.sourceAgent && (
-                    <i
-                      class="agent-dot-sm"
-                      style={{
-                        background: `rgb(${agentColorMap.get(focusVerify.sourceAgent) ?? '156, 163, 175'})`,
-                      }}
-                    />
+                <div
+                  class={`verify-inline-preview ${onOpenVerifyDossier ? 'is-clickable' : ''}`}
+                  title={focusVerify.summary}
+                  onClick={() => onOpenVerifyDossier?.(focusVerify)}
+                >
+                  <div class="verify-inline-title">
+                    {focusVerify.sourceAgent && (
+                      <i
+                        class="agent-dot-sm"
+                        style={{
+                          background: `rgb(${agentColorMap.get(focusVerify.sourceAgent) ?? '156, 163, 175'})`,
+                        }}
+                      />
+                    )}
+                    <span>{focusVerify.title}</span>
+                  </div>
+                  {focusVerify.summary && (
+                    <div class="verify-inline-summary">{focusVerify.summary}</div>
                   )}
-                  <span>{focusVerify.title}</span>
                 </div>
                 <div class="verify-inline-btns">
                   <button

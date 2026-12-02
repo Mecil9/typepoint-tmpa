@@ -508,7 +508,7 @@ export class TmpaMcpHandler {
                 const wtHint = worktree.ok ? ` Worktree: ${worktree.path} (${worktree.branch}).` : '';
                 const promptText = `Task #${taskId}: ${message}.${wtHint} (Report start/progress/deliver with task=${taskId} who=${to})`;
                 if (adapter instanceof HeadlessAdapter) {
-                  await adapter.sendPrompt(member.pane, promptText, this.env, { taskId });
+                  await adapter.sendPrompt(member.pane, promptText, this.env, { taskId, repo });
                 } else {
                   await adapter.sendPrompt(member.pane, promptText, this.env);
                 }

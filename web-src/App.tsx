@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { snapshotAt } from '../src/core/derive.js';
-import type { ChatAttachment, InboxSource, Language } from '../src/types.js';
+import type { ChatAttachment, InboxSource, Language, VerifyItem } from '../src/types.js';
 import { HaloCoreCanvas } from './canvas/HaloCoreCanvas.js';
 import { CommandChat } from './components/CommandChat.js';
 import { DiagramsView } from './components/DiagramsView.js';
@@ -22,6 +22,48 @@ import { uiT } from './lib/i18n.js';
 import { soundFx } from './lib/soundFx.js';
 
 const LANG_STORAGE_KEY = 'tmpa-lang';
+const FX_STORAGE_KEY = 'tmpa-fx';
+
+const DEFAULT_FX: TopBarFxConfig = {
+  preset: 'mono',
+  glow: 'high',
+  speed: 1,
+  scanlines: true,
+  cameraDrift: true,
+};
+
+function readStoredFx(): TopBarFxConfig {
+  try {
+    const raw = window.localStorage.getItem(FX_STORAGE_KEY);
+    if (!raw) return DEFAULT_FX;
+    const parsed = JSON.parse(raw) as Partial<TopBarFxConfig>;
+    const preset =
+      parsed.preset === 'mono' ||
+      parsed.preset === 'cyan' ||
+      parsed.preset === 'amber' ||
+      parsed.preset === 'violet' ||
+      parsed.preset === 'crimson'
+        ? parsed.preset
+        : DEFAULT_FX.preset;
+    const glow =
+      parsed.glow === 'low' || parsed.glow === 'high' || parsed.glow === 'overdrive'
+        ? parsed.glow
+        : DEFAULT_FX.glow;
+    const speed =
+      typeof parsed.speed === 'number' && Number.isFinite(parsed.speed) && parsed.speed >= 0.25 && parsed.speed <= 2.4
+        ? parsed.speed
+        : DEFAULT_FX.speed;
+    return {
+      preset,
+      glow,
+      speed,
+      scanlines: typeof parsed.scanlines === 'boolean' ? parsed.scanlines : DEFAULT_FX.scanlines,
+      cameraDrift: typeof parsed.cameraDrift === 'boolean' ? parsed.cameraDrift : DEFAULT_FX.cameraDrift,
+    };
+  } catch {
+    return DEFAULT_FX;
+  }
+}
 
 function readStoredLang(): Language | null {
   try {
@@ -63,17 +105,16 @@ export function App() {
   const [bgmEnabled, setBgmEnabled] = useState(() => soundFx.isBgmEnabled());
   const [gitBranch, setGitBranch] = useState<string>('main');
   const [toast, setToast] = useState<string | null>(null);
-  const [fx, setFx] = useState<TopBarFxConfig>({
-    preset: 'mono',
-    glow: 'high',
-    speed: 1,
-    scanlines: true,
-    cameraDrift: true,
-  });
+  const [fx, setFx] = useState<TopBarFxConfig>(() => readStoredFx());
 
   useEffect(() => {
     document.documentElement.dataset.preset = fx.preset;
-  }, [fx.preset]);
+    try {
+      window.localStorage.setItem(FX_STORAGE_KEY, JSON.stringify(fx));
+    } catch {
+      // Ignore storage errors in private browsing modes.
+    }
+  }, [fx]);
 
   useEffect(() => {
     document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
@@ -376,6 +417,26 @@ export function App() {
     showToast(uiT(lang, 'toastVerified'));
   };
 
+  const openVerifyDossier = (item: VerifyItem) => {
+    if (!displayData) return;
+    const pending = displayData.verifyQueue.filter((v) => v.status === 'pending');
+    const idx = Math.max(0, pending.findIndex((v) => v.id === item.id));
+    const task = item.taskId != null ? displayData.tasks.tasks.find((t) => t.id === item.taskId) : undefined;
+    const relatedEvents = displayData.events.filter(
+      (e) =>
+        (item.taskId != null && e.task === item.taskId) ||
+        (item.sourceAgent != null && (e.who === item.sourceAgent || e.to === item.sourceAgent)),
+    );
+    setDossier({
+      kind: 'verify',
+      item,
+      task,
+      events: relatedEvents,
+      queueIndex: idx + 1,
+      queueTotal: Math.max(1, pending.length),
+    });
+  };
+
   const handleTogglePlanCheck = async (rowId: string, checked: boolean) => {
     if (staticFallback) {
       setData((prev) =>
@@ -410,7 +471,7 @@ export function App() {
     text: string,
     attachments: ChatAttachment[],
     to?: string,
-    meta?: { source?: InboxSource; contextRef?: string | null },
+    meta?: { source?: InboxSource; contextRef?: string | null; autoReply?: boolean },
   ) => {
     if (staticFallback) {
       setData((prev) =>
@@ -566,6 +627,14 @@ export function App() {
                 setTab('hub');
                 setSubView('roster');
               }}
+              onOpenVerify={() => {
+                const pending = displayData.verifyQueue.filter((v) => v.status === 'pending');
+                if (pending[0]) {
+                  openVerifyDossier(pending[0]);
+                } else {
+                  setTab('hub');
+                }
+              }}
               sfxEnabled={sfxEnabled}
               onToggleSfx={() => {
                 const next = soundFx.toggle();
@@ -655,6 +724,7 @@ export function App() {
                       events: displayData.events.filter((e) => e.who === agent.name || e.to === agent.name),
                     })
                   }
+                  onOpenVerifyDossier={openVerifyDossier}
                   onVerifySubmit={handleVerifySubmit}
                 />
               )}
@@ -748,6 +818,7 @@ export function App() {
               messages={displayData.chat}
               inbox={displayData.orchestratorInbox ?? []}
               activeController={displayData.activeController ?? 'lead'}
+              orchestratorHasPane={Boolean(displayData.team.orchestrator?.pane)}
               verifyQueue={displayData.verifyQueue}
               hideActionPill={tab === 'hub' && subView === 'halo'}
               hideFab={tab === 'hub' && subView === 'halo'}
@@ -757,6 +828,7 @@ export function App() {
               onSwitchController={handleSwitchController}
               onSend={handleSendChat}
               onUpload={handleUpload}
+              onCopyPrompt={handleCopyMd}
               onJumpToVerify={() => {
                 setTab('hub');
                 setSubView('halo');
@@ -768,6 +840,7 @@ export function App() {
               lang={lang}
               onClose={() => setDossier(null)}
               onAskLead={handleAskLead}
+              onVerifySubmit={handleVerifySubmit}
             />
 
             {toast && <div class="toast">{toast}</div>}

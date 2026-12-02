@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'preact/hooks';
 import type {
   Event,
   IssueRecord,
@@ -5,13 +6,15 @@ import type {
   Language,
   PaneHealthRow,
   Task,
+  VerifyItem,
 } from '../../src/types.js';
 import type { GitCommitDetail } from '../lib/api.js';
-import { uiAgentStatus, uiEventKind, uiIssueStatus, uiStep, uiT } from '../lib/i18n.js';
+import { uiAgentStatus, uiEventKind, uiIssueStatus, uiStep, uiT, uiVerifyMeta } from '../lib/i18n.js';
 
 export type DossierEntity =
   | { kind: 'agent'; agent: PaneHealthRow; tasks: Task[]; events: Event[] }
   | { kind: 'task'; task: Task; events: Event[] }
+  | { kind: 'verify'; item: VerifyItem; task?: Task; events: Event[]; queueIndex: number; queueTotal: number }
   | { kind: 'issue'; issue: IssueRecord }
   | { kind: 'kb'; doc: KbDocRecord }
   | { kind: 'commit'; detail: GitCommitDetail };
@@ -21,9 +24,19 @@ interface DossierDrawerProps {
   lang: Language;
   onClose: () => void;
   onAskLead: (prefill: string) => void;
+  onVerifySubmit?: (id: number, decision: 'pass' | 'reject' | 'skip', note?: string) => Promise<void>;
 }
 
-export function DossierDrawer({ entity, lang, onClose, onAskLead }: DossierDrawerProps) {
+export function DossierDrawer({ entity, lang, onClose, onAskLead, onVerifySubmit }: DossierDrawerProps) {
+  const [verifyNote, setVerifyNote] = useState('');
+  const [verifyBusy, setVerifyBusy] = useState(false);
+
+  const verifyItemId = entity?.kind === 'verify' ? entity.item.id : null;
+  useEffect(() => {
+    setVerifyNote('');
+    setVerifyBusy(false);
+  }, [verifyItemId]);
+
   if (!entity) return null;
 
   let title = uiT(lang, 'dossierTitle');
@@ -35,6 +48,9 @@ export function DossierDrawer({ entity, lang, onClose, onAskLead }: DossierDrawe
   } else if (entity.kind === 'task') {
     title = `#${entity.task.id} · ${entity.task.title}`;
     promptSeed = `Review task #${entity.task.id}: ${entity.task.title}`;
+  } else if (entity.kind === 'verify') {
+    title = entity.item.title;
+    promptSeed = `Verify #${entity.item.id}${entity.task ? ` (Task #${entity.task.id})` : ''}: ${entity.item.title}`;
   } else if (entity.kind === 'issue') {
     title = `${entity.issue.id} · ${entity.issue.title}`;
     promptSeed = `Follow up on issue ${entity.issue.id}: ${entity.issue.title}`;
@@ -45,6 +61,23 @@ export function DossierDrawer({ entity, lang, onClose, onAskLead }: DossierDrawe
     title = `${entity.detail.sha.slice(0, 8)} · ${entity.detail.subject}`;
     promptSeed = `Inspect changes in commit ${entity.detail.sha.slice(0, 8)}: ${entity.detail.subject}`;
   }
+
+  const handleVerifyDecision = async (decision: 'pass' | 'reject' | 'skip') => {
+    if (entity.kind !== 'verify' || !onVerifySubmit || verifyBusy) return;
+    setVerifyBusy(true);
+    try {
+      await onVerifySubmit(entity.item.id, decision, verifyNote.trim() || undefined);
+      setVerifyNote('');
+      onClose();
+    } finally {
+      setVerifyBusy(false);
+    }
+  };
+
+  const verifyChangedFiles =
+    entity.kind === 'verify'
+      ? Array.from(new Set(entity.events.map((e) => e.file).filter((f): f is string => Boolean(f))))
+      : [];
 
   return (
     <div class="dossier-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
@@ -145,6 +178,97 @@ export function DossierDrawer({ entity, lang, onClose, onAskLead }: DossierDrawe
             </>
           )}
 
+          {entity.kind === 'verify' && (
+            <>
+              <div class="dossier-meta">
+                <span class="badge working">
+                  {uiT(lang, 'verifyNow')} · {entity.queueIndex} / {entity.queueTotal}
+                </span>
+                <span class={`badge ${entity.item.urgency === 'high' ? 'p0' : 'p1'}`}>
+                  {uiVerifyMeta(lang, entity.item.kind, entity.item.urgency)}
+                </span>
+                {entity.item.sourceAgent && <span class="badge">@{entity.item.sourceAgent}</span>}
+                {entity.task && (
+                  <>
+                    <span class={`badge ${entity.task.priority.toLowerCase()}`}>
+                      #{entity.task.id} · {entity.task.priority}
+                    </span>
+                    <span class={`badge ${entity.task.step}`}>{uiStep(lang, entity.task.step)}</span>
+                  </>
+                )}
+              </div>
+
+              <div class="dossier-box">
+                <small>{lang === 'zh' ? '交付与验收摘要' : 'Verification Summary'}</small>
+                <div class="dossier-summary-pre">{entity.item.summary}</div>
+              </div>
+
+              {entity.item.options && entity.item.options.length > 0 && (
+                <div class="dossier-box">
+                  <small>{lang === 'zh' ? '预设意见（点击填入备注）' : 'Preset Options'}</small>
+                  <div class="dossier-meta" style={{ marginTop: '4px' }}>
+                    {entity.item.options.map((opt) => (
+                      <button
+                        key={opt}
+                        type="button"
+                        class="btn-mono"
+                        onClick={() => setVerifyNote(opt)}
+                      >
+                        {opt}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {entity.task && (entity.task.worktreeBranch || entity.task.worktreePath) && (
+                <div class="dossier-box">
+                  <small>{uiT(lang, 'dossierWorktree')}</small>
+                  <div>
+                    {entity.task.worktreeBranch && <code>{entity.task.worktreeBranch}</code>}
+                    {entity.task.worktreePath && (
+                      <div style={{ marginTop: '3px', fontSize: '11px', color: 'var(--text-dim)', wordBreak: 'break-all' }}>
+                        {entity.task.worktreePath}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {entity.task?.acceptanceCriteria && (
+                <div class="dossier-box">
+                  <small>{lang === 'zh' ? '验收标准' : 'Acceptance Criteria'}</small>
+                  <div class="dossier-summary-pre">{entity.task.acceptanceCriteria}</div>
+                </div>
+              )}
+
+              {verifyChangedFiles.length > 0 && (
+                <div class="dossier-box">
+                  <small>{uiT(lang, 'dossierChangedFiles')}</small>
+                  <div class="dossier-meta" style={{ marginTop: '4px' }}>
+                    {verifyChangedFiles.map((f) => (
+                      <code key={f} style={{ fontSize: '11px' }}>{f}</code>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {entity.events.length > 0 && (
+                <>
+                  <div class="dossier-section">{uiT(lang, 'recentEvents')} ({entity.events.length})</div>
+                  {entity.events.slice(-10).reverse().map((e) => (
+                    <div key={e.n} class="event-line">
+                      <span class={`badge ${e.kind}`}>{uiEventKind(lang, e.kind)}</span>
+                      <div>
+                        <strong style={{ color: 'var(--cyan)' }}>@{e.who}</strong>: {e.text}
+                      </div>
+                    </div>
+                  ))}
+                </>
+              )}
+            </>
+          )}
+
           {entity.kind === 'issue' && (
             <>
               <div class="dossier-meta">
@@ -216,6 +340,43 @@ export function DossierDrawer({ entity, lang, onClose, onAskLead }: DossierDrawe
             </>
           )}
         </div>
+
+        {entity.kind === 'verify' && onVerifySubmit && (
+          <div class="dossier-verify-actions">
+            <input
+              class="verify-note"
+              value={verifyNote}
+              onInput={(e) => setVerifyNote((e.target as HTMLInputElement).value)}
+              placeholder={uiT(lang, 'notePlaceholder')}
+            />
+            <div class="verify-actions">
+              <button
+                type="button"
+                class="btn btn-pass"
+                disabled={verifyBusy}
+                onClick={() => void handleVerifyDecision('pass')}
+              >
+                ✓ {uiT(lang, 'passBtn')}
+              </button>
+              <button
+                type="button"
+                class="btn btn-reject"
+                disabled={verifyBusy}
+                onClick={() => void handleVerifyDecision('reject')}
+              >
+                ✕ {uiT(lang, 'rejectBtn')}
+              </button>
+              <button
+                type="button"
+                class="btn btn-skip"
+                disabled={verifyBusy}
+                onClick={() => void handleVerifyDecision('skip')}
+              >
+                {uiT(lang, 'skipBtn')}
+              </button>
+            </div>
+          </div>
+        )}
       </aside>
     </div>
   );

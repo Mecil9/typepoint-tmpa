@@ -8,7 +8,7 @@ import {
   detectInstalledAgents,
   detectInteractiveBlock,
   estimateTokensFromText,
-  resolveAgentBinary,
+  resolveAgentBinaryPath,
 } from './agents.js';
 
 export interface HeadlessSlotSnapshot {
@@ -185,6 +185,17 @@ export class HeadlessAdapter implements RuntimeAdapter {
         lastExitCode: slot.lastExitCode,
         lastError: slot.lastError,
       });
+      if (slot.status === 'working' && taskId != null) {
+        const task = repo.getTasks().tasks.find((t) => t.id === taskId);
+        if (task && task.step === 'dispatched' && task.agent === slot.name) {
+          repo.recordEvent({
+            who: slot.name,
+            kind: 'start',
+            task: taskId,
+            text: `Headless worker @${slot.name} started${slot.pid ? ` (pid ${slot.pid})` : ''}`,
+          });
+        }
+      }
       if (slot.status === 'blocked' && taskId != null) {
         const task = repo.getTasks().tasks.find((t) => t.id === taskId);
         if (task && ACTIVE_TASK_STEPS.has(task.step)) {
@@ -313,7 +324,7 @@ export class HeadlessAdapter implements RuntimeAdapter {
       slot.permission = 'auto';
     }
 
-    const bin = resolveAgentBinary(kind, env);
+    const bin = resolveAgentBinaryPath(kind, env);
     if (!bin) {
       slot.status = 'blocked';
       slot.lastError = `Executable not found for ${kind}`;
@@ -335,7 +346,7 @@ export class HeadlessAdapter implements RuntimeAdapter {
     if (!slot) {
       throw new RuntimeError('unknown_pane', `Headless slot not found: ${target}`);
     }
-    const bin = resolveAgentBinary(slot.kind, env);
+    const bin = resolveAgentBinaryPath(slot.kind, env);
     if (!bin) {
       slot.status = 'blocked';
       slot.lastError = `Executable not found for ${slot.kind}`;

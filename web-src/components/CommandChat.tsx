@@ -13,6 +13,7 @@ interface CommandChatProps {
   messages: ChatMessage[];
   inbox?: OrchestratorInboxItem[];
   activeController: 'lead' | 'deputy';
+  orchestratorHasPane?: boolean;
   verifyQueue: VerifyItem[];
   hideActionPill?: boolean;
   hideFab?: boolean;
@@ -24,16 +25,30 @@ interface CommandChatProps {
     text: string,
     attachments: ChatAttachment[],
     to?: string,
-    meta?: { source?: InboxSource; contextRef?: string | null },
+    meta?: { source?: InboxSource; contextRef?: string | null; autoReply?: boolean },
   ) => Promise<void>;
   onUpload?: (mime: string, base64Data: string) => Promise<ChatAttachment>;
+  onCopyPrompt?: (text: string) => void;
   onJumpToVerify?: () => void;
+}
+
+const AUTO_REPLY_STORAGE_KEY = 'tmpa-chat-autoreply';
+
+function readStoredAutoReply(): boolean {
+  try {
+    const raw = window.localStorage.getItem(AUTO_REPLY_STORAGE_KEY);
+    if (raw === '0' || raw === 'false') return false;
+  } catch {
+    // Ignore storage errors
+  }
+  return true;
 }
 
 export function CommandChat({
   messages,
   inbox = [],
   activeController,
+  orchestratorHasPane = false,
   verifyQueue,
   hideActionPill,
   hideFab,
@@ -43,12 +58,14 @@ export function CommandChat({
   onSwitchController,
   onSend,
   onUpload,
+  onCopyPrompt,
   onJumpToVerify,
 }: CommandChatProps) {
   const [open, setOpen] = useState(false);
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [sending, setSending] = useState(false);
+  const [autoReply, setAutoReply] = useState<boolean>(() => readStoredAutoReply());
   const [pendingMeta, setPendingMeta] = useState<{ source?: InboxSource; contextRef?: string | null } | null>(null);
 
   const pendingItems = verifyQueue.filter((v) => v.status === 'pending');
@@ -96,11 +113,26 @@ export function CommandChat({
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  const toggleAutoReply = () => {
+    setAutoReply((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(AUTO_REPLY_STORAGE_KEY, next ? '1' : '0');
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
   const submit = async () => {
     if (!text.trim() || sending) return;
     setSending(true);
     try {
-      await onSend(text.trim(), attachments, activeController, pendingMeta ?? undefined);
+      await onSend(text.trim(), attachments, activeController, {
+        ...(pendingMeta ?? {}),
+        ...(!orchestratorHasPane && autoReply ? { autoReply: true } : {}),
+      });
       setText('');
       setAttachments([]);
       setPendingMeta(null);
@@ -113,7 +145,11 @@ export function CommandChat({
     if (sending) return;
     setSending(true);
     try {
-      await onSend(option, [], activeController, { source: 'grill', contextRef: `inbox:${itemId}` });
+      await onSend(option, [], activeController, {
+        source: 'grill',
+        contextRef: `inbox:${itemId}`,
+        ...(!orchestratorHasPane && autoReply ? { autoReply: true } : {}),
+      });
     } finally {
       setSending(false);
     }
@@ -179,6 +215,16 @@ export function CommandChat({
                 {uiT(lang, 'controllerDeputy')}
               </button>
             </div>
+            {!orchestratorHasPane && (
+              <button
+                type="button"
+                class={`fx-chip chat-mode-chip ${autoReply ? 'is-active' : ''}`}
+                title={uiT(lang, 'chatAutoReplyTip')}
+                onClick={toggleAutoReply}
+              >
+                {autoReply ? `⚡ ${uiT(lang, 'chatAutoReplyOn')}` : `📥 ${uiT(lang, 'chatAutoReplyOff')}`}
+              </button>
+            )}
             <button type="button" class="btn" style={{ padding: '2px 6px' }} onClick={() => setOpen(false)}>
               ✕
             </button>
@@ -190,6 +236,22 @@ export function CommandChat({
               )}
               {inboxPending.length > 0 && (
                 <span class="inbox-chip is-pending">⏳ {inboxPending.length} {uiT(lang, 'inboxPendingBadge')}</span>
+              )}
+              {!orchestratorHasPane && !autoReply && inboxPending.length > 0 && (
+                <button
+                  type="button"
+                  class="inbox-wake-btn"
+                  title={uiT(lang, 'chatInboxOnlyTip')}
+                  onClick={() =>
+                    onCopyPrompt?.(
+                      lang === 'zh'
+                        ? '请调用 tmpa_inbox_pull 拉取并处理看板中控收件箱里的待处理消息。'
+                        : 'Please call tmpa_inbox_pull to inspect and reply to pending Web Console inbox messages.',
+                    )
+                  }
+                >
+                  📋 {uiT(lang, 'chatCopyWakeBtn')}
+                </button>
               )}
             </div>
           )}

@@ -416,4 +416,84 @@ describe('WP-4 hybrid @deputy watcher, structured mailbox, and triage', () => {
       await srv.close();
     }
   });
+
+  it('respects [agent] target tag in task title and never mis-dispatches to another idle worker', async () => {
+    const dir = makeTempDir('tmpa-deputy-target-');
+    const repo = HubRepository.init(dir, {
+      name: 'deputy-target',
+      runtime: 'mcp',
+      maxConcurrentWorkers: 4,
+      verifyMode: 'none',
+    });
+    try {
+      repo.upsertTeam({
+        orchestrator: {
+          name: 'lead',
+          role: 'Orchestrator',
+          kind: 'claude',
+          runtime: 'mcp',
+          model: null,
+          permission: 'default',
+          review: false,
+          pane: null,
+          session: null,
+          createdBy: 'user',
+        },
+        agents: [
+          {
+            name: 'fw-uplink',
+            role: 'Firmware Uplink',
+            kind: 'codex',
+            runtime: 'mcp',
+            model: null,
+            permission: 'default',
+            review: false,
+            pane: null,
+            session: null,
+            createdBy: 'tmpa',
+          },
+          {
+            name: 'be-api',
+            role: 'Backend API',
+            kind: 'gemini',
+            runtime: 'mcp',
+            model: null,
+            permission: 'default',
+            review: false,
+            pane: null,
+            session: null,
+            createdBy: 'tmpa',
+          },
+        ],
+      });
+
+      const busyTask = repo.addTask('[be-api] Initial schema setup', { ts: 1000 });
+      repo.recordEvent({ ts: 1001, who: 'lead', kind: 'dispatch', to: 'be-api', task: busyTask.id, text: 'Go' });
+      repo.recordEvent({ ts: 1002, who: 'be-api', kind: 'start', task: busyTask.id, text: 'Working' });
+
+      const apiTask = repo.addTask('[be-api] Build REST API endpoints', { ts: 1003, priority: 'P0' });
+      const genericTask = repo.addTask('Update shared config docs', { ts: 1004, priority: 'P1' });
+
+      const deputy = new DeputyWatcher({ repo, nowFn: () => 1010 });
+      await deputy.tick();
+
+      // fw-uplink is idle and takes genericTask, while apiTask waits for be-api rather than mis-dispatching
+      const afterFirstTick = repo.getTasks().tasks;
+      assert.equal(afterFirstTick.find((t) => t.id === apiTask.id)?.step, 'queued');
+      assert.equal(afterFirstTick.find((t) => t.id === apiTask.id)?.agent, null);
+      assert.equal(afterFirstTick.find((t) => t.id === genericTask.id)?.step, 'dispatched');
+      assert.equal(afterFirstTick.find((t) => t.id === genericTask.id)?.agent, 'fw-uplink');
+
+      // Once be-api finishes busyTask (verifyMode='none' auto-transitions accept -> done), next deputy tick dispatches apiTask specifically to be-api
+      repo.recordEvent({ ts: 1015, who: 'be-api', kind: 'deliver', task: busyTask.id, text: 'Done' });
+      repo.recordEvent({ ts: 1016, who: 'lead', kind: 'accept', task: busyTask.id, text: 'Accept' });
+
+      await deputy.tick();
+      const afterSecondTick = repo.getTasks().tasks;
+      assert.equal(afterSecondTick.find((t) => t.id === apiTask.id)?.step, 'dispatched');
+      assert.equal(afterSecondTick.find((t) => t.id === apiTask.id)?.agent, 'be-api');
+    } finally {
+      repo.close();
+    }
+  });
 });

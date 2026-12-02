@@ -1,3 +1,4 @@
+import type { ChildProcess } from 'node:child_process';
 import { randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -16,6 +17,8 @@ import { applyImportBundle, ImportValidationError } from '../io/import.js';
 import { PLAN_DOC_FILENAME, syncPlanToRepoDocs, syncRepoDocsToHub } from '../io/sync.js';
 import { dispatchNotification } from '../notify/sink.js';
 import { getSharedHeadlessAdapter, selectRuntime, type RuntimeAdapter, type RuntimePane } from '../runtime/adapter.js';
+import { withStandardUserPath } from '../runtime/agents.js';
+import { launchHeadlessInboxResponder } from '../runtime/inbox-responder.js';
 import {
   continueSession,
   provisionTaskWorktreeForDispatch,
@@ -299,11 +302,12 @@ export async function startTmpaServer(
   const repo = HubRepository.open(root);
   const token = options.token || randomBytes(24).toString('hex');
   const webDir = options.webDir ?? defaultWebDir();
-  const env = options.env ?? process.env;
+  const env = options.env ?? withStandardUserPath(process.env);
   const demoMode = Boolean(options.demoMode);
   const requestedPort = options.port;
 
   const sseClients = new Set<ServerResponse>();
+  const activeResponders = new Set<ChildProcess>();
   let lastDbPollAt: number | null = Date.now() / 1000;
   let lastRuntimePollAt: number | null = Date.now() / 1000;
   let wakeState: WakeState | null = null;
@@ -693,6 +697,8 @@ export async function startTmpaServer(
       });
 
       let inboxItem = null;
+      let autoReplyStatus: 'started' | 'no_cli' | 'already_claimed' | null = null;
+      const autoReply = body.autoReply === true;
       if (chatRes.message.who === 'user') {
         const project = repo.getProject();
         const plan = repo.getPlan();
@@ -734,6 +740,26 @@ export async function startTmpaServer(
             } catch {
               // Keep queued in orchestratorInbox even if pane wake fails.
             }
+          } else if (autoReply) {
+            const launched = launchHeadlessInboxResponder({
+              root: canonicalRoot,
+              repo,
+              inboxItem,
+              env,
+              activeChildren: activeResponders,
+              onClaimed: (claimed) => {
+                broadcast('inbox', claimed);
+                broadcast('state', buildFullPayload());
+              },
+              onReplied: (replied) => {
+                if (replied.chatMessage) {
+                  broadcast('chat', replied.chatMessage);
+                }
+                broadcast('inbox', replied.item);
+                broadcast('state', buildFullPayload());
+              },
+            });
+            autoReplyStatus = launched.started ? 'started' : (launched.reason ?? 'no_cli');
           }
           if (project.notifications.desktop || project.notifications.webhookUrl) {
             void dispatchNotification(
@@ -758,7 +784,12 @@ export async function startTmpaServer(
 
       broadcast('chat', chatRes.message);
       broadcast('state', buildFullPayload());
-      sendJson(res, 200, { ok: true, ...chatRes, ...(inboxItem ? { inboxItem } : {}) });
+      sendJson(res, 200, {
+        ok: true,
+        ...chatRes,
+        ...(inboxItem ? { inboxItem } : {}),
+        ...(autoReply && autoReplyStatus ? { autoReplyStatus } : {}),
+      });
       return;
     }
 
@@ -1025,6 +1056,14 @@ export async function startTmpaServer(
     broadcast,
     async close() {
       deputy?.stop();
+      for (const child of activeResponders) {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+      }
+      activeResponders.clear();
       clearInterval(heartbeatTimer);
       if (watchdogTimer) clearInterval(watchdogTimer);
       for (const client of sseClients) {

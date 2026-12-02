@@ -18,6 +18,7 @@ import {
 } from './io/import.js';
 import { syncPlanToRepoDocs, syncRepoDocsToHub } from './io/sync.js';
 import { startMcpStdioServer } from './mcp/server.js';
+import { withStandardUserPath } from './runtime/agents.js';
 import {
   applyTeamProposal,
   attachMemberPane,
@@ -149,7 +150,7 @@ Usage:
 
 export async function runCli(argv: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}): Promise<number> {
   const cwd = options.cwd ?? process.cwd();
-  const env = options.env ?? process.env;
+  const env = options.env ?? withStandardUserPath(process.env);
   const { positional, flags } = parseFlags(argv);
   const cmd = positional[0];
   const asJson = Boolean(flags.json);
@@ -265,7 +266,7 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
       }
       const child = spawn(process.execPath, spawnArgs, {
         cwd: root,
-        env,
+        env: withStandardUserPath(env),
         detached: true,
         stdio: 'ignore',
       });

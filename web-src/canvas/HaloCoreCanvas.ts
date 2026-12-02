@@ -354,8 +354,9 @@ export class HaloCoreCanvas {
   private beamLerpMap = new Map<string, { len: number; alpha: number; shardClock: number }>();
   private bubbleBodies = new Map<string, CardBubbleBody>();
   private agentColorMap = new Map<string, string>();
+  private taskColorMap = new Map<number, string>();
   private innerNodeBodies = new Map<string, InnerNodeBody>();
-  private innerWallPressures: Array<{ angle: number; strength: number; tone: InnerNodeHit['tone'] }> = [];
+  private innerWallPressures: Array<{ angle: number; strength: number; tone: InnerNodeHit['tone']; accentRgb?: string }> = [];
   private innerRipples: Array<{ angle: number; life: number; tone: InnerNodeHit['tone']; accentRgb?: string }> = [];
   private lastAutoSqueezeTime = 1.8;
   private ringCardSlots: RingCardSlot[] = [];
@@ -363,6 +364,18 @@ export class HaloCoreCanvas {
   private ringKineticBoost = 0;
   private rimFlash = 0;
   private prevTaskSignature = '';
+
+  // Smooth cinematic camera drift & parallax state
+  private camPanX = 0;
+  private camPanY = 0;
+  private camScale = 1;
+  private lastCameraState = {
+    panX: 0,
+    panY: 0,
+    scale: 1,
+    pivotX: 640,
+    pivotY: 310,
+  };
 
   // Far-left Orchestrator semicircle & Deputy supervision/emitter zone state
   private orchestratorHit: ControllerHit | null = null;
@@ -550,9 +563,12 @@ export class HaloCoreCanvas {
 
   public getLayoutSnapshot(): {
     ringScrollOffset: number;
+    camera: { panX: number; panY: number; scale: number; driftEnabled: boolean };
+    ring: { cx: number; cy: number; innerR: number; outerR: number; bandThick: number };
     orchestrator: { name: string; x: number; y: number; r: number } | null;
     deputy: { name: string; x: number; y: number; w: number; h: number } | null;
     ringAgents: string[];
+    ringAgentColors: Record<string, string>;
     cards: Array<{ key: string; x: number; y: number; w: number; h: number }>;
     tethers: Array<{
       key: string;
@@ -570,11 +586,29 @@ export class HaloCoreCanvas {
       r: number;
       squeezing: boolean;
       targetAgent: string | null;
+      accentRgb?: string;
       state: 'spawning' | 'pool' | 'absorbing';
     }>;
   } {
+    const ringAgentColors: Record<string, string> = {};
+    for (const [k, v] of this.agentColorMap.entries()) {
+      ringAgentColors[k] = v;
+    }
     return {
       ringScrollOffset: Number(this.ringScrollOffset.toFixed(4)),
+      camera: {
+        panX: Number(this.lastCameraState.panX.toFixed(2)),
+        panY: Number(this.lastCameraState.panY.toFixed(2)),
+        scale: Number(this.lastCameraState.scale.toFixed(4)),
+        driftEnabled: this.opts.cameraDrift,
+      },
+      ring: {
+        cx: Number(this.lastLayoutGeom.cx.toFixed(1)),
+        cy: Number(this.lastLayoutGeom.cy.toFixed(1)),
+        innerR: Number(this.lastLayoutGeom.innerR.toFixed(1)),
+        outerR: Number(this.lastLayoutGeom.outerR.toFixed(1)),
+        bandThick: Number(this.lastLayoutGeom.bandThick.toFixed(1)),
+      },
       orchestrator: this.orchestratorHit
         ? {
             name: this.orchestratorHit.agentName,
@@ -599,6 +633,7 @@ export class HaloCoreCanvas {
             .filter((n): n is string => Boolean(n)),
         ),
       ),
+      ringAgentColors,
       cards: this.floatingCardHits.map((c) => ({
         key: c.key,
         x: Number(c.x.toFixed(1)),
@@ -608,15 +643,19 @@ export class HaloCoreCanvas {
       })),
       tethers: this.activeSlots
         .filter((s) => !s.isExiting)
-        .map((s) => ({
-          key: s.key,
-          ax: Number(s.ax.toFixed(1)),
-          ay: Number(s.ay.toFixed(1)),
-          gx: Number(s.gutterX.toFixed(1)),
-          cardX: Number(s.cardX.toFixed(1)),
-          midY: Number((s.cardY + s.cardH * 0.5).toFixed(1)),
-          pts: this.samplePlanarTether(s, this.simTime),
-        })),
+        .map((s) => {
+          const pxOff = this.lastCameraState.panX * 0.2;
+          const pyOff = this.lastCameraState.panY * 0.2;
+          return {
+            key: s.key,
+            ax: Number(s.ax.toFixed(1)),
+            ay: Number(s.ay.toFixed(1)),
+            gx: Number((s.gutterX + pxOff * 0.35).toFixed(1)),
+            cardX: Number((s.cardX + pxOff).toFixed(1)),
+            midY: Number((s.cardY + pyOff + s.cardH * 0.5).toFixed(1)),
+            pts: this.samplePlanarTether(s, this.simTime, pxOff, pyOff),
+          };
+        }),
       innerOrbs: this.innerNodeHits.map((n) => ({
         key: n.key,
         x: Number(n.x.toFixed(1)),
@@ -624,8 +663,33 @@ export class HaloCoreCanvas {
         r: Number(n.r.toFixed(1)),
         squeezing: n.squeezing,
         targetAgent: n.targetAgent,
+        accentRgb: n.accentRgb,
         state: n.state,
       })),
+    };
+  }
+
+  private applyCameraTransform(ctx: CanvasRenderingContext2D, parallax = 1): void {
+    const { panX, panY, scale, pivotX, pivotY } = this.lastCameraState;
+    const layerScale = 1 + (scale - 1) * parallax;
+    const layerPanX = panX * parallax;
+    const layerPanY = panY * parallax;
+    if (Math.abs(layerScale - 1) < 1e-5 && Math.abs(layerPanX) < 1e-3 && Math.abs(layerPanY) < 1e-3) {
+      return;
+    }
+    ctx.translate(pivotX + layerPanX, pivotY + layerPanY);
+    ctx.scale(layerScale, layerScale);
+    ctx.translate(-pivotX, -pivotY);
+  }
+
+  private screenToWorld(sx: number, sy: number, parallax = 1): { x: number; y: number } {
+    const { panX, panY, scale, pivotX, pivotY } = this.lastCameraState;
+    const layerScale = Math.max(0.25, 1 + (scale - 1) * parallax);
+    const layerPanX = panX * parallax;
+    const layerPanY = panY * parallax;
+    return {
+      x: (sx - (pivotX + layerPanX)) / layerScale + pivotX,
+      y: (sy - (pivotY + layerPanY)) / layerScale + pivotY,
     };
   }
 
@@ -673,12 +737,12 @@ export class HaloCoreCanvas {
     gapPx: number;
     slotSpan: number;
   } {
-    const rimPad = 14;
+    const rimPad = 16;
     const rIn = innerR + rimPad;
     const rOut = outerR - rimPad;
-    const radialW = Math.max(110, rOut - rIn);
+    const radialW = Math.max(130, rOut - rIn);
     const midR = (rIn + rOut) * 0.5;
-    const slotArcH = Math.max(88, Math.min(108, Math.round(radialW * 0.48)));
+    const slotArcH = Math.max(92, Math.min(116, Math.round(radialW * 0.38)));
     const gapPx = 5;
     const slotSpan = (slotArcH + gapPx) / Math.max(120, midR);
     return { rIn, rOut, radialW, midR, slotArcH, gapPx, slotSpan };
@@ -767,6 +831,8 @@ export class HaloCoreCanvas {
   private getTetherGeometry(
     slot: ActiveBeamSlot,
     simTime: number,
+    pxOff = 0,
+    pyOff = 0,
   ): {
     ax: number;
     ay: number;
@@ -783,11 +849,11 @@ export class HaloCoreCanvas {
     cpBx: number;
     cpBy: number;
   } {
-    const bandTop = slot.cardY + 7;
-    const bandBot = slot.cardY + slot.cardH - 7;
-    const midY = slot.cardY + slot.cardH * 0.5;
-    const gx = slot.gutterX;
-    const cardX = slot.cardX;
+    const bandTop = slot.cardY + pyOff + 7;
+    const bandBot = slot.cardY + pyOff + slot.cardH - 7;
+    const midY = slot.cardY + pyOff + slot.cardH * 0.5;
+    const gx = slot.gutterX + pxOff * 0.35;
+    const cardX = slot.cardX + pxOff;
     const span = Math.max(0, cardX - gx);
     const waveScale = Math.max(0.35, Math.min(1, span / 60));
     const waveOff =
@@ -825,8 +891,13 @@ export class HaloCoreCanvas {
     };
   }
 
-  private samplePlanarTether(slot: ActiveBeamSlot, simTime: number): Array<{ x: number; y: number }> {
-    const g = this.getTetherGeometry(slot, simTime);
+  private samplePlanarTether(
+    slot: ActiveBeamSlot,
+    simTime: number,
+    pxOff = 0,
+    pyOff = 0,
+  ): Array<{ x: number; y: number }> {
+    const g = this.getTetherGeometry(slot, simTime, pxOff, pyOff);
     const pts: Array<{ x: number; y: number }> = [];
     const evalCubic = (p0: number, p1: number, p2: number, p3: number, t: number): number => {
       const mt = 1 - t;
@@ -854,9 +925,10 @@ export class HaloCoreCanvas {
   }
 
   private hitTestBandCard(sx: number, sy: number): BandCardHit | null {
+    const pt = this.screenToWorld(sx, sy, 1.0);
     const { cx, cy } = this.lastLayoutGeom;
-    const r = Math.hypot(sx - cx, sy - cy);
-    const a = Math.atan2(sy - cy, sx - cx);
+    const r = Math.hypot(pt.x - cx, pt.y - cy);
+    const a = Math.atan2(pt.y - cy, pt.x - cx);
     for (let i = this.bandCardHits.length - 1; i >= 0; i -= 1) {
       const c = this.bandCardHits[i];
       if (r >= c.rIn && r <= c.rOut && a >= c.aStart && a <= c.aEnd) {
@@ -867,9 +939,10 @@ export class HaloCoreCanvas {
   }
 
   private hitTestFloatingCard(sx: number, sy: number): FloatingCardHit | null {
+    const pt = this.screenToWorld(sx, sy, 1.0);
     for (let i = this.floatingCardHits.length - 1; i >= 0; i -= 1) {
       const c = this.floatingCardHits[i];
-      if (sx >= c.x && sx <= c.x + c.w && sy >= c.y && sy <= c.y + c.h) {
+      if (pt.x >= c.x && pt.x <= c.x + c.w && pt.y >= c.y && pt.y <= c.y + c.h) {
         return c;
       }
     }
@@ -877,11 +950,12 @@ export class HaloCoreCanvas {
   }
 
   private hitTestInnerNode(sx: number, sy: number): InnerNodeHit | null {
+    const pt = this.screenToWorld(sx, sy, 0.65);
     let best: InnerNodeHit | null = null;
     let bestDist = Infinity;
     for (let i = this.innerNodeHits.length - 1; i >= 0; i -= 1) {
       const n = this.innerNodeHits[i];
-      const d = Math.hypot(sx - n.x, sy - n.y);
+      const d = Math.hypot(pt.x - n.x, pt.y - n.y);
       const hitR = Math.max(9, n.r + 6);
       if (d <= hitR && d < bestDist) {
         best = n;
@@ -892,18 +966,19 @@ export class HaloCoreCanvas {
   }
 
   private hitTestController(sx: number, sy: number): ControllerHit | null {
+    const pt = this.screenToWorld(sx, sy, 0.65);
     if (this.deputyHit) {
       const d = this.deputyHit;
       const hw = (d.w ?? 104) * 0.5;
       const hh = (d.h ?? 66) * 0.5;
-      if (sx >= d.x - hw && sx <= d.x + hw && sy >= d.y - hh && sy <= d.y + hh) {
+      if (pt.x >= d.x - hw && pt.x <= d.x + hw && pt.y >= d.y - hh && pt.y <= d.y + hh) {
         return d;
       }
     }
     if (this.orchestratorHit) {
       const o = this.orchestratorHit;
       const r = o.r ?? 108;
-      if (sx >= 0 && sx <= r + 6 && Math.hypot(sx - o.x, sy - o.y) <= r + 6) {
+      if (pt.x >= -12 && pt.x <= r + 6 && Math.hypot(pt.x - o.x, pt.y - o.y) <= r + 6) {
         return o;
       }
     }
@@ -1011,8 +1086,9 @@ export class HaloCoreCanvas {
     this.pointerActive = true;
 
     const { cx, cy, innerR, outerR, heroTop, heroBottom } = this.lastLayoutGeom;
-    const distFromCenter = Math.hypot(sx - cx, sy - cy);
-    this.isHoveringRing = sy >= heroTop && sy <= heroBottom && distFromCenter >= innerR - 14 && distFromCenter <= outerR + 24;
+    const ringPt = this.screenToWorld(sx, sy, 1.0);
+    const distFromCenter = Math.hypot(ringPt.x - cx, ringPt.y - cy);
+    this.isHoveringRing = sy >= heroTop && sy <= heroBottom && distFromCenter >= innerR - 16 && distFromCenter <= outerR + 26;
 
     const prevKey = this.hoveredFloatingKey || this.hoveredBandKey || this.hoveredNodeKey || this.hoveredController;
 
@@ -1216,7 +1292,7 @@ export class HaloCoreCanvas {
     this.rafId = requestAnimationFrame(step);
   }
 
-  private updateKinematics(dt: number): { beat: number; surge: number; workingRatio: number } {
+  private updateKinematics(dt: number): { beat: number; surge: number; workingRatio: number; effDt: number } {
     const baseSpeed = Math.max(0.25, Math.min(2.4, this.opts.speed ?? 1));
     const dimSpeed = this.opts.dimmed ? 0.3 : 1.0;
     const effDt = dt * baseSpeed * dimSpeed;
@@ -1226,23 +1302,23 @@ export class HaloCoreCanvas {
     const workingRatio = this.data.agents.length === 0 ? 0 : workingCount / this.data.agents.length;
 
     // Exponential decay of kinetic impulses (~2.6s tail for ring velocity, ~1.1s for rim flash)
-    if (dt > 0) {
-      this.ringKineticBoost *= Math.exp(-dt * 1.15);
+    if (effDt > 0) {
+      this.ringKineticBoost *= Math.exp(-effDt * 1.15);
       if (this.ringKineticBoost < 0.005) this.ringKineticBoost = 0;
 
-      this.rimFlash *= Math.exp(-dt * 2.2);
+      this.rimFlash *= Math.exp(-effDt * 2.2);
       if (this.rimFlash < 0.005) this.rimFlash = 0;
 
       for (const [k, v] of this.slotImpulses.entries()) {
-        const nextV = v * Math.exp(-dt * 1.1);
+        const nextV = v * Math.exp(-effDt * 1.1);
         if (nextV < 0.01) this.slotImpulses.delete(k);
         else this.slotImpulses.set(k, nextV);
       }
     }
 
-    // Idle team -> calm poise (0.002). Working team -> gentle drift. Task changes -> turbine burst!
-    const baseRingVel = workingRatio > 0 ? 0.009 + workingRatio * 0.018 : 0.002;
-    const kineticVel = baseRingVel + this.ringKineticBoost * 0.085;
+    // Idle team -> steady cruise (0.009). Working team -> active scroll. Task changes -> turbine burst!
+    const baseRingVel = workingRatio > 0 ? 0.024 + workingRatio * 0.042 : 0.009;
+    const kineticVel = baseRingVel + this.ringKineticBoost * 0.09;
 
     const pauseAutoDrift =
       this.draggingRing || this.isHoveringRing || Boolean(this.hoveredBandKey || this.hoveredNodeKey);
@@ -1250,7 +1326,7 @@ export class HaloCoreCanvas {
     this.ringScrollVelMul += (targetMul - this.ringScrollVelMul) * Math.min(1, dt * 10);
 
     const surge = Math.min(1.3, workingRatio * 0.4 + this.ringKineticBoost * 0.65);
-    this.simTime += effDt * (0.75 + workingRatio * 0.45 + this.ringKineticBoost * 0.65);
+    this.simTime += effDt * (0.9 + workingRatio * 0.5 + this.ringKineticBoost * 0.65);
 
     const autoDelta = effDt * kineticVel * 2.8 * this.ringScrollVelMul;
     const manualDelta = dt * this.manualScrollVel;
@@ -1274,11 +1350,25 @@ export class HaloCoreCanvas {
     const cyEase = dt === 0 ? 1 : Math.min(1, dt * 6);
     this.currentCy += (targetCy - this.currentCy) * cyEase;
 
+    const camEase = dt === 0 ? 1 : Math.min(1, dt * 4.2);
+    if (this.opts.cameraDrift && !this.opts.dimmed) {
+      const targetScale = 1.0 + 0.028 * Math.sin(this.simTime * 0.52) + 0.01 * Math.cos(this.simTime * 0.27);
+      const targetPanX = Math.sin(this.simTime * 0.48) * 32 + (this.pointerActive ? this.pointerX * -18 : 0);
+      const targetPanY = Math.cos(this.simTime * 0.36) * 20 + (this.pointerActive ? this.pointerY * -12 : 0);
+      this.camScale += (targetScale - this.camScale) * camEase;
+      this.camPanX += (targetPanX - this.camPanX) * camEase;
+      this.camPanY += (targetPanY - this.camPanY) * camEase;
+    } else {
+      this.camScale += (1 - this.camScale) * camEase;
+      this.camPanX += (0 - this.camPanX) * camEase;
+      this.camPanY += (0 - this.camPanY) * camEase;
+    }
+
     const beat = Math.min(
       1.25,
       0.16 + 0.24 * workingRatio + 0.2 * Math.sin(this.simTime * 2.0) * (0.35 + workingRatio) + this.ringKineticBoost * 0.42,
     );
-    return { beat, surge, workingRatio };
+    return { beat, surge, workingRatio, effDt };
   }
 
   private resolveHierarchy(): {
@@ -1315,6 +1405,7 @@ export class HaloCoreCanvas {
     const nowSec = Date.now() / 1000;
     const items: RingSlotItem[] = [];
     this.agentColorMap.clear();
+    this.taskColorMap.clear();
     this.agentColorMap.set(orchestrator?.name ?? (this.data.orchestratorName || 'lead'), ORCHESTRATOR_RGB);
     if (deputy) {
       this.agentColorMap.set(deputy.name, DEPUTY_RGB);
@@ -1342,8 +1433,12 @@ export class HaloCoreCanvas {
         const accentRgb = resolveAgentAccentRgb(agIdx, ag.name);
         this.agentColorMap.set(ag.name, accentRgb);
         const task = ag.currentTaskId != null ? tasks.find((t) => t.id === ag.currentTaskId) : undefined;
+        if (task?.id != null) {
+          this.taskColorMap.set(task.id, accentRgb);
+        }
         const abs = this.absorbedTaskByAgent.get(ag.name);
-        const useAbs = Boolean(abs && (ag.status !== 'working' || this.simTime - abs.at < 14));
+        const absMatchesTask = Boolean(abs && (!task || abs.label === `#${task.id}`));
+        const useAbs = Boolean(abs && absMatchesTask && (ag.status !== 'working' || this.simTime - abs.at < 14));
         const outEdge = latestOutgoing.get(ag.name);
         const inEdge = latestIncoming.get(ag.name);
 
@@ -1442,6 +1537,7 @@ export class HaloCoreCanvas {
     for (let tIdx = 0; tIdx < tasks.length; tIdx += 1) {
       const t = tasks[tIdx];
       const accentRgb = resolveAgentAccentRgb(tIdx, t.agent ?? t.title);
+      this.taskColorMap.set(t.id, accentRgb);
       if (t.agent && !this.agentColorMap.has(t.agent)) {
         this.agentColorMap.set(t.agent, accentRgb);
       }
@@ -1517,8 +1613,8 @@ export class HaloCoreCanvas {
           slotId,
           item,
           angle: a,
-          ax: cx + Math.cos(a) * (outerR + 8),
-          ay: cy + Math.sin(a) * (outerR + 8),
+          ax: cx + Math.cos(a) * (outerR + 9.5),
+          ay: cy + Math.sin(a) * (outerR + 9.5),
           sx: cx + Math.cos(a) * midR,
           sy: cy + Math.sin(a) * midR,
           cycle,
@@ -1535,7 +1631,7 @@ export class HaloCoreCanvas {
         rs.ay <= heroBottom + 42,
     );
 
-    const ringRightX = cx + outerR + 8;
+    const ringRightX = cx + outerR + 9.5;
     const rightSpace = Math.max(240, w - ringRightX - 18);
     const activeCount = activeRingSlots.length;
     const cardW =
@@ -1978,75 +2074,86 @@ export class HaloCoreCanvas {
     const w = this.width;
     const h = this.height;
     const palette = PRESET_PALETTES[this.opts.preset] ?? PRESET_PALETTES.mono;
-    const glowMul = this.opts.glow === 'overdrive' ? 1.38 : this.opts.glow === 'low' ? 0.58 : 1.0;
+    const glowMul = this.opts.glow === 'overdrive' ? 1.85 : this.opts.glow === 'low' ? 0.35 : 1.0;
     const dimMul = this.opts.dimmed ? 0.15 : 1.0;
 
-    const { beat, surge, workingRatio } = this.updateKinematics(dt);
+    const { beat, surge, workingRatio, effDt } = this.updateKinematics(dt);
 
     ctx.clearRect(0, 0, w, h);
 
-    const driftX = this.opts.cameraDrift
-      ? Math.sin(this.simTime * 0.32) * 4 + (this.pointerActive ? this.pointerX * -6 : 0)
-      : 0;
-    const driftY = this.opts.cameraDrift
-      ? Math.cos(this.simTime * 0.24) * 3 + (this.pointerActive ? this.pointerY * -4 : 0)
-      : 0;
-
-    const cx = -w * 0.24 + driftX;
-    const cy = this.currentCy + driftY;
-    const outerR = Math.max(w * 0.72, h * 0.82);
-    const bandThick = Math.max(170, Math.min(250, Math.round(w * 0.168)));
+    const outerR = Math.max(w * 0.78, h * 0.86);
+    const bandThick = Math.max(228, Math.min(340, Math.round(w * 0.232)));
+    const minInnerWallX = Math.max(270, Math.min(w * 0.3, 390));
+    const rawRightX = Math.max(minInnerWallX + bandThick, Math.round(w * 0.55));
+    const cx = rawRightX - outerR;
+    const cy = this.currentCy;
     const innerR = outerR - bandThick;
 
     const heroTop = this.opts.cinemaMode ? 0 : 52;
     const heroBottom = this.opts.cinemaMode ? h : Math.round(h * 0.635);
     this.lastLayoutGeom = { cx, cy, innerR, outerR, bandThick, heroTop, heroBottom };
+    this.lastCameraState = {
+      panX: this.camPanX,
+      panY: this.camPanY,
+      scale: this.camScale,
+      pivotX: Math.round(w * 0.44),
+      pivotY: cy,
+    };
 
     // Compute synchronized ring slots + active tether bubbles BEFORE drawing layers
-    this.computeRingAndActiveSlots(cx, cy, innerR, outerR, bandThick, w, heroTop, heroBottom, dt);
+    this.computeRingAndActiveSlots(cx, cy, innerR, outerR, bandThick, w, heroTop, heroBottom, effDt);
 
+    // =====================================================
+    // LAYER 1: Inner Circle Cavity — Spider-Web + ALL To-Do Task Nodes (0.65x camera parallax)
+    // =====================================================
     ctx.save();
     ctx.beginPath();
     ctx.rect(0, heroTop, w, heroBottom - heroTop);
     ctx.clip();
-
-    // =====================================================
-    // LAYER 1: Inner Circle Cavity — Spider-Web + ALL To-Do Task Nodes
-    // =====================================================
-    this.drawInnerCavityAndTaskNodes(ctx, cx, cy, innerR, w, heroTop, heroBottom, palette, dimMul, beat, dt);
-
-    // =====================================================
-    // LAYER 3: Data-Driven Per-Task Scanline Optical Beams & Peeling Shards
-    // =====================================================
-    this.drawDynamicTaskBeams(ctx, cx, cy, outerR, w, heroBottom, beat, palette, glowMul * dimMul);
-
-    // =====================================================
-    // LAYER 2: Concentric Ring = Live Task-Type Cards + Dual Fine Bar-Chart Rims
-    // =====================================================
-    this.drawBandTaskCards(ctx, cx, cy, innerR, outerR, bandThick, palette, dimMul);
-    this.drawHistogramBoundaries(ctx, cx, cy, innerR, outerR, beat, surge, workingRatio, palette, glowMul, dimMul);
-
+    this.applyCameraTransform(ctx, 0.65);
+    this.drawInnerCavityAndTaskNodes(ctx, cx, cy, innerR, w, heroTop, heroBottom, palette, glowMul, dimMul, beat, effDt);
     ctx.restore();
 
     // =====================================================
-    // OFFSCREEN DUAL-PASS RESTRAINED CORE BLOOM
+    // LAYER 2 & 3: Mechanical Ring + Cards + Optical Beams (1.0x camera parallax)
+    // =====================================================
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, heroTop, w, heroBottom - heroTop);
+    ctx.clip();
+    this.applyCameraTransform(ctx, 1.0);
+    this.drawDynamicTaskBeams(ctx, cx, cy, outerR, w, heroBottom, beat, palette, glowMul * dimMul);
+    this.drawBandTaskCards(ctx, cx, cy, innerR, outerR, bandThick, palette, glowMul, dimMul);
+    this.drawHistogramBoundaries(ctx, cx, cy, innerR, outerR, beat, surge, workingRatio, palette, glowMul, dimMul);
+    ctx.restore();
+
+    // =====================================================
+    // OFFSCREEN DUAL-PASS RESTRAINED CORE BLOOM (1.0x camera parallax)
     // =====================================================
     this.renderAndCompositeBloom(ctx, cx, cy, outerR, w, h, heroTop, heroBottom, beat, palette, glowMul, dimMul);
 
     // =====================================================
     // LAYER 4: Outer Halo Linked Floating Cards + Inner Node Tooltip (crisp above bloom)
     // =====================================================
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(0, heroTop, w, heroBottom - heroTop);
-    ctx.clip();
     if (!this.opts.dimmed) {
-      this.drawHaloLinkedCards(ctx, palette);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, heroTop, w, heroBottom - heroTop);
+      ctx.clip();
+      this.applyCameraTransform(ctx, 1.0);
+      this.drawHaloLinkedCards(ctx, palette, glowMul);
+      ctx.restore();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, heroTop, w, heroBottom - heroTop);
+      ctx.clip();
+      this.applyCameraTransform(ctx, 0.65);
       this.drawHoveredNodeTooltip(ctx, w, heroTop, heroBottom, palette);
+      ctx.restore();
     } else {
       this.floatingCardHits = [];
     }
-    ctx.restore();
   }
 
   private drawInnerCavityAndTaskNodes(
@@ -2058,48 +2165,84 @@ export class HaloCoreCanvas {
     heroTop: number,
     heroBottom: number,
     palette: PresetPalette,
+    glowMul: number,
     dimMul: number,
     beat: number,
     dt: number,
   ): void {
+    const isTinted = this.opts.preset !== 'mono';
     ctx.save();
     ctx.beginPath();
     ctx.arc(cx, cy, innerR - 4, -Math.PI * 0.52, Math.PI * 0.52);
-    ctx.lineTo(-4, heroBottom + 4);
-    ctx.lineTo(-4, heroTop - 4);
+    ctx.lineTo(-140, heroBottom + 60);
+    ctx.lineTo(-140, heroTop - 60);
     ctx.closePath();
     ctx.clip();
 
-    // Pure clean dark void with a whisper of depth near the inner rim
-    const innerEdgeBg = ctx.createRadialGradient(cx, cy, Math.max(10, innerR - 80), cx, cy, innerR);
+    // Pure clean dark void with spectrum atmospheric tint near inner rim
+    const innerEdgeBg = ctx.createRadialGradient(cx, cy, Math.max(10, innerR - 140), cx, cy, innerR);
     innerEdgeBg.addColorStop(0, 'rgba(4, 4, 6, 0)');
-    innerEdgeBg.addColorStop(0.82, 'rgba(4, 4, 6, 0.22)');
-    innerEdgeBg.addColorStop(1, 'rgba(4, 4, 6, 0.58)');
+    innerEdgeBg.addColorStop(
+      0.78,
+      isTinted ? `rgba(${palette.primaryRgb}, ${Math.min(0.14, 0.05 * glowMul)})` : 'rgba(4, 4, 6, 0.22)',
+    );
+    innerEdgeBg.addColorStop(
+      1,
+      isTinted ? `rgba(${palette.primaryRgb}, ${Math.min(0.28, 0.14 * glowMul)})` : 'rgba(4, 4, 6, 0.58)',
+    );
     ctx.fillStyle = innerEdgeBg;
     ctx.beginPath();
     ctx.arc(cx, cy, innerR, -Math.PI * 0.52, Math.PI * 0.52);
-    ctx.lineTo(-4, heroBottom + 4);
-    ctx.lineTo(-4, heroTop - 4);
+    ctx.lineTo(-140, heroBottom + 60);
+    ctx.lineTo(-140, heroTop - 60);
     ctx.closePath();
     ctx.fill();
 
-    const safeDt = dt === 0 ? 0.016 : Math.min(0.05, dt);
-    this.drawDeputyPatrolBackdrop(ctx, cx, cy, innerR, heroTop, heroBottom, dimMul);
+    const safeDt = dt === 0 ? 0.016 : Math.min(0.08, dt);
+    this.drawDeputyPatrolBackdrop(ctx, cx, cy, innerR, heroTop, heroBottom, palette, glowMul, dimMul);
     const { orchR, depX, depY, depW, depH, emitX, emitY } = this.lastLayoutControllerGeom;
 
     const { workers } = this.resolveHierarchy();
-    const workerNames = new Set(workers.map((w) => w.name));
-    const pickWorker = (owner: string | null | undefined, seedKey: string): string | null => {
-      if (owner && workerNames.has(owner)) return owner;
-      if (workers.length === 0) return null;
-      return workers[Math.floor(hashSeed(seedKey) * workers.length) % workers.length].name;
+    const tasks = this.data.tasks ?? [];
+    const workerByLower = new Map<string, string>();
+    for (const wItem of workers) {
+      workerByLower.set(wItem.name.toLowerCase(), wItem.name);
+    }
+    const taskByPlanId = new Map<string, Task>();
+    for (const t of tasks) {
+      if (t.planItemId) taskByPlanId.set(t.planItemId, t);
+    }
+    const resolveNodeOwner = (
+      explicitOwner: string | null | undefined,
+      title: string,
+      linkedPlanId?: string | null,
+    ): string | null => {
+      if (explicitOwner) {
+        const hit = workerByLower.get(explicitOwner.toLowerCase());
+        if (hit) return hit;
+      }
+      if (linkedPlanId) {
+        const linkedTask = taskByPlanId.get(linkedPlanId);
+        if (linkedTask?.agent) {
+          const hit = workerByLower.get(linkedTask.agent.toLowerCase());
+          if (hit) return hit;
+        }
+      }
+      const tagRe = /\[([a-zA-Z0-9_-]+)\]|@([a-zA-Z0-9_-]+)/g;
+      let match: RegExpExecArray | null;
+      while ((match = tagRe.exec(title)) !== null) {
+        const candidate = (match[1] ?? match[2] ?? '').toLowerCase();
+        const hit = workerByLower.get(candidate);
+        if (hit) return hit;
+      }
+      return null;
     };
 
-    const tasks = this.data.tasks ?? [];
     const linkedPlanIds = new Set(tasks.map((t) => t.planItemId).filter(Boolean));
     const extraPlanItems = (this.data.planItems ?? []).filter((p) => !linkedPlanIds.has(p.id));
     const openIssues = (this.data.issues ?? []).filter((iss) => !iss.closed);
     const lang = this.data.lang ?? 'en';
+    const neutralRgb = '156, 166, 184';
 
     type RawNode = {
       key: string;
@@ -2129,8 +2272,12 @@ export class HaloCoreCanvas {
           : t.step === 'done'
           ? 'white'
           : 'silver';
-      const targetAgent = pickWorker(t.agent, `tk-${t.id}`);
+      const targetAgent = resolveNodeOwner(t.agent, t.title, t.planItemId);
       const priRank = t.priority === 'P0' ? 0 : t.priority === 'P1' ? 1 : 2;
+      const accentRgb =
+        (targetAgent && this.agentColorMap.get(targetAgent)) ||
+        this.taskColorMap.get(t.id) ||
+        (tone === 'silver' ? neutralRgb : fluorescentRgb(tone));
       nodes.push({
         key: `t-${t.id}`,
         label: `#${t.id}`,
@@ -2138,7 +2285,7 @@ export class HaloCoreCanvas {
         title: t.title,
         statusLabel: `${uiStep(lang, t.step)} · ${targetAgent ? `@${targetAgent}` : t.priority}`,
         tone,
-        accentRgb: (targetAgent && this.agentColorMap.get(targetAgent)) || fluorescentRgb(tone),
+        accentRgb,
         targetAgent,
         priorityRank: priRank,
         waiting: t.step === 'queued' || t.step === 'blocked' || t.step === 'verify' || t.step === 'working',
@@ -2150,8 +2297,11 @@ export class HaloCoreCanvas {
     for (const p of extraPlanItems) {
       const tone: InnerNodeHit['tone'] =
         p.status === 'done' ? 'white' : p.status === 'in_progress' ? 'mint' : 'lavender';
-      const targetAgent = pickWorker(null, `p-${p.id}`);
+      const targetAgent = resolveNodeOwner(null, p.title, p.id);
       const priRank = p.priority === 'P0' ? 0 : p.priority === 'P1' ? 1 : 2;
+      const accentRgb =
+        (targetAgent && this.agentColorMap.get(targetAgent)) ||
+        (tone === 'lavender' ? neutralRgb : fluorescentRgb(tone));
       nodes.push({
         key: `p-${p.id}`,
         label: p.id.toUpperCase(),
@@ -2159,7 +2309,7 @@ export class HaloCoreCanvas {
         title: p.title,
         statusLabel: `${p.status} · ${targetAgent ? `@${targetAgent}` : p.priority}`,
         tone,
-        accentRgb: (targetAgent && this.agentColorMap.get(targetAgent)) || fluorescentRgb(tone),
+        accentRgb,
         targetAgent,
         priorityRank: priRank,
         waiting: p.status !== 'done',
@@ -2170,8 +2320,11 @@ export class HaloCoreCanvas {
     for (const iss of openIssues.slice(0, 6)) {
       const isUrgent = iss.severity === 'blocker' || iss.severity === 'high';
       const idStr = String(iss.id);
-      const targetAgent = pickWorker(iss.owner, `iss-${iss.id}`);
+      const targetAgent = resolveNodeOwner(iss.owner, iss.title);
       const tone: InnerNodeHit['tone'] = isUrgent ? 'rose' : 'silver';
+      const accentRgb =
+        (targetAgent && this.agentColorMap.get(targetAgent)) ||
+        (isUrgent ? palette.roseRgb : neutralRgb);
       nodes.push({
         key: `iss-${iss.id}`,
         label: idStr.startsWith('ISS') ? idStr : `I-${idStr}`,
@@ -2179,7 +2332,7 @@ export class HaloCoreCanvas {
         title: iss.title,
         statusLabel: `${iss.severity.toUpperCase()} · ${targetAgent ? `@${targetAgent}` : 'OPEN'}`,
         tone,
-        accentRgb: (targetAgent && this.agentColorMap.get(targetAgent)) || fluorescentRgb(tone),
+        accentRgb,
         targetAgent,
         priorityRank: isUrgent ? 0 : 1,
         waiting: true,
@@ -2189,7 +2342,7 @@ export class HaloCoreCanvas {
 
     const total = nodes.length;
     const nextHits: InnerNodeHit[] = [];
-    const pressures: Array<{ angle: number; strength: number; tone: InnerNodeHit['tone'] }> = [];
+    const pressures: Array<{ angle: number; strength: number; tone: InnerNodeHit['tone']; accentRgb?: string }> = [];
 
     // Advance and purge rim shockwave ripples
     for (let rIdx = this.innerRipples.length - 1; rIdx >= 0; rIdx -= 1) {
@@ -2210,13 +2363,14 @@ export class HaloCoreCanvas {
         let bestKey: string | null = null;
         let bestScore = -Infinity;
         for (const nd of nodes) {
-          if (!nd.waiting) continue;
+          if (!nd.waiting || !nd.targetAgent) continue;
           const b = this.innerNodeBodies.get(nd.key);
           if (!b || b.squeezeState !== 'pool') continue;
-          const visibleSlot = nd.targetAgent
-            ? this.ringCardSlots.find((s) => s.item.agentName === nd.targetAgent && Math.abs(s.angle) <= 0.48)
-            : undefined;
-          const score = b.x + (visibleSlot ? 240 : 0);
+          const visibleSlot = this.ringCardSlots.find(
+            (s) => s.item.agentName === nd.targetAgent && Math.abs(s.angle) <= 0.48,
+          );
+          if (!visibleSlot) continue;
+          const score = b.x + 240;
           if (score > bestScore) {
             bestScore = score;
             bestKey = nd.key;
@@ -2384,7 +2538,7 @@ export class HaloCoreCanvas {
             milestoneId: nd.milestoneId,
             squeezing: true,
           });
-          pressures.push({ angle: targetAng, strength: 1.0, tone: nd.tone });
+          pressures.push({ angle: targetAng, strength: 1.0, tone: nd.tone, accentRgb: nd.accentRgb });
           continue;
         }
 
@@ -2412,15 +2566,18 @@ export class HaloCoreCanvas {
         fx += tx * tangForce + Math.sin(this.simTime * 1.4 + body.phase) * 26;
         fy += ty * tangForce + Math.cos(this.simTime * 1.15 + body.phase * 1.3) * 22;
 
-        // Cursor water-stirring inside the inner cavity
-        if (this.pointerActive && this.hoveredNodeKey !== nd.key && this.pointerPxX < cx + innerR) {
-          const mdx = body.x - this.pointerPxX;
-          const mdy = body.y - this.pointerPxY;
-          const md = Math.hypot(mdx, mdy);
-          if (md > 1 && md < 105) {
-            const pForce = (1 - md / 105) * 460;
-            fx += (mdx / md) * pForce;
-            fy += (mdy / md) * pForce;
+        // Cursor water-stirring inside the inner cavity (mapped into 0.65x camera space)
+        if (this.pointerActive && this.hoveredNodeKey !== nd.key) {
+          const innerPtr = this.screenToWorld(this.pointerPxX, this.pointerPxY, 0.65);
+          if (innerPtr.x < cx + innerR) {
+            const mdx = body.x - innerPtr.x;
+            const mdy = body.y - innerPtr.y;
+            const md = Math.hypot(mdx, mdy);
+            if (md > 1 && md < 105) {
+              const pForce = (1 - md / 105) * 460;
+              fx += (mdx / md) * pForce;
+              fy += (mdy / md) * pForce;
+            }
           }
         }
 
@@ -2508,6 +2665,7 @@ export class HaloCoreCanvas {
             angle: ang,
             strength: Math.max(0.2, 1 - distToWall / 55),
             tone: nd.tone,
+            accentRgb: nd.accentRgb,
           });
         }
         nextHits.push({
@@ -2554,7 +2712,8 @@ export class HaloCoreCanvas {
         }
 
         const glowPulse =
-          (isHovered ? 1.42 : h.squeezing ? 1.5 : 0.85 + 0.18 * Math.sin(this.simTime * 2.1 + (body?.phase ?? i)));
+          (isHovered ? 1.42 : h.squeezing ? 1.5 : 0.85 + 0.18 * Math.sin(this.simTime * 2.1 + (body?.phase ?? i))) *
+          Math.max(0.45, Math.min(1.85, glowMul));
 
         ctx.save();
         ctx.globalAlpha = alpha;
@@ -2567,8 +2726,8 @@ export class HaloCoreCanvas {
         ctx.globalCompositeOperation = 'lighter';
         const auraR = h.r * (isHovered ? 2.65 : h.squeezing ? 2.8 : 2.25);
         const auraGrad = ctx.createRadialGradient(0, 0, h.r * 0.3, 0, 0, auraR);
-        auraGrad.addColorStop(0, `rgba(${fRgb}, ${0.36 * glowPulse})`);
-        auraGrad.addColorStop(0.45, `rgba(${fRgb}, ${0.15 * glowPulse})`);
+        auraGrad.addColorStop(0, `rgba(${fRgb}, ${Math.min(0.85, 0.36 * glowPulse)})`);
+        auraGrad.addColorStop(0.45, `rgba(${fRgb}, ${Math.min(0.45, 0.15 * glowPulse)})`);
         auraGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
         ctx.fillStyle = auraGrad;
         ctx.beginPath();
@@ -2579,7 +2738,7 @@ export class HaloCoreCanvas {
         // Outer ambient pulse ring on active / hovered /urgent orbs
         if (isHovered || h.squeezing || h.tone === 'mint' || h.tone === 'rose') {
           const haloR = h.r + (isHovered ? 6.5 : 3.2 + beat * 1.8);
-          ctx.strokeStyle = `rgba(${fRgb}, ${(isHovered ? 0.95 : 0.45) * dimMul})`;
+          ctx.strokeStyle = `rgba(${fRgb}, ${Math.min(0.95, (isHovered ? 0.95 : 0.45) * Math.max(0.5, glowMul) * dimMul)})`;
           ctx.lineWidth = isHovered ? 1.45 : 0.95;
           ctx.beginPath();
           ctx.arc(0, 0, haloR, 0, Math.PI * 2);
@@ -2634,7 +2793,7 @@ export class HaloCoreCanvas {
     this.innerNodeHits = nextHits;
 
     // Draw far-left Orchestrator semicircle, command conduit, and Deputy emitter capsule ABOVE spawning bubbles
-    this.drawOrchestratorAndDeputyForeground(ctx, cx, cy, palette, dimMul, beat, safeDt);
+    this.drawOrchestratorAndDeputyForeground(ctx, cx, cy, palette, glowMul, dimMul, beat, safeDt);
 
     if (!this.opts.dimmed && total > 0) {
       ctx.font = '500 8.5px "JetBrains Mono", monospace';
@@ -2654,8 +2813,11 @@ export class HaloCoreCanvas {
     innerR: number,
     heroTop: number,
     heroBottom: number,
+    palette: PresetPalette,
+    glowMul: number,
     dimMul: number,
   ): void {
+    const isTinted = this.opts.preset !== 'mono';
     const heroH = Math.max(240, heroBottom - heroTop);
     const orchR = Math.max(82, Math.min(110, Math.round(heroH * 0.21)));
     const depW = 104;
@@ -2674,7 +2836,9 @@ export class HaloCoreCanvas {
 
     // Subtle inner-ring supervision rail
     const guideR = Math.max(orchR + 28, innerR - 175);
-    ctx.strokeStyle = `rgba(188, 198, 218, ${0.07 * dimMul})`;
+    ctx.strokeStyle = isTinted
+      ? `rgba(${palette.primaryRgb}, ${Math.min(0.32, 0.14 * glowMul * dimMul)})`
+      : `rgba(188, 198, 218, ${0.07 * dimMul})`;
     ctx.lineWidth = 0.75;
     ctx.setLineDash([3, 6]);
     ctx.beginPath();
@@ -2683,11 +2847,32 @@ export class HaloCoreCanvas {
     ctx.setLineDash([]);
 
     // 1. Batched high-density fine crossing filament fiber web across entire left inner cavity
+    const glowVis = Math.max(0.55, Math.min(1.65, glowMul));
     const bucketStyles: Array<{ stroke: string; lineWidth: number }> = [
-      { stroke: `rgba(195, 202, 218, ${0.075 * dimMul})`, lineWidth: 0.5 },
-      { stroke: `rgba(218, 224, 236, ${0.135 * dimMul})`, lineWidth: 0.65 },
-      { stroke: `rgba(238, 242, 250, ${0.21 * dimMul})`, lineWidth: 0.78 },
-      { stroke: `rgba(222, 118, 152, ${0.22 * dimMul})`, lineWidth: 0.72 },
+      {
+        stroke: isTinted
+          ? `rgba(${palette.primaryRgb}, ${Math.min(0.24, 0.08 * glowVis * dimMul)})`
+          : `rgba(195, 202, 218, ${0.075 * dimMul})`,
+        lineWidth: 0.5,
+      },
+      {
+        stroke: isTinted
+          ? `rgba(${palette.primaryRgb}, ${Math.min(0.38, 0.16 * glowVis * dimMul)})`
+          : `rgba(218, 224, 236, ${0.135 * dimMul})`,
+        lineWidth: 0.65,
+      },
+      {
+        stroke: isTinted
+          ? `rgba(${palette.primaryRgb}, ${Math.min(0.54, 0.25 * glowVis * dimMul)})`
+          : `rgba(238, 242, 250, ${0.21 * dimMul})`,
+        lineWidth: 0.78,
+      },
+      {
+        stroke: isTinted
+          ? `rgba(${palette.secondaryRgb}, ${Math.min(0.58, 0.26 * glowVis * dimMul)})`
+          : `rgba(222, 118, 152, ${0.22 * dimMul})`,
+        lineWidth: 0.72,
+      },
     ];
 
     const maxWaveR = Math.max(260, cx + innerR - depX + 52);
@@ -2727,9 +2912,9 @@ export class HaloCoreCanvas {
             const wv = activeWaves[wIdx];
             const delta = Math.abs(wv.r - dm);
             if (delta < 20) {
-              const hitAlpha = (1 - delta / 20) * wv.fade * 0.24 * dimMul;
+              const hitAlpha = (1 - delta / 20) * wv.fade * 0.24 * glowVis * dimMul;
               if (hitAlpha > 0.025) {
-                waveLitSegs.push({ x0, y0, x1, y1, alpha: hitAlpha });
+                waveLitSegs.push({ x0, y0, x1, y1, alpha: Math.min(0.65, hitAlpha) });
               }
             }
           }
@@ -2741,12 +2926,14 @@ export class HaloCoreCanvas {
     }
 
     // Beaded micro-arc along bottom-left edge of inner ring track
-    ctx.strokeStyle = `rgba(200, 206, 220, ${0.22 * dimMul})`;
+    ctx.strokeStyle = isTinted
+      ? `rgba(${palette.primaryRgb}, ${Math.min(0.55, 0.28 * glowVis * dimMul)})`
+      : `rgba(200, 206, 220, ${0.22 * dimMul})`;
     ctx.lineWidth = 0.7;
     ctx.beginPath();
     for (let a = 0.08; a <= 0.52; a += 0.012) {
-      const bx = cx + Math.cos(a) * (innerR - 20);
-      const by = cy + Math.sin(a) * (innerR - 20);
+      const bx = cx + Math.cos(a) * (innerR - 22);
+      const by = cy + Math.sin(a) * (innerR - 22);
       if (bx < 8 || by > heroBottom - 4) continue;
       ctx.moveTo(bx + 1.9, by);
       ctx.arc(bx, by, 1.9, 0, Math.PI * 2);
@@ -2775,11 +2962,13 @@ export class HaloCoreCanvas {
         ctx.arc(ox, ny, nd.r * 0.88, 0, Math.PI * 2);
       }
     }
-    ctx.strokeStyle = `rgba(216, 222, 236, ${0.34 * dimMul})`;
+    ctx.strokeStyle = isTinted
+      ? `rgba(${palette.primaryRgb}, ${Math.min(0.65, 0.38 * dimMul)})`
+      : `rgba(216, 222, 236, ${0.34 * dimMul})`;
     ctx.lineWidth = 0.75;
     ctx.stroke();
 
-    // Rose accent micro-rings & text coordinate labels
+    // Accent micro-rings & text coordinate labels
     ctx.beginPath();
     for (let i = 0; i < this.innerMicroNodes.length; i += 1) {
       const nd = this.innerMicroNodes[i];
@@ -2794,12 +2983,14 @@ export class HaloCoreCanvas {
       if (nd.label) {
         const labelX = nx + nd.r * (nd.paired ? 3.3 : 1.5) + 2;
         ctx.fillStyle = nd.rose
-          ? `rgba(224, 128, 162, ${(nodeTextAlpha * 0.95).toFixed(3)})`
-          : `rgba(192, 198, 214, ${nodeTextAlpha.toFixed(3)})`;
+          ? `rgba(${isTinted ? palette.secondaryRgb : '224, 128, 162'}, ${(nodeTextAlpha * 0.95).toFixed(3)})`
+          : `rgba(${isTinted ? palette.primaryRgb : '192, 198, 214'}, ${nodeTextAlpha.toFixed(3)})`;
         ctx.fillText(nd.label, labelX, ny + 0.5);
       }
     }
-    ctx.strokeStyle = `rgba(224, 128, 162, ${0.36 * dimMul})`;
+    ctx.strokeStyle = isTinted
+      ? `rgba(${palette.secondaryRgb}, ${0.42 * dimMul})`
+      : `rgba(224, 128, 162, ${0.36 * dimMul})`;
     ctx.lineWidth = 0.75;
     ctx.stroke();
 
@@ -2834,15 +3025,20 @@ export class HaloCoreCanvas {
     // 3. Restrained, ultra-thin radar energy waves masked cleanly outside Orchestrator semicircle
     ctx.save();
     ctx.beginPath();
-    ctx.rect(0, heroTop, Math.max(200, cx + innerR), cavH);
+    ctx.rect(-140, heroTop, Math.max(340, cx + innerR + 140), cavH);
     ctx.arc(0, cy, orchR + 8, -Math.PI * 0.5, Math.PI * 0.5, false);
-    ctx.lineTo(0, cy - orchR - 8);
+    ctx.lineTo(-140, cy + orchR + 8);
+    ctx.lineTo(-140, cy - orchR - 8);
+    ctx.closePath();
     ctx.clip('evenodd');
     ctx.globalCompositeOperation = 'lighter';
 
+    const wavePrimaryRgb = isTinted ? palette.primaryRgb : '220, 234, 242';
+    const waveHaloRgb = isTinted ? palette.secondaryRgb : DEPUTY_RGB;
+
     for (let sIdx = 0; sIdx < waveLitSegs.length; sIdx += 1) {
       const seg = waveLitSegs[sIdx];
-      ctx.strokeStyle = `rgba(220, 236, 245, ${seg.alpha.toFixed(3)})`;
+      ctx.strokeStyle = `rgba(${wavePrimaryRgb}, ${seg.alpha.toFixed(3)})`;
       ctx.lineWidth = 0.85;
       ctx.beginPath();
       ctx.moveTo(seg.x0, seg.y0);
@@ -2852,14 +3048,14 @@ export class HaloCoreCanvas {
 
     for (let wIdx = 0; wIdx < activeWaves.length; wIdx += 1) {
       const { r, fade } = activeWaves[wIdx];
-      ctx.strokeStyle = `rgba(${DEPUTY_RGB}, ${(0.06 * fade * dimMul).toFixed(4)})`;
-      ctx.lineWidth = 2.4;
+      ctx.strokeStyle = `rgba(${waveHaloRgb}, ${Math.min(0.28, 0.08 * glowVis * fade * dimMul).toFixed(4)})`;
+      ctx.lineWidth = 2.6;
       ctx.beginPath();
       ctx.arc(depX, depY, r, 0, Math.PI * 2);
       ctx.stroke();
 
-      ctx.strokeStyle = `rgba(220, 234, 242, ${(0.20 * fade * dimMul).toFixed(4)})`;
-      ctx.lineWidth = 0.9;
+      ctx.strokeStyle = `rgba(${wavePrimaryRgb}, ${Math.min(0.55, 0.22 * glowVis * fade * dimMul).toFixed(4)})`;
+      ctx.lineWidth = 0.95;
       ctx.beginPath();
       ctx.arc(depX, depY, r, 0, Math.PI * 2);
       ctx.stroke();
@@ -2881,8 +3077,8 @@ export class HaloCoreCanvas {
       if (bestPing > 0.05) {
         const echoR = h.r + 3 + (1 - bestPing) * 7;
         const eRgb = h.accentRgb ?? DEPUTY_RGB;
-        ctx.strokeStyle = `rgba(${eRgb}, ${(0.38 * bestPing * dimMul).toFixed(4)})`;
-        ctx.lineWidth = 1.0;
+        ctx.strokeStyle = `rgba(${eRgb}, ${Math.min(0.75, 0.38 * glowVis * bestPing * dimMul).toFixed(4)})`;
+        ctx.lineWidth = 1.05;
         ctx.beginPath();
         ctx.arc(h.x, h.y, echoR, 0, Math.PI * 2);
         ctx.stroke();
@@ -2898,17 +3094,22 @@ export class HaloCoreCanvas {
     _cx: number,
     cy: number,
     palette: PresetPalette,
+    glowMul: number,
     dimMul: number,
     beat: number,
     safeDt: number,
   ): void {
+    const isTinted = this.opts.preset !== 'mono';
+    const orchRimRgb = isTinted ? palette.primaryRgb : ORCHESTRATOR_RGB;
+    const depRimRgb = isTinted ? palette.secondaryRgb : DEPUTY_RGB;
+    const glowVis = Math.max(0.45, Math.min(1.8, glowMul));
     const lang = this.data.lang ?? 'en';
     const { orchestrator, deputy, workers } = this.resolveHierarchy();
     const { orchR, depX, depY, depW, depH, emitX, emitY } = this.lastLayoutControllerGeom;
 
     // Periodic ambient Orchestrator -> Deputy command pulse every ~3.8s
     if (!this.opts.dimmed && this.simTime - this.lastCommandPulseTime >= 3.8) {
-      this.triggerOrchestratorCommand(ORCHESTRATOR_RGB);
+      this.triggerOrchestratorCommand(orchRimRgb);
     }
 
     for (let i = this.commandPulses.length - 1; i >= 0; i -= 1) {
@@ -2940,6 +3141,8 @@ export class HaloCoreCanvas {
     ctx.fillStyle = orchBacking;
     ctx.beginPath();
     ctx.arc(0, cy, orchR + 24, -Math.PI * 0.5, Math.PI * 0.5);
+    ctx.lineTo(-140, cy + orchR + 24);
+    ctx.lineTo(-140, cy - orchR - 24);
     ctx.closePath();
     ctx.fill();
 
@@ -2958,14 +3161,14 @@ export class HaloCoreCanvas {
     const bridgeEndX = depX - depW * 0.5 + 2;
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    ctx.strokeStyle = `rgba(${ORCHESTRATOR_RGB}, ${isOrchHot || isDepHot ? 0.45 : 0.24})`;
+    ctx.strokeStyle = `rgba(${orchRimRgb}, ${Math.min(0.85, (isOrchHot || isDepHot ? 0.45 : 0.24) * glowVis)})`;
     ctx.lineWidth = 4.2;
     ctx.beginPath();
     ctx.moveTo(bridgeStartX, cy);
     ctx.lineTo(bridgeEndX, depY);
     ctx.stroke();
 
-    ctx.strokeStyle = `rgba(${DEPUTY_RGB}, 0.78)`;
+    ctx.strokeStyle = `rgba(${depRimRgb}, 0.82)`;
     ctx.lineWidth = 1.4;
     ctx.stroke();
 
@@ -2986,25 +3189,27 @@ export class HaloCoreCanvas {
     ctx.save();
     const orchFill = ctx.createRadialGradient(8, cy, 10, 0, cy, orchR);
     orchFill.addColorStop(0, isOrchHot ? 'rgba(18, 28, 42, 0.98)' : 'rgba(10, 14, 24, 0.96)');
-    orchFill.addColorStop(0.75, `rgba(10, 16, 28, 0.94)`);
-    orchFill.addColorStop(1, `rgba(${ORCHESTRATOR_RGB}, ${isOrchHot ? 0.24 : 0.12})`);
+    orchFill.addColorStop(0.75, 'rgba(10, 16, 28, 0.94)');
+    orchFill.addColorStop(1, `rgba(${orchRimRgb}, ${Math.min(0.45, (isOrchHot ? 0.28 : 0.14) * glowVis)})`);
     ctx.fillStyle = orchFill;
     ctx.beginPath();
     ctx.arc(0, cy, orchR, -Math.PI * 0.5, Math.PI * 0.5);
+    ctx.lineTo(-140, cy + orchR);
+    ctx.lineTo(-140, cy - orchR);
     ctx.closePath();
     ctx.fill();
 
     // Neon rim around Orchestrator semicircle
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    ctx.strokeStyle = `rgba(${ORCHESTRATOR_RGB}, ${isOrchHot ? 0.46 : 0.24 + beat * 0.1})`;
+    ctx.strokeStyle = `rgba(${orchRimRgb}, ${Math.min(0.85, (isOrchHot ? 0.46 : 0.24 + beat * 0.1) * glowVis)})`;
     ctx.lineWidth = isOrchHot ? 5.2 : 4.0;
     ctx.beginPath();
     ctx.arc(0, cy, orchR, -Math.PI * 0.5, Math.PI * 0.5);
     ctx.stroke();
     ctx.restore();
 
-    ctx.strokeStyle = isOrchHot ? `rgb(${palette.coreWhite})` : `rgba(${ORCHESTRATOR_RGB}, 0.9)`;
+    ctx.strokeStyle = isOrchHot ? `rgb(${palette.coreWhite})` : `rgba(${orchRimRgb}, 0.92)`;
     ctx.lineWidth = isOrchHot ? 1.8 : 1.4;
     ctx.beginPath();
     ctx.arc(0, cy, orchR, -Math.PI * 0.5, Math.PI * 0.5);
@@ -3023,12 +3228,12 @@ export class HaloCoreCanvas {
     }
 
     // Left-aligned Orchestrator typography inside semicircle
-    const tx = 14;
-    const tMaxW = Math.max(54, orchR - 26);
+    const tx = Math.max(12, 14 - Math.round(this.lastCameraState.panX * 0.55));
+    const tMaxW = Math.max(54, orchR - tx - 10);
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     ctx.font = '700 8px "JetBrains Mono", monospace';
-    ctx.fillStyle = `rgb(${ORCHESTRATOR_RGB})`;
+    ctx.fillStyle = `rgb(${orchRimRgb})`;
     ctx.fillText(fitText(ctx, lang === 'zh' ? '总控 · ORCH' : 'ORCHESTRATOR', tMaxW), tx, cy - 26);
 
     ctx.font = '700 12px "JetBrains Mono", "Inter", sans-serif';
@@ -3041,12 +3246,12 @@ export class HaloCoreCanvas {
     const orchRt = (orchestrator?.runtime ?? 'mcp').toUpperCase();
     ctx.fillText(fitText(ctx, `${orchKind} · ${orchRt}`, tMaxW), tx, cy + 12);
 
-    ctx.fillStyle = `rgb(${ORCHESTRATOR_RGB})`;
+    ctx.fillStyle = `rgb(${orchRimRgb})`;
     ctx.beginPath();
     ctx.arc(tx + 3, cy + 28, 2.4, 0, Math.PI * 2);
     ctx.fill();
     ctx.font = '600 7.5px "JetBrains Mono", monospace';
-    ctx.fillStyle = `rgba(${ORCHESTRATOR_RGB}, 0.92)`;
+    ctx.fillStyle = `rgba(${orchRimRgb}, 0.92)`;
     ctx.fillText(fitText(ctx, lang === 'zh' ? '指令调度中' : 'COMMAND LIVE', tMaxW - 10), tx + 10, cy + 28);
     ctx.restore();
 
@@ -3062,7 +3267,7 @@ export class HaloCoreCanvas {
     this.traceRoundedRect(ctx, depLeft, depTop, depW, depH, 12);
     ctx.clip();
     const depWash = ctx.createLinearGradient(depLeft, depTop, depLeft + depW, depTop);
-    depWash.addColorStop(0, `rgba(${DEPUTY_RGB}, ${isDepHot ? 0.2 : 0.1})`);
+    depWash.addColorStop(0, `rgba(${depRimRgb}, ${isDepHot ? 0.2 : 0.1})`);
     depWash.addColorStop(1, 'rgba(7, 11, 16, 0)');
     ctx.fillStyle = depWash;
     ctx.fillRect(depLeft, depTop, depW, depH);
@@ -3143,6 +3348,7 @@ export class HaloCoreCanvas {
     outerR: number,
     _bandThick: number,
     palette: PresetPalette,
+    glowMul: number,
     dimMul: number,
   ): void {
     const startA = -0.68;
@@ -3451,8 +3657,8 @@ export class HaloCoreCanvas {
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
       this.traceRoundedSectorPath(ctx, cx, cy, rIn, rOut, aStartIn, aEndIn, aStartOut, aEndOut, 5);
-      ctx.strokeStyle = `rgba(${rgb}, ${isHovered ? 0.34 : item.isActive ? 0.14 : 0.08})`;
-      ctx.lineWidth = isHovered ? 2.4 : 1.4;
+      ctx.strokeStyle = `rgba(${rgb}, ${Math.min(0.65, (isHovered ? 0.36 : item.isActive ? 0.16 : 0.08) * Math.max(0.5, glowMul))})`;
+      ctx.lineWidth = isHovered ? 2.6 : 1.5;
       ctx.stroke();
       ctx.restore();
 
@@ -3570,36 +3776,41 @@ export class HaloCoreCanvas {
   ): void {
     const startA = -0.68;
     const endA = 0.68;
+    const isTinted = this.opts.preset !== 'mono';
+    const majorTickRgb = isTinted ? palette.primaryRgb : '232, 236, 244';
+    const minorTickRgb = isTinted ? palette.secondaryRgb : '170, 178, 194';
 
     ctx.save();
 
-    // 1. Dark metallic obsidian bezel channels: [innerR - 13, innerR] and [outerR, outerR + 13]
+    // 1. Dark metallic obsidian bezel channels: [innerR - 15, innerR] and [outerR, outerR + 15]
     ctx.strokeStyle = `rgba(16, 17, 23, ${0.95 * dimMul})`;
-    ctx.lineWidth = 13;
+    ctx.lineWidth = 15;
     ctx.beginPath();
-    ctx.arc(cx, cy, innerR - 6.5, startA, endA);
+    ctx.arc(cx, cy, innerR - 7.5, startA, endA);
     ctx.stroke();
     ctx.beginPath();
-    ctx.arc(cx, cy, outerR + 6.5, startA, endA);
+    ctx.arc(cx, cy, outerR + 7.5, startA, endA);
     ctx.stroke();
 
     // Subtle dashed instrument inner-edge segmented indicator strip (2px wide)
-    ctx.strokeStyle = `rgba(210, 218, 232, ${0.26 * dimMul})`;
+    ctx.strokeStyle = isTinted
+      ? `rgba(${palette.primaryRgb}, ${Math.min(0.6, 0.34 * Math.max(0.55, glowMul)) * dimMul})`
+      : `rgba(210, 218, 232, ${0.26 * dimMul})`;
     ctx.lineWidth = 2.0;
     ctx.setLineDash([6, 2.5]);
     ctx.beginPath();
-    ctx.arc(cx, cy, innerR - 11, startA, endA);
+    ctx.arc(cx, cy, innerR - 12.5, startA, endA);
     ctx.stroke();
     ctx.beginPath();
-    ctx.arc(cx, cy, outerR + 1.5, startA, endA);
+    ctx.arc(cx, cy, outerR + 2.0, startA, endA);
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // 2. Inner precision vernier gear-scale ticks ([innerR - 13, innerR])
+    // 2. Inner precision vernier gear-scale ticks ([innerR - 15, innerR])
     const inStep = 0.0031;
     const inPhase = this.gearPhase % inStep;
     const tickIn = Math.floor(this.simTime * 6.0);
-    ctx.lineWidth = 1.15;
+    ctx.lineWidth = 1.2;
     for (let a = startA + inPhase; a <= endA; a += inStep) {
       const idx = Math.round(a / inStep);
       const isMajor = ((idx % 5) + 5) % 5 === 0;
@@ -3612,7 +3823,7 @@ export class HaloCoreCanvas {
           const boost = Math.cos((dist / 0.055) * Math.PI * 0.5) * pr.strength * 0.75;
           if (boost > pressureBoost) {
             pressureBoost = boost;
-            pressureRgb = fluorescentRgb(pr.tone);
+            pressureRgb = pr.accentRgb ?? fluorescentRgb(pr.tone);
           }
         }
       }
@@ -3631,14 +3842,14 @@ export class HaloCoreCanvas {
       const h1 = hashSeed(`rim-i-${idx}`);
       const h2 = hashSeed(`rim-it-${idx}-${(tickIn + idx) % 13}`);
       const spec = Math.min(1, 0.22 + 0.48 * h1 + 0.24 * h2 + workingRatio * 0.14 + beat * 0.08 + pressureBoost * 0.35);
-      const barLen = isMajor ? 11.0 : 4.5 + spec * 6.0;
-      const useAccent = pressureRgb && pressureBoost > 0.26;
-      const rgb = useAccent ? pressureRgb! : isMajor ? '232, 236, 244' : '168, 176, 192';
-      const alpha = (isMajor ? 0.88 : 0.42 + spec * 0.38) * dimMul;
+      const barLen = isMajor ? 12.8 : 5.2 + spec * 7.2;
+      const useAccent = pressureRgb && pressureBoost > 0.24;
+      const rgb = useAccent ? pressureRgb! : isMajor ? majorTickRgb : minorTickRgb;
+      const alpha = (isMajor ? 0.88 : 0.42 + spec * 0.38) * Math.min(1.25, Math.max(0.55, glowMul)) * dimMul;
 
       const cos = Math.cos(a);
       const sin = Math.sin(a);
-      ctx.strokeStyle = `rgba(${rgb}, ${Math.min(0.96, alpha)})`;
+      ctx.strokeStyle = `rgba(${rgb}, ${Math.min(0.98, alpha)})`;
       ctx.beginPath();
       ctx.moveTo(cx + cos * innerR, cy + sin * innerR);
       ctx.lineTo(cx + cos * (innerR - barLen), cy + sin * (innerR - barLen));
@@ -3659,11 +3870,11 @@ export class HaloCoreCanvas {
       ctx.stroke();
     }
 
-    // 3. Outer precision vernier gear-scale ticks ([outerR, outerR + 13])
+    // 3. Outer precision vernier gear-scale ticks ([outerR, outerR + 15])
     const outStep = 0.0028;
     const outPhase = (-this.gearPhase * 0.85) % outStep;
     const tickOut = Math.floor(this.simTime * 6.5);
-    ctx.lineWidth = 1.15;
+    ctx.lineWidth = 1.2;
     for (let a = startA + outPhase; a <= endA; a += outStep) {
       const idx = Math.round(a / outStep);
       const isMajor = ((idx % 5) + 5) % 5 === 0;
@@ -3685,10 +3896,10 @@ export class HaloCoreCanvas {
       const h1 = hashSeed(`rim-o-${idx}`);
       const h2 = hashSeed(`rim-ot-${idx}-${(tickOut + idx) % 15}`);
       const spec = Math.min(1, 0.24 + 0.44 * h1 + 0.22 * h2 + slotBoost * 0.42 + surge * 0.14);
-      const barLen = isMajor ? 11.2 : 4.6 + spec * 5.9;
+      const barLen = isMajor ? 13.0 : 5.4 + spec * 7.2;
       const useAccent = nearestSlotRgb && slotBoost > 0.28;
-      const rgb = useAccent ? nearestSlotRgb! : isMajor ? '232, 236, 244' : '174, 182, 198';
-      const alpha = (isMajor ? 0.92 : 0.44 + spec * 0.4 + this.rimFlash * 0.2) * Math.min(1.1, glowMul) * dimMul;
+      const rgb = useAccent ? nearestSlotRgb! : isMajor ? majorTickRgb : minorTickRgb;
+      const alpha = (isMajor ? 0.92 : 0.44 + spec * 0.4 + this.rimFlash * 0.2) * Math.min(1.25, Math.max(0.55, glowMul)) * dimMul;
 
       const cos = Math.cos(a);
       const sin = Math.sin(a);
@@ -3700,26 +3911,34 @@ export class HaloCoreCanvas {
     }
 
     // 4. Crisp machined dual bezel bounding rails
-    ctx.lineWidth = 1.0;
-    ctx.strokeStyle = `rgba(196, 204, 220, ${0.52 * dimMul})`;
+    ctx.lineWidth = 1.05;
+    ctx.strokeStyle = isTinted
+      ? `rgba(${palette.primaryRgb}, ${Math.min(0.75, 0.55 * dimMul)})`
+      : `rgba(196, 204, 220, ${0.52 * dimMul})`;
     ctx.beginPath();
-    ctx.arc(cx, cy, innerR - 13, startA, endA);
+    ctx.arc(cx, cy, innerR - 15, startA, endA);
     ctx.stroke();
 
-    ctx.strokeStyle = `rgba(222, 228, 240, ${(0.72 + this.rimFlash * 0.22) * dimMul})`;
+    ctx.strokeStyle = isTinted
+      ? `rgba(${palette.primaryRgb}, ${Math.min(0.92, (0.72 + this.rimFlash * 0.22) * dimMul)})`
+      : `rgba(222, 228, 240, ${(0.72 + this.rimFlash * 0.22) * dimMul})`;
     ctx.beginPath();
     ctx.arc(cx, cy, innerR, startA, endA);
     ctx.stroke();
 
-    ctx.strokeStyle = `rgba(228, 232, 244, ${(0.78 + this.rimFlash * 0.2) * dimMul})`;
+    ctx.strokeStyle = isTinted
+      ? `rgba(${palette.primaryRgb}, ${Math.min(0.96, (0.78 + this.rimFlash * 0.2) * dimMul)})`
+      : `rgba(228, 232, 244, ${(0.78 + this.rimFlash * 0.2) * dimMul})`;
     ctx.beginPath();
     ctx.arc(cx, cy, outerR, startA, endA);
     ctx.stroke();
 
-    ctx.strokeStyle = `rgba(244, 246, 252, ${Math.min(1, (0.9 + this.rimFlash * 0.2) * dimMul)})`;
-    ctx.lineWidth = 1.25;
+    ctx.strokeStyle = isTinted
+      ? `rgba(${palette.primaryRgb}, ${Math.min(1, (0.92 + this.rimFlash * 0.2) * dimMul)})`
+      : `rgba(244, 246, 252, ${Math.min(1, (0.9 + this.rimFlash * 0.2) * dimMul)})`;
+    ctx.lineWidth = 1.4;
     ctx.beginPath();
-    ctx.arc(cx, cy, outerR + 13, startA, endA);
+    ctx.arc(cx, cy, outerR + 15, startA, endA);
     ctx.stroke();
 
     ctx.restore();
@@ -3739,19 +3958,20 @@ export class HaloCoreCanvas {
     palette: PresetPalette,
     intensity: number,
   ): void {
+    const isTinted = this.opts.preset !== 'mono';
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
 
     const startA = -0.68;
     const endA = 0.68;
-    const rimOut = outerR + 13.5;
+    const rimOut = outerR + 15.5;
 
     const fastFract = (n: number): number => {
       const s = Math.sin(n) * 43758.5453;
       return s - Math.floor(s);
     };
 
-    // Layer A: Subtle dark-silver radial curtain in 2 batched zero-gradient passes (preserves dark contrast valleys)
+    // Layer A: Radial optical curtain in 2 batched zero-gradient passes (preserves dark contrast valleys)
     const curtainStep = 0.0044;
     for (let bucket = 0; bucket < 2; bucket += 1) {
       ctx.beginPath();
@@ -3766,11 +3986,14 @@ export class HaloCoreCanvas {
         ctx.moveTo(x0, y0);
         ctx.lineTo(cx + Math.cos(a) * (rimOut + len), cy + Math.sin(a) * (rimOut + len));
       }
-      ctx.strokeStyle =
-        bucket === 0
-          ? `rgba(145, 152, 174, ${(0.075 * intensity).toFixed(3)})`
-          : `rgba(182, 190, 214, ${(0.13 * intensity).toFixed(3)})`;
-      ctx.lineWidth = bucket === 0 ? 0.8 : 0.95;
+      ctx.strokeStyle = isTinted
+        ? bucket === 0
+          ? `rgba(${palette.secondaryRgb}, ${Math.min(0.45, 0.14 * intensity).toFixed(3)})`
+          : `rgba(${palette.primaryRgb}, ${Math.min(0.58, 0.22 * intensity).toFixed(3)})`
+        : bucket === 0
+        ? `rgba(145, 152, 174, ${Math.min(0.32, 0.075 * intensity).toFixed(3)})`
+        : `rgba(182, 190, 214, ${Math.min(0.42, 0.13 * intensity).toFixed(3)})`;
+      ctx.lineWidth = bucket === 0 ? 0.85 : 1.0;
       ctx.stroke();
     }
 
@@ -3816,29 +4039,33 @@ export class HaloCoreCanvas {
         lineIdx += 1;
       }
 
-      // Pass 1: Lavender + agent signature color trailing tear tips
+      // Pass 1: Spectrum secondary + agent signature color trailing tear tips
       ctx.beginPath();
       for (let i = 0; i < tailSegs.length; i += 1) {
         const g = tailSegs[i];
         ctx.moveTo(g[0], g[1]);
         ctx.lineTo(g[2], g[3]);
       }
-      ctx.strokeStyle = `rgba(186, 178, 252, ${Math.min(0.65, 0.48 * focusMul * intensity).toFixed(3)})`;
-      ctx.lineWidth = 1.35;
+      ctx.strokeStyle = isTinted
+        ? `rgba(${palette.secondaryRgb}, ${Math.min(0.85, 0.56 * focusMul * intensity).toFixed(3)})`
+        : `rgba(186, 178, 252, ${Math.min(0.75, 0.48 * focusMul * intensity).toFixed(3)})`;
+      ctx.lineWidth = 1.4;
       ctx.stroke();
 
-      ctx.strokeStyle = `rgba(${slotRgb}, ${Math.min(0.68, 0.52 * focusMul * intensity).toFixed(3)})`;
+      ctx.strokeStyle = `rgba(${slotRgb}, ${Math.min(0.85, 0.52 * focusMul * intensity).toFixed(3)})`;
       ctx.lineWidth = 1.05;
       ctx.stroke();
 
-      // Pass 2: Bright silver-white body
+      // Pass 2: Bright spectrum / silver-white body
       ctx.beginPath();
       for (let i = 0; i < midSegs.length; i += 1) {
         const g = midSegs[i];
         ctx.moveTo(g[0], g[1]);
         ctx.lineTo(g[2], g[3]);
       }
-      ctx.strokeStyle = `rgba(236, 240, 252, ${Math.min(0.92, 0.78 * focusMul * intensity).toFixed(3)})`;
+      ctx.strokeStyle = isTinted
+        ? `rgba(${palette.primaryRgb}, ${Math.min(0.95, 0.82 * focusMul * intensity).toFixed(3)})`
+        : `rgba(236, 240, 252, ${Math.min(0.95, 0.78 * focusMul * intensity).toFixed(3)})`;
       ctx.lineWidth = 1.45;
       ctx.stroke();
 
@@ -3849,7 +4076,7 @@ export class HaloCoreCanvas {
         ctx.moveTo(g[0], g[1]);
         ctx.lineTo(g[2], g[3]);
       }
-      ctx.strokeStyle = `rgba(255, 255, 255, ${Math.min(0.98, 0.94 * focusMul * intensity).toFixed(3)})`;
+      ctx.strokeStyle = `rgba(${palette.coreWhite}, ${Math.min(0.98, 0.94 * focusMul * intensity).toFixed(3)})`;
       ctx.lineWidth = 1.65;
       ctx.stroke();
     }
@@ -3916,11 +4143,19 @@ export class HaloCoreCanvas {
       }
     }
 
-    // Batch white (tier 0), silver (tier 1), pale lavender (tier 2), and agent accent shards
+    // Batch white (tier 0), primary (tier 1), secondary (tier 2), and agent accent shards
     const tierConf: Array<{ tier: 0 | 1 | 2; style: string; width: number }> = [
-      { tier: 0, style: `rgba(255, 255, 255, ${Math.min(0.95, 0.86 * intensity).toFixed(3)})`, width: 1.55 },
-      { tier: 1, style: `rgba(184, 192, 212, ${Math.min(0.75, 0.52 * intensity).toFixed(3)})`, width: 1.25 },
-      { tier: 2, style: `rgba(190, 184, 255, ${Math.min(0.84, 0.68 * intensity).toFixed(3)})`, width: 1.45 },
+      { tier: 0, style: `rgba(${palette.coreWhite}, ${Math.min(0.98, 0.86 * intensity).toFixed(3)})`, width: 1.55 },
+      {
+        tier: 1,
+        style: `rgba(${isTinted ? palette.primaryRgb : '184, 192, 212'}, ${Math.min(0.88, (isTinted ? 0.65 : 0.52) * intensity).toFixed(3)})`,
+        width: 1.3,
+      },
+      {
+        tier: 2,
+        style: `rgba(${isTinted ? palette.secondaryRgb : '190, 184, 255'}, ${Math.min(0.92, (isTinted ? 0.78 : 0.68) * intensity).toFixed(3)})`,
+        width: 1.48,
+      },
     ];
     for (const tc of tierConf) {
       const segs = shardBuckets[tc.tier];
@@ -3949,7 +4184,7 @@ export class HaloCoreCanvas {
     ctx.restore();
   }
 
-  private drawHaloLinkedCards(ctx: CanvasRenderingContext2D, palette: PresetPalette): void {
+  private drawHaloLinkedCards(ctx: CanvasRenderingContext2D, palette: PresetPalette, glowMul: number): void {
     const slots = this.activeSlots;
     if (slots.length === 0) {
       this.floatingCardHits = [];
@@ -3957,19 +4192,22 @@ export class HaloCoreCanvas {
     }
 
     const hitList: FloatingCardHit[] = [];
+    const pxOff = this.lastCameraState.panX * 0.2;
+    const pyOff = this.lastCameraState.panY * 0.2;
+    const glowVis = Math.max(0.42, Math.min(1.85, glowMul));
 
     ctx.save();
     for (let i = 0; i < slots.length; i += 1) {
       const c = slots[i];
       const rgb = c.accentRgb;
-      const midCardY = c.cardY + c.cardH * 0.5;
-      const cxCard = c.cardX + c.cardW * 0.5;
+      const midCardY = c.cardY + pyOff + c.cardH * 0.5;
+      const cxCard = c.cardX + pxOff + c.cardW * 0.5;
 
       if (!c.isExiting) {
         hitList.push({
           key: c.key,
-          x: c.cardX,
-          y: c.cardY,
+          x: c.cardX + pxOff,
+          y: c.cardY + pyOff,
           w: c.cardW,
           h: c.cardH,
           agentName: c.agentName,
@@ -3983,7 +4221,7 @@ export class HaloCoreCanvas {
       const effOpacity = Math.max(c.isExiting ? 0 : 0.04, Math.min(1, c.cardOpacity * focusFade));
 
       // 1. Planar 2-stage S-curved fluorescent tether confined strictly within [cardY+7, cardY+cardH-7]
-      const g = this.getTetherGeometry(c, this.simTime);
+      const g = this.getTetherGeometry(c, this.simTime, pxOff, pyOff);
       const traceTether = (): void => {
         ctx.beginPath();
         ctx.moveTo(g.ax, g.ay);
@@ -4002,18 +4240,18 @@ export class HaloCoreCanvas {
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
       traceTether();
-      ctx.strokeStyle = `rgba(${rgb}, ${isFocused ? 0.28 : 0.18 + c.dockFlash * 0.14})`;
+      ctx.strokeStyle = `rgba(${rgb}, ${Math.min(0.65, (isFocused ? 0.28 : 0.18 + c.dockFlash * 0.14) * glowVis)})`;
       ctx.lineWidth = isFocused ? 9.5 : 7.0;
       ctx.stroke();
 
       traceTether();
-      ctx.strokeStyle = `rgba(${rgb}, ${isFocused ? 0.55 : 0.42 + c.dockFlash * 0.22})`;
+      ctx.strokeStyle = `rgba(${rgb}, ${Math.min(0.9, (isFocused ? 0.55 : 0.42 + c.dockFlash * 0.22) * glowVis)})`;
       ctx.lineWidth = isFocused ? 4.2 : 3.0;
       ctx.stroke();
 
       // Animated energy spark bead traveling along the sampled S-curve
       if (!c.isExiting) {
-        const pts = this.samplePlanarTether(c, this.simTime);
+        const pts = this.samplePlanarTether(c, this.simTime, pxOff, pyOff);
         if (pts.length > 1) {
           const beadCount = c.dockProgress < 0.96 ? 2 : 1;
           const speed = c.dockProgress < 0.96 ? 1.85 : c.isWorking ? 0.95 : 0.48;
@@ -4106,8 +4344,8 @@ export class HaloCoreCanvas {
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
       this.traceRoundedRect(ctx, lx, ly, c.cardW, c.cardH, cardR);
-      ctx.strokeStyle = `rgba(${rgb}, ${isFocused ? 0.45 : 0.22})`;
-      ctx.lineWidth = isFocused ? 4.2 : 3.2;
+      ctx.strokeStyle = `rgba(${rgb}, ${Math.min(0.75, (isFocused ? 0.45 : 0.22) * glowVis)})`;
+      ctx.lineWidth = isFocused ? 4.4 : 3.4;
       ctx.stroke();
       ctx.restore();
 
@@ -4232,6 +4470,7 @@ export class HaloCoreCanvas {
     const sx = bw / Math.max(1, w);
     const sy = bh / Math.max(1, h);
 
+    const isTinted = this.opts.preset !== 'mono';
     bctx.setTransform(1, 0, 0, 1, 0, 0);
     bctx.clearRect(0, 0, bw, bh);
 
@@ -4240,12 +4479,15 @@ export class HaloCoreCanvas {
     bctx.beginPath();
     bctx.rect(0, heroTop, w, heroBottom - heroTop);
     bctx.clip();
+    this.applyCameraTransform(bctx, 1.0);
     bctx.globalCompositeOperation = 'lighter';
 
-    const rimOut = outerR + 13.5;
+    const rimOut = outerR + 15.5;
 
-    bctx.strokeStyle = `rgba(244, 246, 255, ${Math.min(1, 0.52 + beat * 0.16 + this.rimFlash * 0.42)})`;
-    bctx.lineWidth = 3.2 + this.rimFlash * 1.6;
+    bctx.strokeStyle = isTinted
+      ? `rgba(${palette.primaryRgb}, ${Math.min(1, 0.58 + beat * 0.18 + this.rimFlash * 0.42)})`
+      : `rgba(244, 246, 255, ${Math.min(1, 0.52 + beat * 0.16 + this.rimFlash * 0.42)})`;
+    bctx.lineWidth = 3.6 + this.rimFlash * 1.6;
     bctx.beginPath();
     bctx.arc(cx, cy, rimOut, -0.62, 0.62);
     bctx.stroke();
@@ -4262,13 +4504,19 @@ export class HaloCoreCanvas {
       const { hasFocus, matched } = this.isSlotSpotlighted(s);
       const focusMul = hasFocus ? (matched ? 1.32 : 0.34) : 1.0;
       const g = bctx.createLinearGradient(x0, y0, x1, y1);
-      g.addColorStop(0, `rgba(255, 255, 255, ${Math.min(0.95, 0.82 * s.curAlpha * focusMul)})`);
-      g.addColorStop(0.38, `rgba(${s.accentRgb}, ${Math.min(0.7, 0.42 * s.curAlpha * focusMul)})`);
-      g.addColorStop(0.68, `rgba(190, 184, 255, ${Math.min(0.5, 0.34 * s.curAlpha * focusMul)})`);
+      g.addColorStop(0, `rgba(${palette.coreWhite}, ${Math.min(0.95, 0.82 * s.curAlpha * focusMul)})`);
+      g.addColorStop(
+        0.38,
+        `rgba(${isTinted ? palette.primaryRgb : s.accentRgb}, ${Math.min(0.82, 0.48 * s.curAlpha * focusMul)})`,
+      );
+      g.addColorStop(
+        0.68,
+        `rgba(${isTinted ? palette.secondaryRgb : '190, 184, 255'}, ${Math.min(0.65, 0.38 * s.curAlpha * focusMul)})`,
+      );
       g.addColorStop(1, 'rgba(0,0,0,0)');
 
       bctx.strokeStyle = g;
-      bctx.lineWidth = Math.max(12, s.halfAngle * rimOut * 1.25);
+      bctx.lineWidth = Math.max(14, s.halfAngle * rimOut * 1.28);
       bctx.beginPath();
       bctx.moveTo(x0, y0);
       bctx.lineTo(x1, y1);
@@ -4281,15 +4529,15 @@ export class HaloCoreCanvas {
     mainCtx.globalCompositeOperation = 'lighter';
 
     mainCtx.filter = 'blur(5px)';
-    mainCtx.globalAlpha = Math.min(0.75, 0.48 * glowMul * dimMul);
+    mainCtx.globalAlpha = Math.min(0.95, 0.42 * glowMul * dimMul);
     mainCtx.drawImage(this.bloomCanvas, 0, 0, w, h);
 
-    mainCtx.filter = 'blur(15px)';
-    mainCtx.globalAlpha = Math.min(0.58, 0.36 * glowMul * dimMul);
+    mainCtx.filter = 'blur(16px)';
+    mainCtx.globalAlpha = Math.min(0.85, 0.3 * glowMul * dimMul);
     mainCtx.drawImage(this.bloomCanvas, 0, 0, w, h);
 
-    mainCtx.filter = 'blur(30px)';
-    mainCtx.globalAlpha = Math.min(0.34, 0.2 * glowMul * dimMul);
+    mainCtx.filter = 'blur(32px)';
+    mainCtx.globalAlpha = Math.min(0.65, 0.16 * glowMul * dimMul);
     mainCtx.drawImage(this.bloomCanvas, 0, 0, w, h);
 
     mainCtx.filter = 'none';

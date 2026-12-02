@@ -1212,6 +1212,20 @@ export class HubRepository {
     });
   }
 
+  claimOrchestratorInboxItem(id: number, claimBy = 'lead'): OrchestratorInboxItem | null {
+    return this.transaction(() => {
+      this.getProject();
+      const actor = claimBy.trim() || 'lead';
+      const info = this.db
+        .prepare(
+          `UPDATE orchestrator_inbox SET status = 'processing', replied_by = ? WHERE id = ? AND status = 'pending'`,
+        )
+        .run(actor, id);
+      if (info.changes === 0) return null;
+      return this.getInboxItem(id);
+    });
+  }
+
   replyOrchestratorInbox(input: {
     id: number;
     replyText: string;

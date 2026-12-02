@@ -49,6 +49,26 @@ export interface DeputyWatcherOptions {
 
 const ACTIVE_EXEC_STEPS = new Set<Task['step']>(['dispatched', 'working', 'in_review']);
 
+const TARGET_AGENT_TAG_RE = /(?:\[([a-zA-Z0-9_-]+)\]|(?:^|\s)@([a-zA-Z0-9_-]+))/g;
+
+export function extractTargetAgentFromTitle(title: string, agents: readonly Agent[]): string | null {
+  if (!title || agents.length === 0) return null;
+  const devsByLower = new Map<string, string>();
+  for (const agent of agents) {
+    if (!agent.review) {
+      devsByLower.set(agent.name.toLowerCase(), agent.name);
+    }
+  }
+  TARGET_AGENT_TAG_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = TARGET_AGENT_TAG_RE.exec(title)) !== null) {
+    const candidate = (match[1] ?? match[2] ?? '').toLowerCase();
+    const resolved = devsByLower.get(candidate);
+    if (resolved) return resolved;
+  }
+  return null;
+}
+
 export class DeputyWatcher {
   private readonly repo: HubRepository;
   private readonly intervalMs: number;
@@ -208,7 +228,16 @@ export class DeputyWatcher {
           if (msg.taskId != null) {
             const currentTasks = this.repo.getTasks();
             const target = currentTasks.tasks.find((t) => t.id === msg.taskId);
-            if (target && target.step === 'working' && target.agent === msg.fromAgent) {
+            if (target && (target.step === 'working' || target.step === 'dispatched') && target.agent === msg.fromAgent) {
+              if (target.step === 'dispatched') {
+                this.repo.recordEvent({
+                  ts: now,
+                  who: msg.fromAgent,
+                  kind: 'start',
+                  task: msg.taskId,
+                  text: 'auto-start before deliver',
+                });
+              }
               this.repo.recordEvent({
                 ts: now,
                 who: msg.fromAgent,
@@ -321,13 +350,25 @@ export class DeputyWatcher {
 
         for (const qTask of ready) {
           if (activeSlots >= maxConcurrentWorkers) break;
-          const worker = team.agents.find(
-            (a) =>
-              !a.review &&
-              !openTaskOf(taskState, a.name) &&
-              snapByName.get(a.name)?.status !== 'blocked',
-          );
-          if (!worker) break;
+          const targetName = extractTargetAgentFromTitle(qTask.title, team.agents);
+          const worker = targetName
+            ? team.agents.find(
+                (a) =>
+                  a.name === targetName &&
+                  !a.review &&
+                  !openTaskOf(taskState, a.name) &&
+                  snapByName.get(a.name)?.status !== 'blocked',
+              )
+            : team.agents.find(
+                (a) =>
+                  !a.review &&
+                  !openTaskOf(taskState, a.name) &&
+                  snapByName.get(a.name)?.status !== 'blocked',
+              );
+          if (!worker) {
+            if (targetName) continue;
+            break;
+          }
 
           try {
             const res = this.repo.recordEvent({

@@ -251,7 +251,9 @@ export function applyTaskEvent(
       step = 'dispatched';
       break;
     case 'start':
-      if (!isAssignee || task.step !== 'dispatched') return fail('bad_step');
+      if (!isAssignee) return fail('bad_step');
+      if (task.step === 'working') return { state: next, error: null };
+      if (task.step !== 'dispatched') return fail('bad_step');
       step = 'working';
       break;
     case 'deliver':

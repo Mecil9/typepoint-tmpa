@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { detectGrillIntent } from '../src/core/grill.js';
 import { HubRepository } from '../src/db/repository.js';
@@ -224,6 +224,101 @@ describe('WP-5 bidirectional Web control loop (orchestratorInbox + grill-me)', (
         body: JSON.stringify({ id: inboxJson.items[0].id, replyText: '已收到打回原因并重新派单' }),
       });
       assert.equal(okReply.status, 200);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('auto-replies to POST /api/chat (autoReply=true) via local headless CLI when MCP orchestrator has no pane', async () => {
+    const dir = makeTempDir('tmpa-inbox-auto-');
+    const webDir = join(dir, 'web');
+    const binDir = join(dir, 'bin');
+    mkdirSync(webDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(join(webDir, 'index.html'), '<!doctype html><html><body>OK</body></html>', 'utf8');
+
+    const fakeClaude = join(binDir, 'claude');
+    writeFileSync(
+      fakeClaude,
+      `#!/usr/bin/env node
+const prompt = process.argv.at(-3) || process.argv.at(-1) || '';
+process.stdout.write('已收到中控消息并执行检查，当前流水线正常：' + (prompt.includes('Inbox #') ? 'OK' : 'MISSING') + '\\n');
+process.exit(0);
+`,
+      { mode: 0o755 },
+    );
+    chmodSync(fakeClaude, 0o755);
+
+    const repo = HubRepository.init(dir, { name: 'auto-inbox', lang: 'zh', runtime: 'headless', verifyMode: 'human' });
+    repo.upsertTeam({
+      orchestrator: {
+        name: 'lead',
+        role: 'Orchestrator',
+        kind: 'claude',
+        runtime: 'mcp',
+        model: null,
+        permission: 'default',
+        review: false,
+        pane: null,
+        session: null,
+        createdBy: 'user',
+      },
+      agents: [],
+    });
+    repo.close();
+
+    const fakeEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${binDir}:${dirname(process.execPath)}:/usr/bin:/bin`,
+    };
+
+    const srv = await startTmpaServer(dir, {
+      port: 0,
+      webDir,
+      env: fakeEnv,
+      watchdogIntervalMs: 0,
+      deputyIntervalMs: 0,
+    });
+
+    try {
+      const headers = { 'Content-Type': 'application/json', 'X-TMPA-Token': srv.token };
+      const chatRes = await fetch(`${srv.url}/api/chat`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          who: 'user',
+          to: 'lead',
+          source: 'chat',
+          text: '请检查当前任务状态',
+          autoReply: true,
+        }),
+      });
+      assert.equal(chatRes.status, 200);
+      const chatJson = (await chatRes.json()) as {
+        ok: boolean;
+        autoReplyStatus?: string;
+        inboxItem?: { id: number };
+      };
+      assert.equal(chatJson.ok, true);
+      assert.equal(chatJson.autoReplyStatus, 'started');
+
+      // Poll until headless auto-responder completes and updates inbox & chat
+      let repliedItem: { status: string; replyText: string | null } | undefined;
+      for (let i = 0; i < 60; i += 1) {
+        const res = await fetch(`${srv.url}/api/inbox`);
+        const json = (await res.json()) as { items: Array<{ id: number; status: string; replyText: string | null }> };
+        repliedItem = json.items.find((x) => x.id === chatJson.inboxItem?.id);
+        if (repliedItem?.status === 'replied') break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(repliedItem?.status, 'replied');
+      assert.match(repliedItem?.replyText ?? '', /已收到中控消息并执行检查/);
+
+      const chatsRes = await fetch(`${srv.url}/api/chat`);
+      const chatsJson = (await chatsRes.json()) as { messages: Array<{ who: string; text: string }> };
+      assert.equal(chatsJson.messages.length, 2);
+      assert.equal(chatsJson.messages[1].who, 'lead');
+      assert.match(chatsJson.messages[1].text, /已收到中控消息并执行检查/);
     } finally {
       await srv.close();
     }

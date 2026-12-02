@@ -4,9 +4,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
+import { derivePipeline } from '../src/core/derive.js';
 import { HubRepository } from '../src/db/repository.js';
 import { applySchema } from '../src/db/schema.js';
 import { RuntimeError, selectRuntime } from '../src/runtime/adapter.js';
+import { detectInteractiveBlock, resolveAgentBinaryPath } from '../src/runtime/agents.js';
 import { HeadlessAdapter } from '../src/runtime/headless.js';
 import { OrcaAdapter } from '../src/runtime/orca.js';
 import { applyTeamProposal } from '../src/runtime/orchestrator.js';
@@ -482,5 +484,106 @@ setTimeout(() => {
     } finally {
       repo.close();
     }
+  });
+
+  it('auto-records start event when spawning headless worker for dispatched task and keeps start idempotent', async () => {
+    const dir = makeTempDir('tmpa-hl-autostart-');
+    const binDir = join(dir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    writeFakeCli(
+      binDir,
+      'claude',
+      `
+setTimeout(() => {
+  process.stdout.write('completed task work\\n');
+  process.exit(0);
+}, 80);
+`,
+    );
+
+    const env = makeFakeBinEnv(binDir);
+    const repo = HubRepository.init(dir, { name: 'hl-autostart', runtime: 'headless', verifyMode: 'none' });
+    const adapter = new HeadlessAdapter({ maxConcurrentWorkers: 3, repo });
+
+    try {
+      const applied = await applyTeamProposal(
+        repo,
+        {
+          orchestrator: {
+            name: 'lead',
+            role: 'Orchestrator',
+            kind: 'claude',
+            runtime: 'mcp',
+            model: null,
+            permission: 'default',
+            review: false,
+            pane: null,
+            session: null,
+            createdBy: 'user',
+          },
+          agents: [
+            {
+              name: 'fe',
+              role: 'Frontend Engineer',
+              kind: 'claude',
+              runtime: 'headless',
+              model: null,
+              permission: 'default',
+              review: false,
+              pane: null,
+              session: null,
+              createdBy: 'tmpa',
+            },
+          ],
+        },
+        { adapter, env, cwd: dir },
+      );
+
+      const fePane = applied.team.agents.find((a) => a.name === 'fe')!.pane!;
+      const task = repo.addTask('Build status view');
+      repo.recordEvent({ who: 'lead', kind: 'dispatch', to: 'fe', task: task.id, text: 'Dispatch task' });
+      assert.equal(repo.getTasks().tasks.find((t) => t.id === task.id)?.step, 'dispatched');
+
+      await adapter.sendPrompt(fePane, 'Work on task', env, { taskId: task.id });
+
+      const afterSpawn = repo.getTasks().tasks;
+      assert.equal(afterSpawn.find((t) => t.id === task.id)?.step, 'working');
+      const pipeline = derivePipeline(afterSpawn, repo.listVerifyQueue());
+      assert.equal(pipeline.working, 1);
+      assert.equal(pipeline.dispatched, 0);
+
+      // Explicit start by worker after headless auto-start must succeed idempotently
+      repo.recordEvent({ who: 'fe', kind: 'start', task: task.id, text: 'manual start' });
+      assert.equal(repo.getTasks().tasks.find((t) => t.id === task.id)?.step, 'working');
+
+      await adapter.waitForAllIdle(5000);
+    } finally {
+      await adapter.waitForAllIdle(2000).catch(() => {});
+      repo.close();
+    }
+  });
+
+  it('resolves binaries from $HOME/.local/bin when PATH is minimal and ignores non-fatal MCP auth warnings in detectInteractiveBlock', () => {
+    const tmpHome = makeTempDir('tmpa-home-');
+    const localBin = join(tmpHome, '.local', 'bin');
+    mkdirSync(localBin, { recursive: true });
+    const fakePi = join(localBin, 'pi');
+    writeFileSync(fakePi, '#!/bin/sh\necho ok\n', { mode: 0o755 });
+    chmodSync(fakePi, 0o755);
+
+    assert.equal(
+      resolveAgentBinaryPath('pi', { HOME: tmpHome, PATH: '/usr/bin:/bin' }),
+      fakePi,
+    );
+    assert.equal(resolveAgentBinaryPath('pi', { PATH: '' }), null);
+
+    // Optional MCP login hint must not trigger interactive block
+    assert.equal(
+      detectInteractiveBlock("MCP server 'box' (https://mcp.box.com): authentication required — run 'codex mcp login box'"),
+      null,
+    );
+    // Real interactive workspace trust and CLI login prompts still block
+    assert.ok(detectInteractiveBlock('Do you trust this folder? [y/N]'));
+    assert.ok(detectInteractiveBlock('Please log in to continue'));
   });
 });

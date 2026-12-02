@@ -50,6 +50,7 @@ interface TopBarProps {
   minimalHeader?: boolean;
   onOpenConsole?: () => void;
   onOpenRoster?: () => void;
+  onOpenVerify?: () => void;
   sfxEnabled: boolean;
   onToggleSfx: () => void;
   bgmEnabled: boolean;
@@ -89,6 +90,7 @@ export function TopBar(props: TopBarProps) {
     minimalHeader = false,
     onOpenConsole,
     onOpenRoster,
+    onOpenVerify,
     sfxEnabled,
     onToggleSfx,
     bgmEnabled,
@@ -272,7 +274,11 @@ export function TopBar(props: TopBarProps) {
             </div>
           </button>
 
-          <button type="button" class="kpi-cell is-clickable" onClick={() => onTab('hub')}>
+          <button
+            type="button"
+            class="kpi-cell is-clickable"
+            onClick={() => (verifyCount > 0 && onOpenVerify ? onOpenVerify() : onTab('hub'))}
+          >
             <span class="kpi-label">{uiT(lang, 'kpiVerify')}</span>
             <strong class={`kpi-val ${verifyCount > 0 ? 'is-mint' : ''}`}>
               {verifyCount} <small>{verifyCount > 0 ? (lang === 'zh' ? '待处理' : 'ACTION') : 'CLEAR'}</small>
