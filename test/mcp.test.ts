@@ -86,9 +86,10 @@ describe('TmpaMcpHandler (JSON-RPC 2.0)', () => {
       const task = await call('tmpa_task_add', { root: dir, title: 'Build MCP view', planItemId: 'f1', milestoneId: 'm1', priority: 'P0' });
       assert.equal(task.id, 1);
 
-      await call('tmpa_dispatch', { root: dir, taskId: 1, to: 'fe', message: 'Implement view' });
+      const dispatchRes = await call('tmpa_dispatch', { root: dir, taskId: 1, to: 'fe', message: 'Implement view' });
+      assert.ok(Array.isArray(dispatchRes.workflowGateWarnings) && dispatchRes.workflowGateWarnings.some((w: string) => w.startsWith('prd_ready:')));
       await call('tmpa_event', { root: dir, kind: 'start', who: 'fe', task: 1, text: 'started' });
-      await call('tmpa_event', { root: dir, kind: 'deliver', who: 'fe', task: 1, text: 'delivered' });
+      await call('tmpa_event', { root: dir, kind: 'deliver', who: 'fe', task: 1, text: 'delivered', inputTokens: 800, outputTokens: 200 });
       await call('tmpa_event', { root: dir, kind: 'accept', who: 'lead', task: 1, text: 'accepted' });
 
       const ask = await call('tmpa_ask_human', { root: dir, title: 'Ship v0.1?', summary: 'Ready to tag', urgency: 'high' });
@@ -96,6 +97,9 @@ describe('TmpaMcpHandler (JSON-RPC 2.0)', () => {
 
       const status = await call('tmpa_status', { root: dir });
       assert.equal(status.pendingVerify.length, 2);
+      assert.equal(status.tokenUsage.total.input, 800);
+      assert.equal(status.tokenUsage.total.output, 200);
+      assert.equal(status.tokenUsage.byAgent[0].name, 'fe');
 
       await call('tmpa_verify_submit', { root: dir, id: status.pendingVerify[0].id, decision: 'pass', note: 'LGTM' });
       await call('tmpa_chat', { root: dir, action: 'send', who: 'user', to: 'lead', text: 'Great job' });

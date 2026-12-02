@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { HubRepository } from '../src/db/repository.js';
+import { syncPlanToRepoDocs } from '../src/io/sync.js';
 import { HeadlessAdapter } from '../src/runtime/headless.js';
 import {
   continueSession,
@@ -287,5 +288,62 @@ describe('WP-6 task-level Git worktrees, safe --no-ff local merge, and continue 
     assert.equal(merged.ok, true);
     assert.equal(merged.skipped, true);
     assert.equal(merged.merged, false);
+  });
+
+  it('never merges active task worktree on decision pass, and auto-syncs [x] to PROJECT-PLAN.md on verify pass', () => {
+    const dir = makeTempDir('tmpa-wt-decision-guard-');
+    initGitRepo(dir, { 'README.md': 'base\n' });
+    const repo = HubRepository.init(dir, { name: 'decision-guard', runtime: 'mcp', verifyMode: 'human' });
+    git(dir, ['add', '.gitignore']);
+    git(dir, ['commit', '-m', 'chore: ignore hub']);
+
+    try {
+      repo.upsertTeam(makeTeam('mcp'));
+      repo.setPlan({
+        goal: 'Guard decision merge and sync plan docs',
+        milestones: [{ id: 'm1', title: 'M1' }],
+        items: [{ id: 'f1', title: 'Feature One', priority: 'P0', milestone: 'm1' }],
+      });
+      const t1 = repo.addTask('Feature One', { planItemId: 'f1', milestoneId: 'm1', priority: 'P0' });
+      syncPlanToRepoDocs(repo);
+      git(dir, ['add', 'docs']);
+      git(dir, ['commit', '-m', 'docs: seed plan']);
+
+      repo.recordEvent({ who: 'lead', kind: 'dispatch', to: 'd1', task: t1.id, text: 'Go' });
+      const wt1 = provisionTaskWorktreeForDispatch(repo, t1.id, 'd1');
+      assert.equal(wt1.ok, true);
+      repo.recordEvent({ who: 'd1', kind: 'start', task: t1.id, text: 'Working' });
+
+      writeFileSync(join(wt1.path, 'feature.ts'), 'export const feature = 1;\n', 'utf8');
+      git(wt1.path, ['add', 'feature.ts']);
+      git(wt1.path, ['commit', '-m', 'wip: feature one']);
+
+      // Enqueue a triage decision referencing active Task #1 and resolve it with 'pass'
+      const dec = repo.askHuman({
+        title: `[triage:stale_bad] Task #${t1.id}`,
+        summary: 'Working agent asked for check-in',
+        taskId: t1.id,
+        sourceAgent: 'd1',
+        options: ['Inspect Logs', 'Unblock'],
+      }).item;
+      const decRes = verifyAndMergeTask(repo, { id: dec.id, decision: 'pass', note: 'keep working' });
+      assert.equal(decRes.mergeResult, undefined);
+      assert.equal(existsSync(wt1.path), true);
+      assert.equal(existsSync(join(dir, 'feature.ts')), false);
+      assert.equal(repo.getTasks().tasks.find((t) => t.id === t1.id)?.step, 'working');
+
+      // Now finish Task #1 normally -> verify pass merges worktree and ticks [x] in PROJECT-PLAN.md
+      repo.recordEvent({ who: 'd1', kind: 'deliver', task: t1.id, text: 'Delivered' });
+      const v1 = repo.recordEvent({ who: 'lead', kind: 'accept', task: t1.id, text: 'Accept' }).verifyItem!;
+      const passRes = verifyAndMergeTask(repo, { id: v1.id, decision: 'pass' });
+      assert.equal(passRes.mergeResult?.merged, true);
+      assert.equal(existsSync(join(dir, 'feature.ts')), true);
+      assert.equal(repo.getTasks().tasks.find((t) => t.id === t1.id)?.step, 'done');
+
+      const planMd = readFileSync(join(dir, 'docs', 'PROJECT-PLAN.md'), 'utf8');
+      assert.match(planMd, /- \[x\] \[f1\]/);
+    } finally {
+      repo.close();
+    }
   });
 });

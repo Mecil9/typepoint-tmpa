@@ -1,21 +1,46 @@
 import { useState } from 'preact/hooks';
-import type { Language, NodePlanOverview, NodePlanRow, PlanCheckRecord, TargetStatus } from '../../src/types.js';
-import { uiPlanStatus, uiT } from '../lib/i18n.js';
+import type {
+  Language,
+  NodePlanOverview,
+  NodePlanRow,
+  PaneHealthRow,
+  Plan,
+  PlanCheckRecord,
+  PlanItem,
+  Step,
+  TargetStatus,
+  Task,
+} from '../../src/types.js';
+import { uiAgentStatus, uiPlanStatus, uiStep, uiT } from '../lib/i18n.js';
+import {
+  derivePlanItemDisplayStatus,
+  linkedTasksForPlanItem,
+  resolveTaskOwner,
+  stepDotTone,
+  taskPhaseLabel,
+} from '../lib/taskLinkage.js';
 
 interface NodePlanViewProps {
+  plan?: Plan;
+  tasks?: Task[];
+  paneHealth?: PaneHealthRow[];
   nodePlan?: NodePlanOverview | null;
   planChecks: Record<string, PlanCheckRecord>;
   lang: Language;
   onToggleCheck: (rowId: string, checked: boolean) => Promise<void>;
+  onOpenTaskDossier?: (task: Task) => void;
+  onOpenAgentDossier?: (agent: PaneHealthRow) => void;
 }
 
+type PlanViewMode = 'live' | 'alignment';
+type StepFilter = 'all' | 'working' | 'review' | 'verify' | 'queued' | 'blocked' | 'done';
 type AlignmentFilter = 'all' | 'unaligned' | 'sync' | 'doing' | 'future' | 'diff';
 
 function isTargetDone(t?: TargetStatus): boolean {
   return Boolean(t && (t.state === 'done' || t.state === 'synced' || t.state === 'diff' || t.state === 'only'));
 }
 
-function matchesFilter(row: NodePlanRow, targetNames: string[], filter: AlignmentFilter): boolean {
+function matchesAlignmentFilter(row: NodePlanRow, targetNames: string[], filter: AlignmentFilter): boolean {
   if (filter === 'all') return true;
   if (filter === 'doing') return row.status === 'doing' || Object.values(row.targets).some((t) => t.state === 'doing' || t.state === 'testing');
   if (filter === 'future') return row.status === 'future' || Object.values(row.targets).some((t) => t.state === 'future');
@@ -25,7 +50,6 @@ function matchesFilter(row: NodePlanRow, targetNames: string[], filter: Alignmen
     const t1 = targetNames[1] ? row.targets[targetNames[1]] : undefined;
     return Boolean(t0?.state === 'done' && t1 && !isTargetDone(t1));
   }
-  // unaligned
   const states = targetNames.map((n) => row.targets[n]).filter(Boolean);
   return states.some((t) => !isTargetDone(t) && t.state !== 'future');
 }
@@ -39,14 +63,38 @@ function targetChipClass(t?: TargetStatus): string {
   return '';
 }
 
-export function NodePlanView({ nodePlan, planChecks, lang, onToggleCheck }: NodePlanViewProps) {
+function matchesStepFilter(step: Step, filter: StepFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'working') return step === 'working' || step === 'dispatched';
+  if (filter === 'review') return step === 'delivered' || step === 'in_review' || step === 'reviewed' || step === 'accepted';
+  return step === filter;
+}
+
+export function NodePlanView({
+  plan,
+  tasks = [],
+  paneHealth = [],
+  nodePlan,
+  planChecks,
+  lang,
+  onToggleCheck,
+  onOpenTaskDossier,
+  onOpenAgentDossier,
+}: NodePlanViewProps) {
+  const hasLivePlan = Boolean(plan && (plan.milestones.length > 0 || plan.items.length > 0 || tasks.length > 0));
+  const hasAlignNodes = Boolean(nodePlan && nodePlan.nodes.length > 0);
+
+  const [mode, setMode] = useState<PlanViewMode>(hasLivePlan ? 'live' : 'alignment');
+  const [selectedMsId, setSelectedMsId] = useState<string | null>(null);
+  const [stepFilter, setStepFilter] = useState<StepFilter>('all');
+
   const [selectedNodeId, setSelectedNodeId] = useState<string>(nodePlan?.currentNodeId ?? nodePlan?.nodes[0]?.id ?? '');
   const [allNodes, setAllNodes] = useState(false);
-  const [filter, setFilter] = useState<AlignmentFilter>('all');
+  const [alignFilter, setAlignFilter] = useState<AlignmentFilter>('all');
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [busyRow, setBusyRow] = useState<string | null>(null);
 
-  if (!nodePlan || nodePlan.nodes.length === 0) {
+  if (!hasLivePlan && !hasAlignNodes) {
     return (
       <div class="scroll-page">
         <div class="hud-panel" style={{ padding: '24px', color: 'var(--text-dim)' }}>
@@ -56,6 +104,326 @@ export function NodePlanView({ nodePlan, planChecks, lang, onToggleCheck }: Node
     );
   }
 
+  const activeMode: PlanViewMode =
+    mode === 'live' && hasLivePlan ? 'live' : hasAlignNodes ? 'alignment' : 'live';
+
+  const taskById = new Map<number, Task>(tasks.map((t) => [t.id, t]));
+  const paneByName = new Map<string, PaneHealthRow>(paneHealth.map((p) => [p.name, p]));
+  const itemById = new Map<string, PlanItem>((plan?.items ?? []).map((it) => [it.id, it]));
+  const milestoneSet = new Set((plan?.milestones ?? []).map((m) => m.id));
+
+  const renderModeBar = hasAlignNodes && hasLivePlan && (
+    <section class="filter-bar" style={{ justifyContent: 'space-between' }}>
+      <div class="seg-row">
+        <button
+          type="button"
+          class={`fx-chip ${activeMode === 'live' ? 'is-active' : ''}`}
+          onClick={() => setMode('live')}
+        >
+          {lang === 'zh' ? '实时任务计划（功能 → 任务 → Agent）' : 'Live Execution Plan (Feature → Task → Agent)'}
+        </button>
+        <button
+          type="button"
+          class={`fx-chip ${activeMode === 'alignment' ? 'is-active' : ''}`}
+          onClick={() => setMode('alignment')}
+        >
+          {lang === 'zh' ? '跨端节点对齐矩阵' : 'Target Alignment Matrix'}
+        </button>
+      </div>
+      <small style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-dim)' }}>
+        {lang === 'zh'
+          ? `${tasks.filter((t) => t.step === 'done').length}/${tasks.length} 任务完成`
+          : `${tasks.filter((t) => t.step === 'done').length}/${tasks.length} tasks done`}
+      </small>
+    </section>
+  );
+
+  if (activeMode === 'live' && plan) {
+    const hasUnassigned =
+      plan.items.some((it) => !it.milestone || !milestoneSet.has(it.milestone)) ||
+      tasks.some((t) => !t.milestoneId || !milestoneSet.has(t.milestoneId));
+
+    const milestoneBuckets = [
+      ...plan.milestones.map((m) => ({ id: m.id, title: m.title, due: m.due })),
+      ...(hasUnassigned ? [{ id: '_unassigned', title: lang === 'zh' ? '未归属里程碑 / 待排期' : 'Backlog / Unassigned', due: null }] : []),
+    ];
+
+    const stepFilters: Array<[StepFilter, string]> = [
+      ['all', lang === 'zh' ? '全部状态' : 'All Steps'],
+      ['working', lang === 'zh' ? '开发中' : 'Working'],
+      ['review', lang === 'zh' ? '评审中' : 'Review'],
+      ['verify', lang === 'zh' ? '待验收' : 'Verify'],
+      ['queued', lang === 'zh' ? '排队中' : 'Queued'],
+      ['blocked', lang === 'zh' ? '阻塞' : 'Blocked'],
+      ['done', lang === 'zh' ? '已完成' : 'Done'],
+    ];
+
+    const visibleMilestones = selectedMsId
+      ? milestoneBuckets.filter((m) => m.id === selectedMsId)
+      : milestoneBuckets;
+
+    const renderTaskRow = (task: Task, isIndented = false) => {
+      const ownerInfo = resolveTaskOwner(task, paneHealth);
+      const ownerPane = ownerInfo.name ? paneByName.get(ownerInfo.name) : undefined;
+      const unmetDeps = (task.dependsOn ?? []).filter((depId) => taskById.get(depId)?.step !== 'done');
+      const phaseTag = taskPhaseLabel(task, lang);
+      const tone = stepDotTone(task.step);
+
+      return (
+        <div
+          key={task.id}
+          class={`live-task-row is-clickable tone-${tone} ${isIndented ? 'is-indented' : ''}`}
+          onClick={() => onOpenTaskDossier?.(task)}
+        >
+          <span class={`live-step-dot tone-${tone}`} />
+          <span class={`badge ${task.step}`}>#{task.id} · {uiStep(lang, task.step)}</span>
+          {phaseTag && <span class="badge">{phaseTag}</span>}
+          <span class={`badge ${task.priority.toLowerCase()}`}>{task.priority}</span>
+          <span class="live-task-title">{task.title}</span>
+          {unmetDeps.length > 0 && (
+            <span class="badge queued" title={lang === 'zh' ? '等待前置任务完成' : 'Waiting on dependencies'}>
+              {lang === 'zh'
+                ? `等 ${unmetDeps.map((d) => `#${d}`).join(',')}`
+                : `waits ${unmetDeps.map((d) => `#${d}`).join(',')}`}
+            </span>
+          )}
+          {ownerInfo.name ? (
+            <button
+              type="button"
+              class={`agent-live-pill is-${ownerPane?.status ?? 'idle'}`}
+              title={
+                ownerPane
+                  ? `@${ownerInfo.name} · ${uiAgentStatus(lang, ownerPane.status)}`
+                  : `@${ownerInfo.name}`
+              }
+              onClick={(e) => {
+                e.stopPropagation();
+                if (ownerPane && onOpenAgentDossier) {
+                  onOpenAgentDossier(ownerPane);
+                } else {
+                  onOpenTaskDossier?.(task);
+                }
+              }}
+            >
+              <i class={`agent-live-dot is-${ownerPane?.status ?? 'idle'}`} />
+              <span>@{ownerInfo.name}</span>
+              {ownerPane && <small>{uiAgentStatus(lang, ownerPane.status)}</small>}
+            </button>
+          ) : (
+            <span class="badge">{uiT(lang, 'unassigned')}</span>
+          )}
+        </div>
+      );
+    };
+
+    return (
+      <div class="scroll-page">
+        {renderModeBar}
+
+        {/* Goal Summary Banner */}
+        <section class="hud-panel" style={{ flex: 'none', padding: '10px 14px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <span class="badge working">{lang === 'zh' ? '项目总目标' : 'GOAL'}</span>
+            <strong style={{ fontSize: '13px', color: 'var(--text-primary)' }}>
+              {plan.goal || uiT(lang, 'noGoal')}
+            </strong>
+            <small style={{ marginLeft: 'auto', fontFamily: 'var(--font-mono)', color: 'var(--text-dim)' }}>
+              {lang === 'zh'
+                ? `${plan.items.length} 功能点 · ${tasks.length} 计划任务 · ${paneHealth.filter((p) => p.status === 'working').length} Agent 运行中`
+                : `${plan.items.length} features · ${tasks.length} tasks · ${paneHealth.filter((p) => p.status === 'working').length} working`}
+            </small>
+          </div>
+        </section>
+
+        {/* Live Milestone Progress Cards */}
+        <section class="node-timeline-row">
+          {milestoneBuckets.map((ms) => {
+            const msTasks = tasks.filter((t) =>
+              ms.id === '_unassigned' ? !t.milestoneId || !milestoneSet.has(t.milestoneId) : t.milestoneId === ms.id,
+            );
+            const msItems = plan.items.filter((it) =>
+              ms.id === '_unassigned' ? !it.milestone || !milestoneSet.has(it.milestone) : it.milestone === ms.id,
+            );
+            const total = msTasks.length > 0 ? msTasks.length : msItems.length;
+            const done =
+              msTasks.length > 0
+                ? msTasks.filter((t) => t.step === 'done').length
+                : msItems.filter((it) => it.status === 'done').length;
+            const working = msTasks.filter((t) => t.step === 'working' || t.step === 'dispatched').length;
+            const reviewing = msTasks.filter((t) => t.step === 'delivered' || t.step === 'in_review' || t.step === 'verify').length;
+            const queued = msTasks.filter((t) => t.step === 'queued').length;
+            const blocked = msTasks.filter((t) => t.step === 'blocked').length;
+            const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+            const isDone = total > 0 && done === total;
+            const isSel = selectedMsId === ms.id;
+            return (
+              <button
+                key={ms.id}
+                type="button"
+                class={`node-tl-card ${isSel ? 'is-sel' : ''} ${isDone ? 'is-done' : working + reviewing > 0 ? 'is-cur' : ''}`}
+                onClick={() => setSelectedMsId((prev) => (prev === ms.id ? null : ms.id))}
+              >
+                <div class="task-card-top">
+                  <b>{ms.title}</b>
+                  <span class={`badge ${isDone ? 'done' : working + reviewing > 0 ? 'working' : ''}`}>
+                    {done}/{total} · {pct}%
+                  </span>
+                </div>
+                <div class="progress-track" style={{ margin: '6px 0' }}>
+                  <div class="progress-fill" style={{ width: `${pct}%` }} />
+                </div>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', fontSize: '10px', fontFamily: 'var(--font-mono)', color: 'var(--text-secondary)' }}>
+                  <span>{lang === 'zh' ? `${msItems.length} 功能` : `${msItems.length} feat`}</span>
+                  {working > 0 && <span style={{ color: 'var(--accent-bright)' }}>{lang === 'zh' ? `${working} 执行` : `${working} run`}</span>}
+                  {reviewing > 0 && <span style={{ color: 'var(--warn)' }}>{lang === 'zh' ? `${reviewing} 审/验` : `${reviewing} rev`}</span>}
+                  {queued > 0 && <span>{lang === 'zh' ? `${queued} 排队` : `${queued} q`}</span>}
+                  {blocked > 0 && <span style={{ color: 'var(--danger)' }}>{lang === 'zh' ? `${blocked} 阻塞` : `${blocked} blk`}</span>}
+                </div>
+              </button>
+            );
+          })}
+        </section>
+
+        {/* Step Filter Bar */}
+        <section class="filter-bar">
+          <div class="seg-row">
+            {stepFilters.map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                class={`fx-chip ${stepFilter === k ? 'is-active' : ''}`}
+                onClick={() => setStepFilter(k)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {selectedMsId && (
+            <button type="button" class="btn" style={{ marginLeft: 'auto' }} onClick={() => setSelectedMsId(null)}>
+              {lang === 'zh' ? '显示全部里程碑' : 'All Milestones'}
+            </button>
+          )}
+        </section>
+
+        {/* Milestone -> Feature -> Linked Tasks Tree */}
+        {visibleMilestones.map((ms) => {
+          const msItems = plan.items.filter((it) =>
+            ms.id === '_unassigned' ? !it.milestone || !milestoneSet.has(it.milestone) : it.milestone === ms.id,
+          );
+          const msTasks = tasks.filter((t) =>
+            ms.id === '_unassigned' ? !t.milestoneId || !milestoneSet.has(t.milestoneId) : t.milestoneId === ms.id,
+          );
+          const claimedTaskIds = new Set<number>();
+          const featureNodes = msItems.map((item) => {
+            const linked = linkedTasksForPlanItem(item, tasks);
+            for (const lt of linked) claimedTaskIds.add(lt.id);
+            const filtered = linked.filter((lt) => matchesStepFilter(lt.step, stepFilter));
+            const derived = derivePlanItemDisplayStatus(item, linked);
+            return { item, linked, filtered, derived };
+          });
+          const unlinkedTasks = msTasks
+            .filter((t) => !claimedTaskIds.has(t.id))
+            .filter((t) => matchesStepFilter(t.step, stepFilter));
+
+          const visibleFeatureNodes = featureNodes.filter(({ linked, filtered }) => {
+            if (stepFilter === 'all') return true;
+            return filtered.length > 0 || (linked.length === 0 && stepFilter === 'queued');
+          });
+
+          if (visibleFeatureNodes.length === 0 && unlinkedTasks.length === 0) {
+            return null;
+          }
+
+          return (
+            <section key={ms.id} class="hud-panel" style={{ flex: 'none' }}>
+              <div class="panel-head">
+                <span>{ms.title}</span>
+                <small>
+                  {lang === 'zh'
+                    ? `${msItems.length} 功能点 · ${msTasks.filter((t) => t.step === 'done').length}/${msTasks.length} 任务完成`
+                    : `${msItems.length} features · ${msTasks.filter((t) => t.step === 'done').length}/${msTasks.length} tasks done`}
+                </small>
+              </div>
+              <div class="panel-body" style={{ gap: '10px' }}>
+                {visibleFeatureNodes.map(({ item, linked, filtered, derived }) => {
+                  const statusLabel =
+                    derived.status === 'done'
+                      ? lang === 'zh' ? '已完成' : 'DONE'
+                      : derived.status === 'uncompiled'
+                      ? lang === 'zh' ? '未拆任务' : 'UNCOMPILED'
+                      : uiStep(lang, derived.status);
+                  const badgeTone =
+                    derived.status === 'done'
+                      ? 'done'
+                      : derived.status === 'uncompiled'
+                      ? 'warn'
+                      : derived.status;
+                  const rowsToRender = stepFilter === 'all' ? linked : filtered;
+
+                  return (
+                    <div key={item.id} class="feature-plan-group">
+                      <div class="feature-plan-head">
+                        <span class={`badge ${item.priority.toLowerCase()}`}>{item.id} · {item.priority}</span>
+                        <span class="feature-plan-title">{item.title}</span>
+                        {(item.dependsOn ?? []).map((depPlanId) => {
+                          const depItem = itemById.get(depPlanId);
+                          const depDone = depItem
+                            ? derivePlanItemDisplayStatus(depItem, linkedTasksForPlanItem(depItem, tasks)).status === 'done'
+                            : false;
+                          return (
+                            <span key={depPlanId} class={`badge ${depDone ? 'done' : 'queued'}`}>
+                              {lang === 'zh' ? `依赖 ${depPlanId}${depDone ? ' ✓' : ''}` : `dep ${depPlanId}${depDone ? ' ✓' : ''}`}
+                            </span>
+                          );
+                        })}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '5px', marginLeft: 'auto' }}>
+                          {derived.totalCount > 0 && (
+                            <span class="badge">
+                              {derived.doneCount}/{derived.totalCount} {lang === 'zh' ? '任务' : 'tasks'}
+                            </span>
+                          )}
+                          <span class={`badge ${badgeTone}`}>{statusLabel}</span>
+                        </div>
+                      </div>
+                      {rowsToRender.length > 0 ? (
+                        <div class="feature-plan-tasks">
+                          {rowsToRender.map((t) => renderTaskRow(t, true))}
+                        </div>
+                      ) : (
+                        <div class="feature-plan-empty">
+                          {lang === 'zh'
+                            ? '尚未编译为可执行任务，请运行 tmpa_plan_compile'
+                            : 'No tasks compiled yet — run tmpa_plan_compile'}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {unlinkedTasks.length > 0 && (
+                  <div class="feature-plan-group">
+                    <div class="feature-plan-head">
+                      <span class="badge working">{lang === 'zh' ? '里程碑门禁 / 独立任务' : 'Milestone / Standalone'}</span>
+                      <span class="feature-plan-title">
+                        {lang === 'zh' ? `${ms.title} 集成验收与专项任务` : `${ms.title} milestone gates & tasks`}
+                      </span>
+                      <span class="badge" style={{ marginLeft: 'auto' }}>{unlinkedTasks.length}</span>
+                    </div>
+                    <div class="feature-plan-tasks">
+                      {unlinkedTasks.map((t) => renderTaskRow(t, true))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </section>
+          );
+        })}
+      </div>
+    );
+  }
+
+  // Fallback / Alignment Matrix Mode (nodePlan)
+  if (!nodePlan) return null;
   const activeNode = nodePlan.nodes.find((n) => n.id === selectedNodeId) ?? nodePlan.nodes[0];
   const scopeNodes = allNodes ? nodePlan.nodes : [activeNode];
   const targetNames = nodePlan.targetNames;
@@ -84,6 +452,8 @@ export function NodePlanView({ nodePlan, planChecks, lang, onToggleCheck }: Node
 
   return (
     <div class="scroll-page">
+      {renderModeBar}
+
       {/* Now / Next Banner */}
       <section class="hud-panel" style={{ flex: 'none', padding: '12px 14px' }}>
         <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', marginBottom: '4px' }}>
@@ -146,8 +516,8 @@ export function NodePlanView({ nodePlan, planChecks, lang, onToggleCheck }: Node
             <button
               key={k}
               type="button"
-              class={`fx-chip ${filter === k ? 'is-active' : ''}`}
-              onClick={() => setFilter(k)}
+              class={`fx-chip ${alignFilter === k ? 'is-active' : ''}`}
+              onClick={() => setAlignFilter(k)}
             >
               {label}
             </button>
@@ -163,7 +533,7 @@ export function NodePlanView({ nodePlan, planChecks, lang, onToggleCheck }: Node
       {scopeNodes.map((node) => (
         <div key={node.id} style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
           {node.sectors.map((sec) => {
-            const visibleRows = sec.rows.filter((r) => matchesFilter(r, targetNames, filter));
+            const visibleRows = sec.rows.filter((r) => matchesAlignmentFilter(r, targetNames, alignFilter));
             if (visibleRows.length === 0) return null;
             return (
               <section key={`${node.id}-${sec.name}`} class="hud-panel" style={{ flex: 'none' }}>

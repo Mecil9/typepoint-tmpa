@@ -6,6 +6,7 @@ import { derivePipeline } from './core/derive.js';
 import { formatDoctorReport, runDoctor } from './core/doctor.js';
 import { normalizeLanguage } from './core/i18n.js';
 import { findProjectRoot, serverMetaPath } from './core/paths.js';
+import { compilePlanToTasks, inspectWorkflowGates } from './core/plan-compiler.js';
 import { HubRepository } from './db/repository.js';
 import { startDemoSimulator } from './demo/simulator.js';
 import { configureMcpConfigs, installEntries, uninstallEntries } from './install/installer.js';
@@ -134,6 +135,7 @@ Usage:
   tmpa install [--lang en|zh] [--mcp] [--all]
   tmpa uninstall
   tmpa plan set <plan.json>
+  tmpa plan compile [--dry-run] [--no-design] [--no-test] [--milestone ID] [--owners f1=fe,f2=be] [--json]
   tmpa team apply <team.json> [--yes]
   tmpa team attach <member> <paneId>
   tmpa team remove <member> [--yes]
@@ -324,12 +326,28 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
       try {
         const state = repo.getProjectState();
         const pipeline = derivePipeline(state.tasks.tasks, state.verifyQueue);
+        const workflowGates = inspectWorkflowGates(root, state);
         if (asJson) {
-          process.stdout.write(JSON.stringify({ project: state.project, pipeline, tasks: state.tasks.tasks, verifyQueue: state.verifyQueue }, null, 2) + '\n');
+          process.stdout.write(
+            JSON.stringify(
+              {
+                project: state.project,
+                pipeline,
+                workflowGates,
+                tasks: state.tasks.tasks,
+                verifyQueue: state.verifyQueue,
+              },
+              null,
+              2,
+            ) + '\n',
+          );
         } else {
           process.stdout.write(
             `${state.project.name} (${state.project.lang}, verify=${state.project.verifyMode})\n` +
-              `Pipeline: queued=${pipeline.queued} working=${pipeline.working} review=${pipeline.inReview} verify=${pipeline.verify} blocked=${pipeline.blocked} done=${pipeline.done}/${pipeline.total}\n`,
+              `Pipeline: queued=${pipeline.queued} working=${pipeline.working} review=${pipeline.inReview} verify=${pipeline.verify} blocked=${pipeline.blocked} done=${pipeline.done}/${pipeline.total}\n` +
+              (workflowGates.readyForExecution
+                ? `Workflow: 6/6 gates ready\n`
+                : `Workflow: next gate -> ${workflowGates.nextStep}\n`),
           );
         }
       } finally {
@@ -355,8 +373,38 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
     }
 
     case 'plan': {
-      if (positional[1] !== 'set' || !positional[2]) {
-        process.stderr.write('Usage: tmpa plan set <plan.json>\n');
+      const sub = positional[1];
+      if (sub === 'compile') {
+        const root = requireRoot(cwd);
+        const repo = HubRepository.open(root);
+        try {
+          const ownerMap: Record<string, string> = {};
+          if (typeof flags.owners === 'string') {
+            for (const pair of flags.owners.split(',').map((s) => s.trim()).filter(Boolean)) {
+              const eqIdx = pair.indexOf('=');
+              if (eqIdx > 0) {
+                const k = pair.slice(0, eqIdx).trim();
+                const v = pair.slice(eqIdx + 1).trim();
+                if (k && v) ownerMap[k] = v;
+              }
+            }
+          }
+          const compiled = compilePlanToTasks(repo, {
+            ownerMap,
+            includeDesign: !flags['no-design'],
+            includeMilestoneTest: !flags['no-test'],
+            milestoneId: typeof flags.milestone === 'string' ? flags.milestone : undefined,
+            dryRun: Boolean(flags['dry-run']),
+            syncDocs: !flags['no-sync'],
+          });
+          process.stdout.write(JSON.stringify(compiled, null, 2) + '\n');
+        } finally {
+          repo.close();
+        }
+        return 0;
+      }
+      if (sub !== 'set' || !positional[2]) {
+        process.stderr.write('Usage: tmpa plan <set <plan.json> | compile [--dry-run] [--owners ...]>\n');
         return 1;
       }
       const root = requireRoot(cwd);

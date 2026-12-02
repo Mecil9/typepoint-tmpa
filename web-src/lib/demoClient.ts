@@ -9,7 +9,7 @@ import {
   buildDemoTokenUsage,
 } from '../../src/core/demoSeed.js';
 import { deriveFeatureMatrix, deriveFreshness, derivePaneHealth, derivePipeline } from '../../src/core/derive.js';
-import type { Event, ProjectState } from '../../src/types.js';
+import type { Event, ProjectState, WorkflowGatesReport } from '../../src/types.js';
 
 export interface DashboardPayload extends ProjectState {
   events: Event[];
@@ -17,6 +17,7 @@ export interface DashboardPayload extends ProjectState {
   pipeline: ReturnType<typeof derivePipeline>;
   paneHealth: ReturnType<typeof derivePaneHealth>;
   matrix: ReturnType<typeof deriveFeatureMatrix>;
+  workflowGates?: WorkflowGatesReport;
   freshness: ReturnType<typeof deriveFreshness>;
   demo: boolean;
 }

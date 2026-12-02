@@ -44,6 +44,7 @@ import type {
   TaskHistory,
   TaskState,
   TeamState,
+  TokenUsageBucket,
   TokenUsageReport,
   VerifyItem,
   VerifyKind,
@@ -703,6 +704,59 @@ export class HubRepository {
     this.db
       .prepare(`UPDATE tasks SET worktree_path = ?, worktree_branch = ? WHERE id = ?`)
       .run(worktreePath, worktreeBranch, taskId);
+  }
+
+  updateQueuedTask(
+    taskId: number,
+    patch: {
+      title?: string;
+      milestoneId?: string | null;
+      priority?: Priority;
+      dependsOn?: number[];
+      acceptanceCriteria?: string | null;
+    },
+  ): Task | null {
+    return this.transaction(() => {
+      const existing = this.getTasks().tasks.find((t) => t.id === taskId);
+      if (!existing || existing.step !== 'queued') {
+        return null;
+      }
+      const nextTitle = patch.title !== undefined ? patch.title.trim() || existing.title : existing.title;
+      const nextMilestoneId = patch.milestoneId !== undefined ? patch.milestoneId : existing.milestoneId;
+      const nextPriority = patch.priority !== undefined ? patch.priority : existing.priority;
+      const nextCriteria =
+        patch.acceptanceCriteria !== undefined ? patch.acceptanceCriteria : existing.acceptanceCriteria;
+      const nextDeps =
+        patch.dependsOn !== undefined
+          ? Array.from(
+              new Set(
+                patch.dependsOn.filter(
+                  (id) => Number.isSafeInteger(id) && id > 0 && id !== taskId,
+                ),
+              ),
+            )
+          : (existing.dependsOn ?? []);
+
+      this.db
+        .prepare(
+          `UPDATE tasks SET title = ?, milestone_id = ?, priority = ?, acceptance_criteria = ?, depends_on_json = ? WHERE id = ? AND step = 'queued'`,
+        )
+        .run(
+          nextTitle,
+          nextMilestoneId ?? null,
+          nextPriority,
+          nextCriteria ?? null,
+          JSON.stringify(nextDeps),
+          taskId,
+        );
+
+      if (existing.planItemId) {
+        this.db
+          .prepare(`UPDATE plan_items SET task_id = ?, status = 'in_progress' WHERE id = ?`)
+          .run(taskId, existing.planItemId);
+      }
+      return this.getTasks().tasks.find((t) => t.id === taskId) ?? null;
+    });
   }
 
   private appendEventRow(rec: ReturnType<typeof normalizeEvent>): Event {
@@ -1585,6 +1639,92 @@ export class HubRepository {
     return row ? parseJson<TokenUsageReport | null>(row.payload_json, null) : null;
   }
 
+  recordTokenDelta(input: {
+    agent: string;
+    tool?: string | null;
+    input?: number;
+    output?: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+    sessions?: number;
+  }): TokenUsageReport {
+    return this.transaction(() => {
+      const toInt = (val: unknown): number => {
+        const n = Number(val);
+        return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+      };
+      const dIn = toInt(input.input);
+      const dOut = toInt(input.output);
+      const dCacheRead = toInt(input.cacheRead);
+      const dCacheWrite = toInt(input.cacheWrite);
+      const dSessions = toInt(input.sessions ?? 1);
+
+      const existing = this.getTokenUsage();
+      const report: TokenUsageReport = existing
+        ? {
+            generatedAt: Math.round(Date.now() / 1000),
+            total: { ...existing.total },
+            byTool: existing.byTool.map((b) => ({ ...b })),
+            byAgent: existing.byAgent.map((b) => ({ ...b })),
+          }
+        : {
+            generatedAt: Math.round(Date.now() / 1000),
+            total: {
+              name: 'total',
+              sessions: 0,
+              input: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              output: 0,
+            },
+            byTool: [],
+            byAgent: [],
+          };
+
+      if (dIn + dOut + dCacheRead + dCacheWrite === 0) {
+        return report;
+      }
+
+      const team = this.getTeam();
+      const allMembers = [...(team.orchestrator ? [team.orchestrator] : []), ...team.agents];
+      const member = allMembers.find((m) => m.name === input.agent);
+      const toolName = (input.tool && input.tool.trim()) || member?.kind || 'mcp';
+
+      const applyDelta = (bucket: TokenUsageBucket): void => {
+        bucket.sessions += dSessions;
+        bucket.input += dIn;
+        bucket.cacheRead += dCacheRead;
+        bucket.cacheWrite += dCacheWrite;
+        bucket.output += dOut;
+      };
+
+      const upsertBucket = (list: TokenUsageBucket[], name: string): void => {
+        let bucket = list.find((b) => b.name === name);
+        if (!bucket) {
+          bucket = {
+            name,
+            sessions: 0,
+            input: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            output: 0,
+          };
+          list.push(bucket);
+        }
+        applyDelta(bucket);
+      };
+
+      applyDelta(report.total);
+      upsertBucket(report.byAgent, input.agent);
+      upsertBucket(report.byTool, toolName);
+      report.byAgent.sort((a, b) => b.input + b.output - (a.input + a.output));
+      report.byTool.sort((a, b) => b.input + b.output - (a.input + a.output));
+
+      this.setTokenUsage(report);
+      return report;
+    });
+  }
+
   upsertPageProgress(items: PageProgressRecord[]): void {
     this.transaction(() => {
       this.db.exec(`DELETE FROM page_progress;`);
@@ -1831,5 +1971,10 @@ export class HubRepository {
     };
 
     return dryRun ? run() : this.transaction(run);
+  }
+
+  getDataVersion(): number {
+    const row = this.db.prepare('PRAGMA data_version').get() as { data_version?: number } | undefined;
+    return Number(row?.data_version ?? 0);
   }
 }

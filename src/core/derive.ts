@@ -126,7 +126,10 @@ export function derivePaneHealth(
         : snap?.status === 'unknown'
         ? 'unknown'
         : 'idle';
-    const lastTs = lastEvent?.ts ?? snap?.since ?? null;
+    const lastTs =
+      activeTask !== null
+        ? Math.max(lastEvent?.ts ?? 0, activeTask.since)
+        : lastEvent?.ts ?? snap?.since ?? null;
     const quietMinutes = lastTs !== null ? Math.max(0, Math.round((nowSec - lastTs) / 60)) : null;
 
     let quietLevel: 'ok' | 'warn' | 'bad' = 'ok';
@@ -137,6 +140,8 @@ export function derivePaneHealth(
     if (snap?.interrupted || status === 'blocked') {
       quietLevel = 'bad';
     }
+
+    const activeWorktree = activeTask ? activeTask.worktreeBranch ?? member.worktree ?? null : null;
 
     return {
       name: member.name,
@@ -156,7 +161,7 @@ export function derivePaneHealth(
       ...(member.groupName !== undefined ? { groupName: member.groupName } : {}),
       ...(member.groupColor !== undefined ? { groupColor: member.groupColor } : {}),
       ...(member.deliverable !== undefined ? { deliverable: member.deliverable } : {}),
-      ...(member.worktree !== undefined ? { worktree: member.worktree } : {}),
+      ...(activeWorktree !== null || member.worktree !== undefined ? { worktree: activeWorktree } : {}),
     };
   });
 }
@@ -218,10 +223,18 @@ export function deriveFeatureMatrix(plan: Plan, tasks: readonly Task[]): Feature
     if (!cell) continue;
     cell.total += 1;
 
-    const linkedTask = item.taskId !== null ? taskById.get(item.taskId) : undefined;
-    if (item.status === 'done' || linkedTask?.step === 'done') {
+    const devTask =
+      (item.taskId !== null ? taskById.get(item.taskId) : undefined) ??
+      tasks.find((t) => t.planItemId === item.id || t.externalId === `plan:${item.id}:dev`);
+    const designTask = tasks.find((t) => t.externalId === `plan:${item.id}:design`);
+    const hasLinkedTask = Boolean(devTask || designTask);
+    if (item.status === 'done' || devTask?.step === 'done') {
       cell.done += 1;
-    } else if (item.status === 'in_progress' || (linkedTask && linkedTask.step !== 'queued')) {
+    } else if (
+      (devTask && devTask.step !== 'queued') ||
+      (designTask && designTask.step !== 'queued') ||
+      (!hasLinkedTask && item.status === 'in_progress')
+    ) {
       cell.inProgress += 1;
     } else {
       cell.open += 1;

@@ -53,17 +53,15 @@ const TARGET_AGENT_TAG_RE = /(?:\[([a-zA-Z0-9_-]+)\]|(?:^|\s)@([a-zA-Z0-9_-]+))/
 
 export function extractTargetAgentFromTitle(title: string, agents: readonly Agent[]): string | null {
   if (!title || agents.length === 0) return null;
-  const devsByLower = new Map<string, string>();
+  const membersByLower = new Map<string, string>();
   for (const agent of agents) {
-    if (!agent.review) {
-      devsByLower.set(agent.name.toLowerCase(), agent.name);
-    }
+    membersByLower.set(agent.name.toLowerCase(), agent.name);
   }
   TARGET_AGENT_TAG_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = TARGET_AGENT_TAG_RE.exec(title)) !== null) {
     const candidate = (match[1] ?? match[2] ?? '').toLowerCase();
-    const resolved = devsByLower.get(candidate);
+    const resolved = membersByLower.get(candidate);
     if (resolved) return resolved;
   }
   return null;
@@ -355,7 +353,6 @@ export class DeputyWatcher {
             ? team.agents.find(
                 (a) =>
                   a.name === targetName &&
-                  !a.review &&
                   !openTaskOf(taskState, a.name) &&
                   snapByName.get(a.name)?.status !== 'blocked',
               )

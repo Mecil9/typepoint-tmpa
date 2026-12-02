@@ -188,4 +188,108 @@ describe('HTTP + SSE server & demo simulator', () => {
       rmSync(dirC, { recursive: true, force: true });
     }
   });
+
+  it('auto-broadcasts SSE state when external MCP/CLI connection mutates SQLite WAL', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tmpa-wal-sse-'));
+    const webDir = join(dir, 'web');
+    mkdirSync(webDir, { recursive: true });
+    writeFileSync(join(webDir, 'index.html'), '<!doctype html><html><body>OK</body></html>', 'utf8');
+
+    const initRepo = HubRepository.init(dir, { name: 'wal-sse', verifyMode: 'none' });
+    initRepo.upsertTeam({
+      orchestrator: {
+        name: 'lead',
+        role: 'Orchestrator',
+        kind: 'gemini',
+        runtime: 'mcp',
+        model: null,
+        permission: 'default',
+        review: false,
+        pane: null,
+        session: null,
+        createdBy: 'user',
+      },
+      agents: [
+        {
+          name: 'be',
+          role: 'Backend',
+          kind: 'codex',
+          runtime: 'mcp',
+          model: null,
+          permission: 'default',
+          review: false,
+          pane: null,
+          session: null,
+          createdBy: 'tmpa',
+        },
+      ],
+    });
+    initRepo.close();
+
+    const srv = await startTmpaServer(dir, {
+      port: 0,
+      webDir,
+      watchdogIntervalMs: 0,
+      deputyIntervalMs: 0,
+      dbSyncIntervalMs: 120,
+    });
+
+    const abort = new AbortController();
+    try {
+      const sseRes = await fetch(`${srv.url}/api/stream`, { signal: abort.signal });
+      const reader = sseRes.body!.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      while (!buf.includes('event: state')) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+      }
+      buf = '';
+
+      // Mutate hub.db through a separate external repository handle (simulating MCP server / CLI)
+      const extRepo = HubRepository.open(dir);
+      try {
+        extRepo.setPlan({
+          goal: 'WAL sync test',
+          milestones: [{ id: 'm1', title: 'M1' }],
+          items: [{ id: 'f1', title: 'External sync feature', priority: 'P0', milestone: 'm1' }],
+        });
+        const t = extRepo.addTask('External sync task', { planItemId: 'f1', milestoneId: 'm1', priority: 'P0' });
+        extRepo.recordEvent({ who: 'lead', kind: 'dispatch', to: 'be', task: t.id, text: 'Go' });
+        extRepo.recordEvent({ who: 'be', kind: 'start', task: t.id, text: 'Start' });
+        extRepo.recordEvent({ who: 'be', kind: 'deliver', task: t.id, text: 'Deliver' });
+        extRepo.recordEvent({ who: 'lead', kind: 'accept', task: t.id, text: 'Done' });
+      } finally {
+        extRepo.close();
+      }
+
+      const deadline = Date.now() + 2500;
+      let syncedPayload: { pipeline?: { done?: number }; tasks?: { tasks?: Array<{ step?: string }> } } | null = null;
+      while (Date.now() < deadline) {
+        const chunkPromise = Promise.race([
+          reader.read(),
+          new Promise<{ value: undefined; done: boolean }>((r) => setTimeout(() => r({ value: undefined, done: true }), 500)),
+        ]);
+        const { value, done } = await chunkPromise;
+        if (value) buf += decoder.decode(value, { stream: true });
+        if (buf.includes('event: state')) {
+          const match = /event: state\ndata: ([^\n]+)\n/.exec(buf);
+          if (match) {
+            syncedPayload = JSON.parse(match[1]);
+            break;
+          }
+        }
+        if (done && Date.now() >= deadline) break;
+      }
+
+      assert.ok(syncedPayload !== null, 'Expected SSE state push after external WAL write');
+      assert.equal(syncedPayload.pipeline?.done, 1);
+      assert.equal(syncedPayload.tasks?.tasks?.[0]?.step, 'done');
+    } finally {
+      abort.abort();
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

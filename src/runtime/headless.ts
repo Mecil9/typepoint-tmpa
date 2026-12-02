@@ -64,6 +64,59 @@ const ACTIVE_TASK_STEPS = new Set<Task['step']>([
   'verify',
 ]);
 
+function lastRegexInt(text: string, re: RegExp): number {
+  let last = 0;
+  let match: RegExpExecArray | null;
+  re.lastIndex = 0;
+  while ((match = re.exec(text)) !== null) {
+    const parsed = Number(String(match[1] ?? '').replaceAll(',', ''));
+    if (Number.isFinite(parsed) && parsed > 0) {
+      last = Math.round(parsed);
+    }
+  }
+  return last;
+}
+
+export function parseCliTokenUsage(text: string): {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+} | null {
+  if (!text) return null;
+  const input = lastRegexInt(
+    text,
+    /(?:^|[^a-zA-Z0-9_])"?(?:input_tokens|inputTokens|prompt_tokens)"?\s*[:=]\s*([\d,]+)/gi,
+  );
+  const output = lastRegexInt(
+    text,
+    /(?:^|[^a-zA-Z0-9_])"?(?:output_tokens|outputTokens|completion_tokens)"?\s*[:=]\s*([\d,]+)/gi,
+  );
+  const cacheRead = lastRegexInt(
+    text,
+    /(?:^|[^a-zA-Z0-9_])"?(?:cache_read_input_tokens|cached_input_tokens|cacheRead)"?\s*[:=]\s*([\d,]+)/gi,
+  );
+  const cacheWrite = lastRegexInt(
+    text,
+    /(?:^|[^a-zA-Z0-9_])"?(?:cache_creation_input_tokens|cacheWrite)"?\s*[:=]\s*([\d,]+)/gi,
+  );
+  if (input > 0 || output > 0 || cacheRead > 0 || cacheWrite > 0) {
+    return { input, output, cacheRead, cacheWrite };
+  }
+
+  const codexTotal = lastRegexInt(text, /tokens\s+used\s*[\r\n:]+\s*([\d,]+)/gi);
+  if (codexTotal > 0) {
+    const estInput = Math.round(codexTotal * 0.72);
+    return {
+      input: estInput,
+      output: Math.max(0, codexTotal - estInput),
+      cacheRead: 0,
+      cacheWrite: 0,
+    };
+  }
+  return null;
+}
+
 export class HeadlessAdapter implements RuntimeAdapter {
   readonly kind = 'headless' as const;
 
@@ -434,7 +487,10 @@ export class HeadlessAdapter implements RuntimeAdapter {
       { env, sessionId: slot.sessionId },
     );
 
-    slot.estimatedTokens += estimateTokensFromText(composedPrompt);
+    const promptTokensEst = estimateTokensFromText(composedPrompt);
+    let outputTokensEst = 0;
+    let outputTail = '';
+    slot.estimatedTokens += promptTokensEst;
     slot.status = 'working';
     slot.lastError = null;
     slot.lastExitCode = null;
@@ -473,7 +529,14 @@ export class HeadlessAdapter implements RuntimeAdapter {
     const handleChunk = (chunk: Buffer) => {
       const str = chunk.toString('utf8');
       this.appendLogLines(slot, str);
-      slot.estimatedTokens += estimateTokensFromText(str);
+      const outEst = estimateTokensFromText(str);
+      outputTokensEst += outEst;
+      slot.estimatedTokens += outEst;
+      if (str.length >= 65536) {
+        outputTail = str.slice(-65536);
+      } else {
+        outputTail = (outputTail + str).slice(-65536);
+      }
       if (!slot.interactiveBlocked) {
         const blockReason = detectInteractiveBlock(str);
         if (blockReason) {
@@ -516,6 +579,33 @@ export class HeadlessAdapter implements RuntimeAdapter {
           slot.lastError = tail
             ? `Process exited with code ${String(code)}: ${tail}`
             : `Process exited with code ${String(code)}`;
+        }
+      }
+
+      const targetRepo = repo ?? this.defaultRepo;
+      const parsedTokens = parseCliTokenUsage(outputTail);
+      const tokenDelta = parsedTokens ?? {
+        input: promptTokensEst,
+        output: outputTokensEst,
+        cacheRead: 0,
+        cacheWrite: 0,
+      };
+      if (
+        targetRepo &&
+        tokenDelta.input + tokenDelta.output + tokenDelta.cacheRead + tokenDelta.cacheWrite > 0
+      ) {
+        try {
+          targetRepo.recordTokenDelta({
+            agent: slot.name,
+            tool: slot.kind,
+            input: tokenDelta.input,
+            output: tokenDelta.output,
+            cacheRead: tokenDelta.cacheRead,
+            cacheWrite: tokenDelta.cacheWrite,
+            sessions: 1,
+          });
+        } catch {
+          // Ignore token persistence failure if DB is already closed.
         }
       }
 

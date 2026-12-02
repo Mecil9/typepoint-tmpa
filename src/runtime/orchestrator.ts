@@ -1,7 +1,9 @@
 import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { taskWorktreeDir } from '../core/paths.js';
 import { openTaskOf } from '../core/tasks.js';
 import type { HubRepository } from '../db/repository.js';
+import { PLAN_DOC_FILENAME, syncPlanToRepoDocs } from '../io/sync.js';
 import type { AgentStatus, Event, PaneSnapshot, RuntimeKind, TeamState, VerifyItem } from '../types.js';
 import { selectRuntime, type RuntimeAdapter } from './adapter.js';
 import { agentLaunchArgs, buildRoleIsolationPrompt, detectInstalledAgents } from './agents.js';
@@ -61,6 +63,15 @@ export function provisionTaskWorktreeForDispatch(
   return res;
 }
 
+function syncPlanDocsIfPresent(repo: HubRepository): void {
+  if (!existsSync(join(repo.root, 'docs', PLAN_DOC_FILENAME))) return;
+  try {
+    syncPlanToRepoDocs(repo);
+  } catch {
+    // Best-effort docs sync should not fail human verification.
+  }
+}
+
 export function verifyAndMergeTask(
   repo: HubRepository,
   input: {
@@ -78,9 +89,13 @@ export function verifyAndMergeTask(
   blockedByConflict?: boolean;
 } {
   const verifyItem = repo.getVerifyItem(input.id);
-  if (input.decision === 'pass' && verifyItem?.taskId != null) {
+  if (input.decision === 'pass' && verifyItem?.kind === 'verify' && verifyItem.taskId != null) {
     const task = repo.getTasks().tasks.find((t) => t.id === verifyItem.taskId);
-    if (task && (task.worktreeBranch || existsSync(taskWorktreeDir(repo.root, task.id)))) {
+    if (
+      task &&
+      task.step === 'verify' &&
+      (task.worktreeBranch || existsSync(taskWorktreeDir(repo.root, task.id)))
+    ) {
       const mergeResult = mergeTaskWorktree(repo.root, task.id, options.targetBranch, options.env);
       if (!mergeResult.ok && !mergeResult.skipped) {
         const team = repo.getTeam();
@@ -122,6 +137,7 @@ export function verifyAndMergeTask(
           task: task.id,
           text: mergeResult.message,
         });
+        syncPlanDocsIfPresent(repo);
         return {
           item: verified.item,
           events: [...verified.events, ...noteRes.events],
@@ -129,10 +145,15 @@ export function verifyAndMergeTask(
           blockedByConflict: false,
         };
       }
+      syncPlanDocsIfPresent(repo);
       return { ...verified, mergeResult, blockedByConflict: false };
     }
   }
-  return repo.submitVerify(input);
+  const verified = repo.submitVerify(input);
+  if (input.decision === 'pass' && verifyItem?.kind === 'verify') {
+    syncPlanDocsIfPresent(repo);
+  }
+  return verified;
 }
 
 export async function applyTeamProposal(

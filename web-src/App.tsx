@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { snapshotAt } from '../src/core/derive.js';
-import type { ChatAttachment, InboxSource, Language, VerifyItem } from '../src/types.js';
+import type { ChatAttachment, InboxSource, Language, PaneHealthRow, Task, VerifyItem } from '../src/types.js';
 import { HaloCoreCanvas } from './canvas/HaloCoreCanvas.js';
 import { CommandChat } from './components/CommandChat.js';
 import { DiagramsView } from './components/DiagramsView.js';
@@ -20,6 +20,7 @@ import type { DashboardPayload } from './lib/demoClient.js';
 import { localizeDemoPayload } from './lib/demoI18n.js';
 import { uiT } from './lib/i18n.js';
 import { soundFx } from './lib/soundFx.js';
+import { extractTaskOwnerTag, resolveTaskOwner } from './lib/taskLinkage.js';
 
 const LANG_STORAGE_KEY = 'tmpa-lang';
 const FX_STORAGE_KEY = 'tmpa-fx';
@@ -437,6 +438,93 @@ export function App() {
     });
   };
 
+  const openTaskDossier = (task: Task) => {
+    setDossier({ kind: 'task', task, events: [] });
+  };
+
+  const openAgentDossier = (agent: PaneHealthRow) => {
+    setDossier({ kind: 'agent', agent, tasks: [], events: [] });
+  };
+
+  const liveDossier: DossierEntity | null = useMemo(() => {
+    if (!dossier) return null;
+    if (!displayData) return dossier;
+    const tasksList = replaySnapshot ? replaySnapshot.tasks : displayData.tasks.tasks;
+    const eventsList = displayData.events;
+    const panesList = displayData.paneHealth;
+
+    if (dossier.kind === 'agent') {
+      const liveAgent = panesList.find((p) => p.name === dossier.agent.name) ?? dossier.agent;
+      const active = tasksList.filter(
+        (t) =>
+          t.step !== 'done' &&
+          t.step !== 'queued' &&
+          (t.agent === liveAgent.name || (t.step === 'in_review' && t.history.at(-1)?.by === liveAgent.name)),
+      );
+      const queued = tasksList.filter(
+        (t) => t.step === 'queued' && (t.agent ?? extractTaskOwnerTag(t.title, panesList)) === liveAgent.name,
+      );
+      const done = tasksList.filter(
+        (t) => t.step === 'done' && (t.agent ?? extractTaskOwnerTag(t.title, panesList)) === liveAgent.name,
+      );
+      return {
+        kind: 'agent',
+        agent: liveAgent,
+        tasks: active,
+        queuedTasks: queued,
+        doneTasks: done,
+        events: eventsList.filter((e) => e.who === liveAgent.name || e.to === liveAgent.name),
+      };
+    }
+
+    if (dossier.kind === 'task') {
+      const liveTask = tasksList.find((t) => t.id === dossier.task.id) ?? dossier.task;
+      const planItem =
+        displayData.plan.items.find(
+          (p) =>
+            p.id === liveTask.planItemId ||
+            p.taskId === liveTask.id ||
+            liveTask.externalId === `plan:${p.id}:dev` ||
+            liveTask.externalId === `plan:${p.id}:design`,
+        ) ?? null;
+      const depTasks = (liveTask.dependsOn ?? [])
+        .map((id) => tasksList.find((t) => t.id === id))
+        .filter((t): t is Task => Boolean(t));
+      const ownerName = resolveTaskOwner(liveTask, panesList).name;
+      const ownerPane = ownerName ? panesList.find((p) => p.name === ownerName) ?? null : null;
+      return {
+        kind: 'task',
+        task: liveTask,
+        events: eventsList.filter((e) => e.task === liveTask.id),
+        planItem,
+        depTasks,
+        ownerPane,
+      };
+    }
+
+    if (dossier.kind === 'verify') {
+      const pending = displayData.verifyQueue.filter((v) => v.status === 'pending');
+      const liveItem = displayData.verifyQueue.find((v) => v.id === dossier.item.id) ?? dossier.item;
+      const idx = Math.max(0, pending.findIndex((v) => v.id === liveItem.id));
+      const task = liveItem.taskId != null ? tasksList.find((t) => t.id === liveItem.taskId) : dossier.task;
+      const relatedEvents = eventsList.filter(
+        (e) =>
+          (liveItem.taskId != null && e.task === liveItem.taskId) ||
+          (liveItem.sourceAgent != null && (e.who === liveItem.sourceAgent || e.to === liveItem.sourceAgent)),
+      );
+      return {
+        kind: 'verify',
+        item: liveItem,
+        task,
+        events: relatedEvents,
+        queueIndex: idx + 1,
+        queueTotal: Math.max(1, pending.length),
+      };
+    }
+
+    return dossier;
+  }, [dossier, displayData, replaySnapshot]);
+
   const handleTogglePlanCheck = async (rowId: string, checked: boolean) => {
     if (staticFallback) {
       setData((prev) =>
@@ -718,21 +806,8 @@ export function App() {
                   lang={lang}
                   selectedAgent={selectedAgent}
                   onSelectAgent={setSelectedAgent}
-                  onOpenTaskDossier={(task) =>
-                    setDossier({
-                      kind: 'task',
-                      task,
-                      events: displayData.events.filter((e) => e.task === task.id),
-                    })
-                  }
-                  onOpenAgentDossier={(agent) =>
-                    setDossier({
-                      kind: 'agent',
-                      agent,
-                      tasks: displayData.tasks.tasks.filter((t) => t.agent === agent.name && t.step !== 'done'),
-                      events: displayData.events.filter((e) => e.who === agent.name || e.to === agent.name),
-                    })
-                  }
+                  onOpenTaskDossier={openTaskDossier}
+                  onOpenAgentDossier={openAgentDossier}
                   onOpenVerifyDossier={openVerifyDossier}
                   onVerifySubmit={handleVerifySubmit}
                 />
@@ -740,15 +815,29 @@ export function App() {
 
               {tab === 'plan' && (
                 <NodePlanView
+                  plan={displayData.plan}
+                  tasks={replaySnapshot ? replaySnapshot.tasks : displayData.tasks.tasks}
+                  paneHealth={displayData.paneHealth}
                   nodePlan={displayData.nodePlan}
                   planChecks={displayData.planChecks ?? {}}
                   lang={lang}
                   onToggleCheck={handleTogglePlanCheck}
+                  onOpenTaskDossier={openTaskDossier}
+                  onOpenAgentDossier={openAgentDossier}
                 />
               )}
 
               {tab === 'features' && (
-                <PlanMatrixView plan={displayData.plan} matrix={displayData.matrix} lang={lang} />
+                <PlanMatrixView
+                  plan={displayData.plan}
+                  matrix={displayData.matrix}
+                  workflowGates={displayData.workflowGates}
+                  tasks={replaySnapshot ? replaySnapshot.tasks : displayData.tasks.tasks}
+                  paneHealth={displayData.paneHealth}
+                  lang={lang}
+                  onOpenTaskDossier={openTaskDossier}
+                  onOpenAgentDossier={openAgentDossier}
+                />
               )}
 
               {tab === 'issues' && (
@@ -845,11 +934,13 @@ export function App() {
             />
 
             <DossierDrawer
-              entity={dossier}
+              entity={liveDossier}
               lang={lang}
               onClose={() => setDossier(null)}
               onAskLead={handleAskLead}
               onVerifySubmit={handleVerifySubmit}
+              onSelectTask={openTaskDossier}
+              onSelectAgent={openAgentDossier}
             />
 
             {toast && <div class="toast">{toast}</div>}

@@ -1,17 +1,58 @@
 import { useState } from 'preact/hooks';
-import type { FeatureMatrix, Language, Plan, Priority } from '../../src/types.js';
-import { uiPlanStatus, uiT } from '../lib/i18n.js';
+import type {
+  FeatureMatrix,
+  Language,
+  PaneHealthRow,
+  Plan,
+  Priority,
+  Task,
+  WorkflowGateKey,
+  WorkflowGatesReport,
+} from '../../src/types.js';
+import { uiAgentStatus, uiStep, uiT } from '../lib/i18n.js';
+import {
+  derivePlanItemDisplayStatus,
+  linkedTasksForPlanItem,
+  resolveTaskOwner,
+  taskPhaseLabel,
+} from '../lib/taskLinkage.js';
 
 interface PlanMatrixViewProps {
   plan: Plan;
   matrix: FeatureMatrix;
+  workflowGates?: WorkflowGatesReport;
+  tasks?: Task[];
+  paneHealth?: PaneHealthRow[];
   lang: Language;
+  onOpenTaskDossier?: (task: Task) => void;
+  onOpenAgentDossier?: (agent: PaneHealthRow) => void;
 }
 
-export function PlanMatrixView({ plan, matrix, lang }: PlanMatrixViewProps) {
+const GATE_LABELS: Record<WorkflowGateKey, { zh: string; en: string }> = {
+  project_init: { zh: '1. 建库立项', en: '1. Project Init' },
+  prd_ready: { zh: '2. PRD 文档', en: '2. PRD Doc' },
+  arch_ready: { zh: '3. 系统架构图', en: '3. Architecture' },
+  features_ready: { zh: '4. V1 功能点', en: '4. V1 Features' },
+  team_staffed: { zh: '5. 子代理分工', en: '5. Subagent Roster' },
+  tasks_compiled: { zh: '6. 计划任务 DAG', en: '6. Compiled Tasks' },
+};
+
+export function PlanMatrixView({
+  plan,
+  matrix,
+  workflowGates,
+  tasks = [],
+  paneHealth = [],
+  lang,
+  onOpenTaskDossier,
+  onOpenAgentDossier,
+}: PlanMatrixViewProps) {
   const [filterMs, setFilterMs] = useState<string | null>(null);
   const [filterPri, setFilterPri] = useState<Priority | null>(null);
   const [search, setSearch] = useState('');
+
+  const paneByName = new Map(paneHealth.map((p) => [p.name, p]));
+  const itemById = new Map(plan.items.map((it) => [it.id, it]));
 
   const q = search.trim().toLowerCase();
   const visibleItems = plan.items.filter((item) => {
@@ -43,6 +84,45 @@ export function PlanMatrixView({ plan, matrix, lang }: PlanMatrixViewProps) {
 
   return (
     <div class="scroll-page">
+      {workflowGates && (
+        <section class="workflow-gates-strip" aria-label="Workflow Gates">
+          <div class="workflow-gates-head">
+            <b>
+              {lang === 'zh' ? '立项六步强制门禁（按序推进，禁止跳步派单）' : '6-Gate Kickoff & Delivery Flow'}
+            </b>
+            {workflowGates.uncompiledPlanItemIds.length > 0 ? (
+              <span class="badge warn">
+                {lang === 'zh'
+                  ? `有 ${workflowGates.uncompiledPlanItemIds.length} 个功能点尚未编译为子代理可认领任务`
+                  : `${workflowGates.uncompiledPlanItemIds.length} feature(s) pending compile`}
+              </span>
+            ) : workflowGates.readyForExecution ? (
+              <span class="badge done">
+                {lang === 'zh' ? '6/6 门禁就绪 · 可按 DAG 认领执行' : '6/6 Ready for Execution'}
+              </span>
+            ) : null}
+          </div>
+          <div class="workflow-gates-grid">
+            {workflowGates.gates.map((g, idx) => {
+              const firstPendingIdx = workflowGates.gates.findIndex((x) => !x.done);
+              const isNext = !g.done && idx === firstPendingIdx;
+              const label = GATE_LABELS[g.key]?.[lang] ?? g.key;
+              return (
+                <div
+                  key={g.key}
+                  class={`workflow-gate-pill ${g.done ? 'is-done' : isNext ? 'is-next' : ''}`}
+                  title={g.detail}
+                >
+                  <span class="workflow-gate-title">
+                    {g.done ? '✓' : isNext ? '▸' : '○'} {label}
+                  </span>
+                  <small class="workflow-gate-detail">{g.detail}</small>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
       <div class="split-2col">
         {/* Left: Stage x Priority Heatmap Matrix */}
         <section class="hud-panel" style={{ flex: 'none' }}>
@@ -104,15 +184,19 @@ export function PlanMatrixView({ plan, matrix, lang }: PlanMatrixViewProps) {
               <div key={dom} class="micro-grid-row">
                 <span class="micro-domain">{dom}</span>
                 <div class="micro-dots">
-                  {items.map((it) => (
-                    <button
-                      key={it.id}
-                      type="button"
-                      class={`micro-dot ${it.status} ${it.priority === 'P0' ? 'is-p0' : ''}`}
-                      title={`${it.id} (${it.priority}) · ${it.title}`}
-                      onClick={() => setSearch(it.id)}
-                    />
-                  ))}
+                  {items.map((it) => {
+                    const linked = linkedTasksForPlanItem(it, tasks);
+                    const derived = derivePlanItemDisplayStatus(it, linked);
+                    return (
+                      <button
+                        key={it.id}
+                        type="button"
+                        class={`micro-dot ${derived.status} ${it.priority === 'P0' ? 'is-p0' : ''}`}
+                        title={`${it.id} (${it.priority}) · ${it.title}`}
+                        onClick={() => setSearch(it.id)}
+                      />
+                    );
+                  })}
                 </div>
               </div>
             ))}
@@ -149,20 +233,96 @@ export function PlanMatrixView({ plan, matrix, lang }: PlanMatrixViewProps) {
           </small>
         </div>
         <div class="panel-body">
-          {visibleItems.map((item) => (
-            <div key={item.id} class="task-card">
-              <div class="task-card-top">
-                <span class={`badge ${item.priority.toLowerCase()}`}>
-                  {item.id} · {item.priority}
-                </span>
-                <span class={`badge ${item.status === 'done' ? 'done' : item.status === 'in_progress' ? 'working' : ''}`}>
-                  {uiPlanStatus(lang, item.status)}
-                </span>
+          {visibleItems.map((item) => {
+            const linked = linkedTasksForPlanItem(item, tasks);
+            const derived = derivePlanItemDisplayStatus(item, linked);
+            const primaryTask = linked.find((t) => t.id === item.taskId || t.planItemId === item.id || t.externalId?.endsWith(':dev')) ?? linked[0];
+            const primaryOwner = primaryTask ? resolveTaskOwner(primaryTask, paneHealth) : { name: null, role: null };
+            const ownerPane = primaryOwner.name ? paneByName.get(primaryOwner.name) : undefined;
+
+            const statusBadgeLabel =
+              derived.status === 'done'
+                ? lang === 'zh' ? '已完成' : 'DONE'
+                : derived.status === 'uncompiled'
+                ? lang === 'zh' ? '未拆任务' : 'Uncompiled'
+                : uiStep(lang, derived.status);
+            const statusBadgeClass =
+              derived.status === 'done'
+                ? 'done'
+                : derived.status === 'uncompiled'
+                ? 'warn'
+                : derived.status;
+
+            return (
+              <div key={item.id} class="task-card">
+                <div class="task-card-top">
+                  <span class={`badge ${item.priority.toLowerCase()}`}>
+                    {item.id} · {item.priority}
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                    {(item.dependsOn ?? []).map((depId) => {
+                      const depItem = itemById.get(depId);
+                      const depDone = depItem
+                        ? derivePlanItemDisplayStatus(depItem, linkedTasksForPlanItem(depItem, tasks)).status === 'done'
+                        : false;
+                      return (
+                        <span key={depId} class={`badge ${depDone ? 'done' : 'queued'}`}>
+                          {lang === 'zh' ? `依赖 ${depId}${depDone ? ' ✓' : ''}` : `dep ${depId}${depDone ? ' ✓' : ''}`}
+                        </span>
+                      );
+                    })}
+                    {primaryTask ? (
+                      <button
+                        type="button"
+                        class={`badge ${primaryTask.step} is-clickable`}
+                        onClick={() => onOpenTaskDossier?.(primaryTask)}
+                      >
+                        #{primaryTask.id} · {uiStep(lang, primaryTask.step)}
+                      </button>
+                    ) : null}
+                    <span class={`badge ${statusBadgeClass}`}>
+                      {statusBadgeLabel}
+                    </span>
+                  </div>
+                </div>
+                <div style={{ fontWeight: 500 }}>{item.title}</div>
+                <div class="feature-links-row">
+                  {linked.map((lt) => {
+                    const phase = taskPhaseLabel(lt, lang);
+                    const ltOwner = resolveTaskOwner(lt, paneHealth);
+                    return (
+                      <button
+                        key={lt.id}
+                        type="button"
+                        class="agent-queued-chip"
+                        title={lt.title}
+                        onClick={() => onOpenTaskDossier?.(lt)}
+                      >
+                        {phase ? `${phase} ` : ''}#{lt.id} · {uiStep(lang, lt.step)}
+                        {ltOwner.name ? ` · @${ltOwner.name}` : ''}
+                      </button>
+                    );
+                  })}
+                  {primaryOwner.name && (
+                    <button
+                      type="button"
+                      class={`agent-live-pill is-${ownerPane?.status ?? 'idle'}`}
+                      style={{ marginLeft: 'auto' }}
+                      onClick={() => {
+                        if (ownerPane && onOpenAgentDossier) onOpenAgentDossier(ownerPane);
+                        else if (primaryTask) onOpenTaskDossier?.(primaryTask);
+                      }}
+                    >
+                      <i class={`agent-live-dot is-${ownerPane?.status ?? 'idle'}`} />
+                      <span>@{primaryOwner.name}</span>
+                      {ownerPane && <small>{uiAgentStatus(lang, ownerPane.status)}</small>}
+                    </button>
+                  )}
+                </div>
+                {item.source && <small style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>{item.source}</small>}
               </div>
-              <div style={{ fontWeight: 500 }}>{item.title}</div>
-              {item.source && <small style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>{item.source}</small>}
-            </div>
-          ))}
+            );
+          })}
         </div>
       </section>
     </div>

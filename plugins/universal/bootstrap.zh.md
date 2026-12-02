@@ -6,7 +6,11 @@
 
 请用你的工具帮我在当前项目接入并启动 **TypePoint Multi-Agents (`tmpa`)**，全程由你自动执行，不要让我去手动敲终端安装或写配置：
 
-1. 先检查环境：运行 `npx -y github:Mecil9/typepoint-tmpa doctor --json --lang zh`（若本机已安装 `tmpa` 可直接用 `tmpa`；已发布 npm 后也可用 `npx -y typepoint-tmpa`）。如果显示当前目录还不是 Git 仓库或缺少初始提交，请先向我确认是否由你执行基线空提交；如果电脑里没有 `herdr`/`tmux`，没关系，默认走零依赖 `headless` 模式即可。
-2. 安装内置能力：运行 `npx -y github:Mecil9/typepoint-tmpa install --lang zh --mcp` 安装 `tmpa` 总控指令、MCP 配置以及内置自动触发的 `grill-me` 需求访谈技能。
-3. 初始化与拉起大屏：如当前目录尚未建库，先快速扫描仓库文档和代码现状，然后执行初始化（默认 `headless` 并发上限 `3`）并运行 `up` 后台拉起服务，给我打开/贴出 Web 指挥大屏地址。
-4. 自动进入需求访谈：大屏拉起后，立即自动启动内置的 `grill-me` 流程（每次只问 1 个问题并给出推荐选项），一步步帮我把项目的目标、里程碑、开发计划（含任务依赖 DAG）和团队分工梳理清楚后写入 `docs/` 与 `.tmpa/hub.db` 再开工。
+1. **环境体检**：运行 `npx -y github:Mecil9/typepoint-tmpa doctor --json --lang zh`（若已全局安装可直接用 `tmpa`）。如当前目录尚非 Git 仓库或缺少初始提交，先向我确认再执行空基线提交；没有 `herdr`/`tmux` 默认走零依赖 `headless`。
+2. **安装托管能力**：运行 `npx -y github:Mecil9/typepoint-tmpa install --lang zh --mcp` 安装 `tmpa` 六步强制流程手册、MCP 配置与内置 `grill-me` 需求访谈技能。
+3. **初始化并拉起大屏**：如未建库，先扫描现有文档与代码，再初始化（默认 `headless`，并发上限 `3`）并 `up` 拉起 Web 指挥大屏贴出地址。
+4. **严格按六步门禁推进（禁止跳步）**：
+   - 先自动启动 `grill-me`（一次只问 1 题 + `(Recommended)`）梳理需求；
+   - 收敛后产出 **`docs/PRD.md`（PRD）+ `docs/ARCHITECTURE.md`（系统架构图）+ V1 功能点清单（`tmpa_plan_set`）** 给我确认；
+   - 我确认功能点后，排出**功能点 → 专职子代理分工表**（含独立审查与测试）并用 `tmpa_team_apply` 建队；
+   - 建队后调用 `tmpa_plan_compile` 把各里程碑功能点编译为 **设计 → 开发 → 评审 → 里程碑测试** DAG 计划任务预览给我确认并正式落库，再让各子代理按依赖顺序和节奏认领执行。

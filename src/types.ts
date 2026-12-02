@@ -571,3 +571,31 @@ export interface OrchestratorInboxItem {
   repliedBy: string | null;
   repliedAt: number | null;
 }
+
+export type WorkflowGateKey =
+  | 'project_init'
+  | 'prd_ready'
+  | 'arch_ready'
+  | 'features_ready'
+  | 'team_staffed'
+  | 'tasks_compiled';
+
+export interface WorkflowGateItem {
+  key: WorkflowGateKey;
+  done: boolean;
+  detail: string;
+}
+
+export interface WorkflowGatesReport {
+  gates: WorkflowGateItem[];
+  nextStep:
+    | 'write_prd'
+    | 'draw_architecture'
+    | 'define_features'
+    | 'staff_team'
+    | 'compile_plan_tasks'
+    | 'execute_tasks';
+  readyForExecution: boolean;
+  uncompiledPlanItemIds: string[];
+  hasReviewer: boolean;
+}

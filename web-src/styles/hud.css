@@ -1489,6 +1489,87 @@ textarea {
   background: rgba(105, 217, 198, 0.18);
 }
 
+.workflow-gates-strip {
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: rgba(12, 13, 18, 0.92);
+  border: 1px solid var(--hud-border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.workflow-gates-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent-bright);
+}
+
+.workflow-gates-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.workflow-gate-pill {
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.02);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.workflow-gate-pill.is-done {
+  border-color: rgba(105, 217, 198, 0.42);
+  background: rgba(105, 217, 198, 0.08);
+}
+
+.workflow-gate-pill.is-next {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.workflow-gate-title {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.workflow-gate-pill.is-done .workflow-gate-title {
+  color: var(--ok);
+}
+
+.workflow-gate-pill.is-next .workflow-gate-title {
+  color: var(--warn);
+}
+
+.workflow-gate-detail {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 1024px) {
+  .workflow-gates-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 .pipe7-station b {
   font-size: 11px;
   color: var(--text-secondary);
@@ -3245,4 +3326,178 @@ textarea {
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 2px;
+}
+
+/* =========================================================
+   Live Feature -> Task DAG -> Agent Status Linkage
+   ========================================================= */
+.feature-plan-group {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hud-border);
+  background: rgba(12, 13, 20, 0.85);
+  overflow: hidden;
+}
+
+.feature-plan-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  background: rgba(255, 255, 255, 0.025);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.feature-plan-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  min-width: 180px;
+}
+
+.feature-plan-tasks {
+  display: flex;
+  flex-direction: column;
+}
+
+.feature-plan-empty {
+  padding: 8px 12px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--warn);
+}
+
+.live-task-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  transition: background 0.14s ease;
+}
+
+.live-task-row:first-child {
+  border-top: none;
+}
+
+.live-task-row.is-indented {
+  padding-left: 18px;
+}
+
+.live-task-row:hover {
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.live-task-title {
+  flex: 1;
+  min-width: 180px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.live-step-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+
+.live-step-dot.tone-done {
+  background: var(--ok);
+  box-shadow: 0 0 6px var(--ok);
+}
+
+.live-step-dot.tone-working {
+  background: var(--accent-bright);
+  box-shadow: 0 0 7px var(--accent);
+}
+
+.live-step-dot.tone-review,
+.live-step-dot.tone-verify {
+  background: var(--warn);
+  box-shadow: 0 0 6px var(--warn);
+}
+
+.live-step-dot.tone-blocked {
+  background: var(--danger);
+  box-shadow: 0 0 6px var(--danger);
+}
+
+.agent-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.agent-live-pill:hover {
+  border-color: var(--accent-bright);
+  background: rgba(105, 217, 198, 0.12);
+}
+
+.agent-live-pill small {
+  color: var(--text-muted);
+  font-size: 9px;
+}
+
+.agent-live-pill.is-working {
+  border-color: rgba(105, 217, 198, 0.45);
+  background: rgba(105, 217, 198, 0.1);
+}
+
+.agent-live-pill.is-blocked {
+  border-color: rgba(244, 63, 94, 0.5);
+  background: rgba(244, 63, 94, 0.1);
+}
+
+.agent-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.agent-live-dot.is-working {
+  background: var(--ok);
+  box-shadow: 0 0 6px var(--ok);
+}
+
+.agent-live-dot.is-blocked {
+  background: var(--danger);
+}
+
+.feature-links-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.micro-dot.queued {
+  background: rgba(148, 163, 184, 0.35);
+}
+
+.micro-dot.working,
+.micro-dot.in_review,
+.micro-dot.verify {
+  background: var(--accent-bright);
+  box-shadow: 0 0 6px var(--accent);
+}
+
+.micro-dot.blocked {
+  background: var(--danger);
+}
+
+.micro-dot.uncompiled {
+  background: rgba(245, 158, 11, 0.55);
 }

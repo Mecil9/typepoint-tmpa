@@ -296,4 +296,40 @@ describe('derive pure functions', () => {
     };
     assert.equal(deriveLiveTokenUsage(storedReport, teamWithMcpAndReviewer, [], []), storedReport);
   });
+
+  it('derives feature matrix open/inProgress/done truthfully from linked design & dev tasks instead of stale item.status', () => {
+    const plan = {
+      goal: 'Matrix truth',
+      milestones: [{ id: 'm1', title: 'M1', due: null }],
+      items: [
+        { id: 'f1', externalId: null, kind: 'feature' as const, title: 'Feature Queued', priority: 'P0' as const, milestone: 'm1', source: null, acceptanceCriteria: null, status: 'in_progress' as const, taskId: 2 },
+      ],
+    };
+    const queuedTasks: Task[] = [
+      { id: 1, title: '[fe] [Design] Feature Queued', agent: null, step: 'queued', since: 100, planItemId: null, milestoneId: 'm1', priority: 'P0', acceptanceCriteria: null, externalId: 'plan:f1:design', history: [{ ts: 100, step: 'queued', by: null }] },
+      { id: 2, title: '[fe] [Dev] Feature Queued', agent: null, step: 'queued', since: 100, planItemId: 'f1', milestoneId: 'm1', priority: 'P0', acceptanceCriteria: null, externalId: 'plan:f1:dev', dependsOn: [1], history: [{ ts: 100, step: 'queued', by: null }] },
+    ];
+    let cell = deriveFeatureMatrix(plan, queuedTasks).cells.find((c) => c.milestoneId === 'm1' && c.priority === 'P0')!;
+    assert.equal(cell.open, 1);
+    assert.equal(cell.inProgress, 0);
+    assert.equal(cell.done, 0);
+
+    // Once design starts working, feature moves into inProgress
+    const designWorking: Task[] = [
+      { ...queuedTasks[0], agent: 'fe', step: 'working' },
+      queuedTasks[1],
+    ];
+    cell = deriveFeatureMatrix(plan, designWorking).cells.find((c) => c.milestoneId === 'm1' && c.priority === 'P0')!;
+    assert.equal(cell.open, 0);
+    assert.equal(cell.inProgress, 1);
+
+    // Once dev task completes, feature moves into done
+    const devDone: Task[] = [
+      { ...queuedTasks[0], agent: 'fe', step: 'done' },
+      { ...queuedTasks[1], agent: 'fe', step: 'done' },
+    ];
+    cell = deriveFeatureMatrix(plan, devDone).cells.find((c) => c.milestoneId === 'm1' && c.priority === 'P0')!;
+    assert.equal(cell.inProgress, 0);
+    assert.equal(cell.done, 1);
+  });
 });

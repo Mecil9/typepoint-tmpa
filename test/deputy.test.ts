@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { DeputyWatcher, type TriageRequest } from '../src/core/deputy.js';
+import { derivePaneHealth } from '../src/core/derive.js';
 import { HubRepository } from '../src/db/repository.js';
 import { startTmpaServer } from '../src/server/http.js';
 import type { TeamState } from '../src/types.js';
@@ -492,6 +493,92 @@ describe('WP-4 hybrid @deputy watcher, structured mailbox, and triage', () => {
       const afterSecondTick = repo.getTasks().tasks;
       assert.equal(afterSecondTick.find((t) => t.id === apiTask.id)?.step, 'dispatched');
       assert.equal(afterSecondTick.find((t) => t.id === apiTask.id)?.agent, 'be-api');
+    } finally {
+      repo.close();
+    }
+  });
+
+  it('resets quiet timer on newly dispatched task and clears stale worktree on idle agents', async () => {
+    const dir = makeTempDir('tmpa-deputy-quiet-reset-');
+    const repo = HubRepository.init(dir, { name: 'quiet-reset', runtime: 'mcp', verifyMode: 'none' });
+    try {
+      const team = buildTeam(false);
+      team.agents[0].worktree = 'tmpa/t-1';
+      repo.upsertTeam(team);
+
+      const t1 = repo.addTask('Old finished task', { ts: 1000 });
+      repo.recordEvent({ ts: 1001, who: 'lead', kind: 'dispatch', to: 'd1', task: t1.id, text: 'Go' });
+      repo.recordEvent({ ts: 1002, who: 'd1', kind: 'start', task: t1.id, text: 'Working' });
+      repo.recordEvent({ ts: 1010, who: 'd1', kind: 'deliver', task: t1.id, text: 'Done' });
+      repo.recordEvent({ ts: 1011, who: 'lead', kind: 'accept', task: t1.id, text: 'Accept' });
+
+      // d1 is idle 120 minutes later -> stale member.worktree should be hidden as null
+      const t2 = repo.addTask('[d1] Fresh follow-up task after long idle', { ts: 1010 + 120 * 60 });
+      const nowIdle = 1010 + 120 * 60;
+      const idleHealth = derivePaneHealth(
+        repo.getTeam(),
+        repo.getTasks().tasks,
+        repo.readEvents(0, 100).items,
+        repo.listPaneSnapshots(),
+        nowIdle,
+      );
+      assert.equal(idleHealth.find((r) => r.name === 'd1')?.worktree, null);
+
+      // Deputy dispatches t2 at nowIdle; d1 has zero prior events on t2, so quietMinutes must be 0
+      const deputy = new DeputyWatcher({ repo, nowFn: () => nowIdle });
+      const pulse = await deputy.tick();
+      assert.deepEqual(pulse.staleWarn, []);
+      assert.deepEqual(pulse.staleBad, []);
+      assert.equal(repo.getTasks().tasks.find((t) => t.id === t2.id)?.step, 'dispatched');
+
+      const activeHealth = derivePaneHealth(
+        repo.getTeam(),
+        repo.getTasks().tasks,
+        repo.readEvents(0, 100).items,
+        repo.listPaneSnapshots(),
+        nowIdle,
+      );
+      const d1Row = activeHealth.find((r) => r.name === 'd1')!;
+      assert.equal(d1Row.quietMinutes, 0);
+      assert.equal(d1Row.quietLevel, 'ok');
+      assert.equal(repo.listVerifyQueue('pending').length, 0);
+    } finally {
+      repo.close();
+    }
+  });
+
+  it('routes [rv] tagged tasks exclusively to the explicit reviewer rather than idle developers', async () => {
+    const dir = makeTempDir('tmpa-deputy-rv-tag-');
+    const repo = HubRepository.init(dir, { name: 'rv-tag', runtime: 'mcp', verifyMode: 'human' });
+    try {
+      repo.upsertTeam(buildTeam(true));
+      // d1 is an idle developer; rv is busy reviewing Task #1 first
+      const tDev = repo.addTask('[d1] Feature module', { ts: 2000 });
+      repo.recordEvent({ ts: 2001, who: 'lead', kind: 'dispatch', to: 'd1', task: tDev.id, text: 'Go' });
+      repo.recordEvent({ ts: 2002, who: 'd1', kind: 'start', task: tDev.id, text: 'Work' });
+      repo.recordEvent({ ts: 2003, who: 'd1', kind: 'deliver', task: tDev.id, text: 'Ready' });
+      repo.recordEvent({ ts: 2004, who: 'rv', kind: 'review', task: tDev.id, text: 'begin review' });
+
+      // d2 and d3 are already idle in buildTeam(true); rv is busy reviewing tDev
+
+      const rvAuditTask = repo.addTask('[rv] 全仓独立代码审核与安全契约核验', { ts: 2005, priority: 'P0' });
+      const deputy = new DeputyWatcher({ repo, nowFn: () => 2010 });
+      await deputy.tick();
+
+      // d2 is idle, yet rvAuditTask MUST NOT be mis-dispatched to d2 while rv is busy
+      const mid = repo.getTasks().tasks.find((t) => t.id === rvAuditTask.id)!;
+      assert.equal(mid.step, 'queued');
+      assert.equal(mid.agent, null);
+
+      // Once rv passes tDev and lead accepts+completes, next tick dispatches rvAuditTask directly to rv
+      repo.recordEvent({ ts: 2011, who: 'rv', kind: 'review', task: tDev.id, text: 'pass' });
+      const v1 = repo.recordEvent({ ts: 2012, who: 'lead', kind: 'accept', task: tDev.id, text: 'Accept' }).verifyItem!;
+      repo.submitVerify({ id: v1.id, decision: 'pass' });
+
+      await deputy.tick();
+      const after = repo.getTasks().tasks.find((t) => t.id === rvAuditTask.id)!;
+      assert.equal(after.step, 'dispatched');
+      assert.equal(after.agent, 'rv');
     } finally {
       repo.close();
     }

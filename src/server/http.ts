@@ -16,6 +16,7 @@ import {
 import { BadEvent } from '../core/events.js';
 import { detectGrillIntent } from '../core/grill.js';
 import { attachmentsDir } from '../core/paths.js';
+import { inspectWorkflowGates } from '../core/plan-compiler.js';
 import { tickWake, type WakeState } from '../core/wake.js';
 import { HubRepository, RepositoryError } from '../db/repository.js';
 import { exportMarkdownBundle } from '../io/export.js';
@@ -61,6 +62,7 @@ export interface CreateServerOptions {
   adapter?: RuntimeAdapter | null;
   demoMode?: boolean;
   watchdogIntervalMs?: number;
+  dbSyncIntervalMs?: number;
   deputyIntervalMs?: number;
   deputyTriageHook?: SemanticTriageHook | null;
 }
@@ -364,6 +366,7 @@ export async function startTmpaServer(
       paneHealth: derivePaneHealth(state.team, state.tasks.tasks, events.items, state.panes, nowSec),
       matrix: deriveFeatureMatrix(state.plan, state.tasks.tasks),
       tokenUsage: deriveLiveTokenUsage(state.tokenUsage, state.team, events.items, state.chat),
+      workflowGates: demoMode ? undefined : inspectWorkflowGates(canonicalRoot, state),
       freshness: deriveFreshness(sources, nowSec),
       demo: demoMode,
     };
@@ -994,6 +997,27 @@ export async function startTmpaServer(
   }, 15000);
   heartbeatTimer.unref();
 
+  let lastDataVersion = repo.getDataVersion();
+  const dbSyncMs = options.dbSyncIntervalMs ?? (demoMode ? 0 : 1000);
+  let dbSyncTimer: NodeJS.Timeout | null = null;
+  if (dbSyncMs > 0 && !demoMode) {
+    dbSyncTimer = setInterval(() => {
+      try {
+        const currentVer = repo.getDataVersion();
+        if (currentVer !== lastDataVersion) {
+          lastDataVersion = currentVer;
+          wakeDeputyIfEnabled();
+          if (sseClients.size > 0) {
+            broadcast('state', buildFullPayload());
+          }
+        }
+      } catch {
+        // Ignore transient SQLite lock/shutdown errors in WAL watcher.
+      }
+    }, dbSyncMs);
+    dbSyncTimer.unref();
+  }
+
   const watchdogMs = options.watchdogIntervalMs ?? 3000;
   let watchdogTimer: NodeJS.Timeout | null = null;
   if (watchdogMs > 0 && !demoMode) {
@@ -1081,6 +1105,7 @@ export async function startTmpaServer(
       }
       activeResponders.clear();
       clearInterval(heartbeatTimer);
+      if (dbSyncTimer) clearInterval(dbSyncTimer);
       if (watchdogTimer) clearInterval(watchdogTimer);
       for (const client of sseClients) {
         client.end();

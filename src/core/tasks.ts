@@ -278,7 +278,7 @@ export function applyTaskEvent(
     }
     case 'accept':
       if (!isOrchestrator) return fail('bad_step');
-      if (members.some((agent) => agent.review === true) && task.step !== 'reviewed') {
+      if (members.some((agent) => agent.review === true && agent.name !== task.agent) && task.step !== 'reviewed') {
         return fail('needs_review');
       }
       if (task.step !== 'delivered' && task.step !== 'reviewed') return fail('bad_step');

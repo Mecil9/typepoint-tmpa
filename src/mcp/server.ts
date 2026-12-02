@@ -1,9 +1,12 @@
+import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { derivePaneHealth, derivePipeline } from '../core/derive.js';
+import { deriveLiveTokenUsage, derivePaneHealth, derivePipeline } from '../core/derive.js';
 import { runDoctor } from '../core/doctor.js';
 import { findProjectRoot } from '../core/paths.js';
+import { compilePlanToTasks, inspectWorkflowGates } from '../core/plan-compiler.js';
 import { HubRepository } from '../db/repository.js';
 import {
+  PLAN_DOC_FILENAME,
   seedInitialArtifacts,
   syncPlanToRepoDocs,
   syncRepoDocsToHub,
@@ -97,6 +100,22 @@ export const MCP_TOOLS: McpToolDef[] = [
     },
   },
   {
+    name: 'tmpa_plan_compile',
+    description: 'Compile confirmed PlanItems and Milestones into ordered Design -> Dev(+Review) -> Milestone Integration Test Tasks with DAG dependsOn links.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        root: { type: 'string' },
+        ownerMap: { type: 'object', description: 'Map of planItemId -> assigned agent name' },
+        includeDesign: { type: 'boolean', description: 'Generate Design tasks before Dev tasks (default true)' },
+        includeMilestoneTest: { type: 'boolean', description: 'Generate Milestone Integration & QA Test gate task (default true)' },
+        milestoneId: { type: 'string', description: 'Optional single milestone id to compile' },
+        dryRun: { type: 'boolean', description: 'Preview generated Task DAG without writing DB/docs' },
+        syncDocs: { type: 'boolean', description: 'Sync linked <!-- task:#N --> back to docs/PROJECT-PLAN.md (default true)' },
+      },
+    },
+  },
+  {
     name: 'tmpa_sync',
     description: 'Bidirectionally sync docs/PROJECT-PLAN.md with .tmpa/hub.db or seed initial kickoff artifacts (plan + optional ARCHITECTURE.md).',
     inputSchema: {
@@ -178,9 +197,14 @@ export const MCP_TOOLS: McpToolDef[] = [
         root: { type: 'string' },
         kind: { type: 'string' },
         who: { type: 'string' },
+        to: { type: 'string' },
         text: { type: 'string' },
         task: { type: 'number' },
         file: { type: 'string' },
+        inputTokens: { type: 'number' },
+        outputTokens: { type: 'number' },
+        cacheReadTokens: { type: 'number' },
+        cacheWriteTokens: { type: 'number' },
       },
     },
   },
@@ -319,7 +343,7 @@ export class TmpaMcpHandler {
             result: {
               protocolVersion: '2024-11-05',
               capabilities: { tools: {} },
-              serverInfo: { name: 'typepoint-tmpa', version: '0.1.0' },
+              serverInfo: { name: 'typepoint-tmpa', version: '0.1.4' },
             },
           };
         case 'ping':
@@ -403,6 +427,8 @@ export class TmpaMcpHandler {
             pendingVerify: state.verifyQueue.filter((v) => v.status === 'pending'),
             tasks: state.tasks.tasks,
             recentEvents: events.items,
+            tokenUsage: deriveLiveTokenUsage(state.tokenUsage, state.team, events.items, state.chat),
+            workflowGates: inspectWorkflowGates(root, state),
           };
         }
         case 'tmpa_plan_set': {
@@ -435,6 +461,25 @@ export class TmpaMcpHandler {
             syncPlanToRepoDocs(repo, docsDir);
           }
           return saved;
+        }
+        case 'tmpa_plan_compile': {
+          const rawMap = args.ownerMap;
+          const ownerMap: Record<string, string> = {};
+          if (rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)) {
+            for (const [k, v] of Object.entries(rawMap as Record<string, unknown>)) {
+              if (typeof v === 'string' && v.trim()) {
+                ownerMap[k] = v.trim();
+              }
+            }
+          }
+          return compilePlanToTasks(repo, {
+            ownerMap,
+            includeDesign: typeof args.includeDesign === 'boolean' ? args.includeDesign : true,
+            includeMilestoneTest: typeof args.includeMilestoneTest === 'boolean' ? args.includeMilestoneTest : true,
+            milestoneId: typeof args.milestoneId === 'string' ? args.milestoneId : undefined,
+            dryRun: Boolean(args.dryRun),
+            syncDocs: typeof args.syncDocs === 'boolean' ? args.syncDocs : true,
+          });
         }
         case 'tmpa_sync': {
           const docsDir = typeof args.docsDir === 'string' && args.docsDir.trim()
@@ -518,16 +563,51 @@ export class TmpaMcpHandler {
               }
             }
           }
-          return { ...res, worktree, panePrompted };
+          const gateReport = inspectWorkflowGates(repo.root, repo.getProjectState());
+          const workflowGateWarnings = gateReport.readyForExecution
+            ? []
+            : gateReport.gates.filter((g) => !g.done).map((g) => `${g.key}: ${g.detail}`);
+          return {
+            ...res,
+            worktree,
+            panePrompted,
+            ...(workflowGateWarnings.length > 0 ? { workflowGateWarnings } : {}),
+          };
         }
         case 'tmpa_event': {
+          const eventKind = args.kind as EventKind;
+          const who = String(args.who ?? 'user');
           const res = repo.recordEvent({
-            kind: args.kind as EventKind,
-            who: String(args.who ?? 'user'),
+            kind: eventKind,
+            who,
+            ...(typeof args.to === 'string' ? { to: args.to } : {}),
             text: String(args.text ?? ''),
             task: typeof args.task === 'number' ? args.task : null,
             file: typeof args.file === 'string' ? args.file : null,
           });
+          const numOrZero = (v: unknown): number =>
+            typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0;
+          const inTok = numOrZero(args.inputTokens);
+          const outTok = numOrZero(args.outputTokens);
+          const cacheReadTok = numOrZero(args.cacheReadTokens);
+          const cacheWriteTok = numOrZero(args.cacheWriteTokens);
+          if (inTok + outTok + cacheReadTok + cacheWriteTok > 0) {
+            repo.recordTokenDelta({
+              agent: who,
+              input: inTok,
+              output: outTok,
+              cacheRead: cacheReadTok,
+              cacheWrite: cacheWriteTok,
+              sessions: 1,
+            });
+          }
+          if (eventKind === 'done' && existsSync(join(repo.root, 'docs', PLAN_DOC_FILENAME))) {
+            try {
+              syncPlanToRepoDocs(repo);
+            } catch {
+              // Best-effort plan markdown sync.
+            }
+          }
           if (res.verifyItem) {
             const project = repo.getProject();
             const adapter = selectRuntime(project.runtime, this.env);
@@ -547,6 +627,13 @@ export class TmpaMcpHandler {
               project.notifications,
               { adapter, env: this.env },
             );
+          }
+          if (eventKind === 'dispatch') {
+            const gateReport = inspectWorkflowGates(repo.root, repo.getProjectState());
+            const workflowGateWarnings = gateReport.readyForExecution
+              ? []
+              : gateReport.gates.filter((g) => !g.done).map((g) => `${g.key}: ${g.detail}`);
+            return workflowGateWarnings.length > 0 ? { ...res, workflowGateWarnings } : res;
           }
           return res;
         }

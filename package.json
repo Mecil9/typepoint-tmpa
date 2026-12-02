@@ -1,6 +1,6 @@
 {
   "name": "typepoint-tmpa",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "TypePoint Multi-Agents — Mission control for multi-agent software delivery via MCP, herdr, tmux, and an event-driven HUD.",
   "type": "module",
   "license": "Apache-2.0",

@@ -112,4 +112,24 @@ describe('tasks state machine', () => {
     state = applyTaskEvent(state, { ts: 204, who: 'fe', kind: 'unblock', text: 'got key', task: 1, to: null, file: null }, team, 'none').state;
     assert.equal(state.tasks[0].step, 'working');
   });
+
+  it('allows single reviewer audit task to be accepted without self-review deadlock while enforcing needs_review on devs', () => {
+    let state: TaskState = { next: 1, tasks: [] };
+    state = addTaskToState(state, '[rv] Full repo audit', 300);
+    state = applyTaskEvent(state, { ts: 301, who: 'lead', kind: 'dispatch', text: 'audit', task: 1, to: 'rv', file: null }, team, 'human').state;
+    state = applyTaskEvent(state, { ts: 302, who: 'rv', kind: 'start', text: 'auditing', task: 1, to: null, file: null }, team, 'human').state;
+    state = applyTaskEvent(state, { ts: 303, who: 'rv', kind: 'deliver', text: 'audit report ready', task: 1, to: null, file: null }, team, 'human').state;
+
+    const acc = applyTaskEvent(state, { ts: 304, who: 'lead', kind: 'accept', text: 'ok', task: 1, to: null, file: null }, team, 'human');
+    assert.equal(acc.error, null);
+    assert.equal(acc.state.tasks[0].step, 'verify');
+
+    // Developer task still enforces independent review
+    state = addTaskToState(state, '[fe] Code feature', 305);
+    state = applyTaskEvent(state, { ts: 306, who: 'lead', kind: 'dispatch', text: 'go', task: 2, to: 'fe', file: null }, team, 'human').state;
+    state = applyTaskEvent(state, { ts: 307, who: 'fe', kind: 'start', text: 'work', task: 2, to: null, file: null }, team, 'human').state;
+    state = applyTaskEvent(state, { ts: 308, who: 'fe', kind: 'deliver', text: 'done', task: 2, to: null, file: null }, team, 'human').state;
+    const blockedAcc = applyTaskEvent(state, { ts: 309, who: 'lead', kind: 'accept', text: 'skip review', task: 2, to: null, file: null }, team, 'human');
+    assert.equal(blockedAcc.error, 'needs_review');
+  });
 });

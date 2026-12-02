@@ -17,6 +17,7 @@ import type {
 } from '../../src/types.js';
 import { buildAgentColorMap, isDeputyAgent, isOrchestratorAgent } from '../lib/agentColors.js';
 import { uiAgentStatus, uiEventKind, uiPlanStatus, uiStep, uiT } from '../lib/i18n.js';
+import { extractTaskOwnerTag } from '../lib/taskLinkage.js';
 import type { ActiveTab } from './TopBar.js';
 
 export type HubSubView = 'halo' | 'roster';
@@ -63,21 +64,6 @@ function formatTokensShort(n: number): string {
 }
 
 type PipeStageKey = 'you' | 'queued' | 'working' | 'review' | 'final' | 'verify' | 'done';
-
-function resolveQueuedTaskOwner(task: Task, members: readonly PaneHealthRow[]): string | null {
-  const byLower = new Map<string, string>();
-  for (const m of members) {
-    byLower.set(m.name.toLowerCase(), m.name);
-  }
-  const re = /\[([a-zA-Z0-9_-]+)\]|@([a-zA-Z0-9_-]+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(task.title)) !== null) {
-    const candidate = (match[1] ?? match[2] ?? '').toLowerCase();
-    const hit = byLower.get(candidate);
-    if (hit) return hit;
-  }
-  return null;
-}
 
 function stepProgressBlocks(step: string | undefined, agentStatus: string): number {
   if (step === 'done' || step === 'verify' || step === 'accepted') return 5;
@@ -205,10 +191,18 @@ export function MissionView(props: MissionViewProps) {
     const taskById = new Map<number, Task>(visibleTasks.map((t) => [t.id, t]));
     const teamMetaByName = new Map<string, Agent>(teamAgents.map((a) => [a.name, a]));
     const queuedByAgent = new Map<string, Task[]>();
+    const doneByAgent = new Map<string, number>();
     const unassignedQueued: Task[] = [];
     for (const t of visibleTasks) {
+      if (t.step === 'done') {
+        const doneOwner = t.agent ?? extractTaskOwnerTag(t.title, paneHealth);
+        if (doneOwner) {
+          doneByAgent.set(doneOwner, (doneByAgent.get(doneOwner) ?? 0) + 1);
+        }
+        continue;
+      }
       if (t.step !== 'queued') continue;
-      const target = t.agent ?? resolveQueuedTaskOwner(t, paneHealth);
+      const target = t.agent ?? extractTaskOwnerTag(t.title, paneHealth);
       if (target) {
         const list = queuedByAgent.get(target) ?? [];
         list.push(t);
@@ -386,7 +380,7 @@ export function MissionView(props: MissionViewProps) {
               ) : (
                 <div class="pipe7-detail-list">
                   {selectedTasks.map((t) => {
-                    const target = t.agent ?? resolveQueuedTaskOwner(t, paneHealth);
+                    const target = t.agent ?? extractTaskOwnerTag(t.title, paneHealth);
                     const unmet = unmetDepsOf(t);
                     return (
                       <div
@@ -416,23 +410,63 @@ export function MissionView(props: MissionViewProps) {
             </section>
           )}
 
-          {nodePlan && nodePlan.nodes.length > 0 && (
+          {milestones.length > 0 ? (
             <section class="node-strip-grid">
-              {nodePlan.nodes.map((n) => (
-                <div
-                  key={n.id}
-                  class={`node-mini-card ${n.id === nodePlan.currentNodeId ? 'is-cur' : ''} ${n.status === 'done' ? 'is-done' : ''}`}
-                >
-                  <div class="task-card-top">
-                    <b>{n.name}</b>
-                    <span class={`badge ${n.status === 'done' ? 'done' : n.status === 'doing' ? 'working' : ''}`}>
-                      {uiPlanStatus(lang, n.status)}
-                    </span>
+              {milestones.map((m) => {
+                const mTasks = visibleTasks.filter((t) => t.milestoneId === m.id);
+                const mItems = planItems.filter((p) => p.milestone === m.id);
+                const total = mTasks.length > 0 ? mTasks.length : mItems.length;
+                const done =
+                  mTasks.length > 0
+                    ? mTasks.filter((t) => t.step === 'done').length
+                    : mItems.filter((p) => p.status === 'done').length;
+                const active = mTasks.filter((t) => t.step !== 'done' && t.step !== 'queued').length;
+                const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+                const isDone = total > 0 && done === total;
+                return (
+                  <div
+                    key={m.id}
+                    class={`node-mini-card is-clickable ${active > 0 && !isDone ? 'is-cur' : ''} ${isDone ? 'is-done' : ''}`}
+                    onClick={() => onJumpTab?.('plan')}
+                  >
+                    <div class="task-card-top">
+                      <b>{m.title}</b>
+                      <span class={`badge ${isDone ? 'done' : active > 0 ? 'working' : ''}`}>
+                        {done}/{total} · {pct}%
+                      </span>
+                    </div>
+                    <div class="progress-track" style={{ margin: '5px 0 4px' }}>
+                      <div class="progress-fill" style={{ width: `${pct}%` }} />
+                    </div>
+                    <div style={{ fontSize: '10px', fontFamily: 'var(--font-mono)', color: 'var(--text-dim)' }}>
+                      {lang === 'zh'
+                        ? `${mItems.length} 功能 · ${active} 进行中 · ${mTasks.filter((t) => t.step === 'queued').length} 排队`
+                        : `${mItems.length} features · ${active} active · ${mTasks.filter((t) => t.step === 'queued').length} queued`}
+                    </div>
                   </div>
-                  <div style={{ fontSize: '11px', color: 'var(--text-dim)' }}>{n.subtitle}</div>
-                </div>
-              ))}
+                );
+              })}
             </section>
+          ) : (
+            nodePlan &&
+            nodePlan.nodes.length > 0 && (
+              <section class="node-strip-grid">
+                {nodePlan.nodes.map((n) => (
+                  <div
+                    key={n.id}
+                    class={`node-mini-card ${n.id === nodePlan.currentNodeId ? 'is-cur' : ''} ${n.status === 'done' ? 'is-done' : ''}`}
+                  >
+                    <div class="task-card-top">
+                      <b>{n.name}</b>
+                      <span class={`badge ${n.status === 'done' ? 'done' : n.status === 'doing' ? 'working' : ''}`}>
+                        {uiPlanStatus(lang, n.status)}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '11px', color: 'var(--text-dim)' }}>{n.subtitle}</div>
+                  </div>
+                ))}
+              </section>
+            )
           )}
 
           {Array.from(groupedAgents.entries()).map(([groupName, grp]) => {
@@ -460,6 +494,7 @@ export function MissionView(props: MissionViewProps) {
                     const liveTask =
                       member.currentTaskId != null ? taskById.get(member.currentTaskId) ?? null : null;
                     const memberQueued = queuedByAgent.get(member.name) ?? [];
+                    const memberDone = doneByAgent.get(member.name) ?? 0;
                     const estTok = teamMetaByName.get(member.name)?.estimatedTokens ?? 0;
                     return (
                       <div
@@ -480,6 +515,11 @@ export function MissionView(props: MissionViewProps) {
                           <span class="badge">{member.kind}</span>
                           <span class="badge">{member.runtime}</span>
                           {member.model && <span class="badge">{member.model}</span>}
+                          {memberDone > 0 && (
+                            <span class="badge done">
+                              {lang === 'zh' ? `完成 ${memberDone}` : `Done ${memberDone}`}
+                            </span>
+                          )}
                           {estTok > 0 && <span class="badge">{formatTokensShort(estTok)} TOK</span>}
                         </div>
                         {member.deliverable && (
@@ -509,6 +549,7 @@ export function MissionView(props: MissionViewProps) {
                             {liveTask && (
                               <span class={`badge ${liveTask.step}`}>{uiStep(lang, liveTask.step)}</span>
                             )}
+                            {liveTask?.planItemId && <span class="badge">{liveTask.planItemId}</span>}
                             <span>
                               #{member.currentTaskId} {member.currentTaskTitle}
                             </span>

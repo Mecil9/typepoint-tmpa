@@ -9,7 +9,7 @@ import { HubRepository } from '../src/db/repository.js';
 import { applySchema } from '../src/db/schema.js';
 import { RuntimeError, selectRuntime } from '../src/runtime/adapter.js';
 import { detectInteractiveBlock, resolveAgentBinaryPath } from '../src/runtime/agents.js';
-import { HeadlessAdapter } from '../src/runtime/headless.js';
+import { HeadlessAdapter, parseCliTokenUsage } from '../src/runtime/headless.js';
 import { OrcaAdapter } from '../src/runtime/orca.js';
 import { applyTeamProposal } from '../src/runtime/orchestrator.js';
 import type { TeamState } from '../src/types.js';
@@ -650,5 +650,94 @@ setTimeout(() => {
     // Subsequent splitPane advances past hl-5 instead of colliding with hl-1
     const nextPane = await freshAdapter.splitPane('', 'right', tmpBin);
     assert.equal(nextPane, 'hl-6');
+  });
+
+  it('parses CLI token outputs and persists real token deltas into hub.db across headless runs', async () => {
+    assert.deepEqual(
+      parseCliTokenUsage('{"input_tokens": 1200, "output_tokens": 350, "cache_read_input_tokens": 800}'),
+      { input: 1200, output: 350, cacheRead: 800, cacheWrite: 0 },
+    );
+    const codexParsed = parseCliTokenUsage('Task complete\ntokens used\n10,000\n');
+    assert.ok(codexParsed && codexParsed.input + codexParsed.output === 10000);
+    assert.equal(parseCliTokenUsage('no metrics here'), null);
+
+    const dir = makeTempDir('tmpa-hl-tokens-');
+    const binDir = join(dir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    writeFakeCli(
+      binDir,
+      'codex',
+      `process.stdout.write('tokens used\\n2,500\\n');`,
+    );
+    writeFakeCli(
+      binDir,
+      'claude',
+      `process.stdout.write('{"input_tokens":400,"output_tokens":150,"cache_read_input_tokens":50}');`,
+    );
+    const env = makeFakeBinEnv(binDir);
+    const repo = HubRepository.init(dir, { name: 'hl-tokens', runtime: 'headless', verifyMode: 'none' });
+    const adapter = new HeadlessAdapter({ maxConcurrentWorkers: 3, repo });
+
+    try {
+      const applied = await applyTeamProposal(
+        repo,
+        {
+          orchestrator: {
+            name: 'lead',
+            role: 'Orchestrator',
+            kind: 'claude',
+            runtime: 'mcp',
+            model: null,
+            permission: 'default',
+            review: false,
+            pane: null,
+            session: null,
+            createdBy: 'user',
+          },
+          agents: [
+            {
+              name: 'fw',
+              role: 'Firmware',
+              kind: 'codex',
+              runtime: 'headless',
+              model: null,
+              permission: 'auto',
+              review: false,
+              pane: null,
+              session: null,
+              createdBy: 'tmpa',
+            },
+            {
+              name: 'be',
+              role: 'Backend',
+              kind: 'claude',
+              runtime: 'headless',
+              model: null,
+              permission: 'auto',
+              review: false,
+              pane: null,
+              session: null,
+              createdBy: 'tmpa',
+            },
+          ],
+        },
+        { adapter, env, cwd: dir },
+      );
+
+      await adapter.sendPrompt(applied.team.agents[0].pane!, 'Build firmware', env);
+      await adapter.sendPrompt(applied.team.agents[1].pane!, 'Build backend', env);
+      await adapter.waitForAllIdle(5000);
+
+      const usage = repo.getTokenUsage()!;
+      assert.ok(usage !== null);
+      assert.equal(usage.total.input + usage.total.output + usage.total.cacheRead, 2500 + 400 + 150 + 50);
+      assert.equal(usage.byAgent.find((a) => a.name === 'fw')?.input! + usage.byAgent.find((a) => a.name === 'fw')?.output!, 2500);
+      assert.equal(usage.byAgent.find((a) => a.name === 'be')?.input, 400);
+      assert.equal(usage.byAgent.find((a) => a.name === 'be')?.output, 150);
+      assert.equal(usage.byAgent.find((a) => a.name === 'be')?.cacheRead, 50);
+    } finally {
+      await adapter.waitForAllIdle(2000).catch(() => {});
+      repo.close();
+    }
   });
 });

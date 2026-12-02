@@ -5,6 +5,7 @@ import type {
   KbDocRecord,
   Language,
   PaneHealthRow,
+  PlanItem,
   Task,
   VerifyItem,
 } from '../../src/types.js';
@@ -12,8 +13,22 @@ import type { GitCommitDetail } from '../lib/api.js';
 import { uiAgentStatus, uiEventKind, uiIssueStatus, uiStep, uiT, uiVerifyMeta } from '../lib/i18n.js';
 
 export type DossierEntity =
-  | { kind: 'agent'; agent: PaneHealthRow; tasks: Task[]; events: Event[] }
-  | { kind: 'task'; task: Task; events: Event[] }
+  | {
+      kind: 'agent';
+      agent: PaneHealthRow;
+      tasks: Task[];
+      queuedTasks?: Task[];
+      doneTasks?: Task[];
+      events: Event[];
+    }
+  | {
+      kind: 'task';
+      task: Task;
+      events: Event[];
+      planItem?: PlanItem | null;
+      depTasks?: Task[];
+      ownerPane?: PaneHealthRow | null;
+    }
   | { kind: 'verify'; item: VerifyItem; task?: Task; events: Event[]; queueIndex: number; queueTotal: number }
   | { kind: 'issue'; issue: IssueRecord }
   | { kind: 'kb'; doc: KbDocRecord }
@@ -25,9 +40,19 @@ interface DossierDrawerProps {
   onClose: () => void;
   onAskLead: (prefill: string) => void;
   onVerifySubmit?: (id: number, decision: 'pass' | 'reject' | 'skip', note?: string) => Promise<void>;
+  onSelectTask?: (task: Task) => void;
+  onSelectAgent?: (agent: PaneHealthRow) => void;
 }
 
-export function DossierDrawer({ entity, lang, onClose, onAskLead, onVerifySubmit }: DossierDrawerProps) {
+export function DossierDrawer({
+  entity,
+  lang,
+  onClose,
+  onAskLead,
+  onVerifySubmit,
+  onSelectTask,
+  onSelectAgent,
+}: DossierDrawerProps) {
   const [verifyNote, setVerifyNote] = useState('');
   const [verifyBusy, setVerifyBusy] = useState(false);
 
@@ -125,16 +150,77 @@ export function DossierDrawer({ entity, lang, onClose, onAskLead, onVerifySubmit
                   <code>{entity.agent.worktree}</code>
                 </div>
               )}
+
               <div class="dossier-section">{uiT(lang, 'activeTasks')} ({entity.tasks.length})</div>
               {entity.tasks.map((t) => (
-                <div key={t.id} class="task-card">
+                <div
+                  key={t.id}
+                  class={`task-card ${onSelectTask ? 'is-clickable' : ''}`}
+                  onClick={() => onSelectTask?.(t)}
+                >
                   <div class="task-card-top">
                     <span class={`badge ${t.priority.toLowerCase()}`}>#{t.id} · {t.priority}</span>
-                    <span class={`badge ${t.step}`}>{uiStep(lang, t.step)}</span>
+                    <div style={{ display: 'flex', gap: '5px' }}>
+                      {t.planItemId && <span class="badge">{t.planItemId}</span>}
+                      <span class={`badge ${t.step}`}>{uiStep(lang, t.step)}</span>
+                    </div>
                   </div>
                   <div>{t.title}</div>
                 </div>
               ))}
+
+              {(entity.queuedTasks?.length ?? 0) > 0 && (
+                <>
+                  <div class="dossier-section">
+                    {lang === 'zh' ? '排队归属任务' : 'Queued Tasks'} ({entity.queuedTasks!.length})
+                  </div>
+                  {entity.queuedTasks!.map((t) => (
+                    <div
+                      key={t.id}
+                      class={`task-card ${onSelectTask ? 'is-clickable' : ''}`}
+                      onClick={() => onSelectTask?.(t)}
+                    >
+                      <div class="task-card-top">
+                        <span class={`badge ${t.priority.toLowerCase()}`}>#{t.id} · {t.priority}</span>
+                        <div style={{ display: 'flex', gap: '5px' }}>
+                          {t.planItemId && <span class="badge">{t.planItemId}</span>}
+                          {(t.dependsOn?.length ?? 0) > 0 && (
+                            <span class="badge queued">
+                              {lang === 'zh'
+                                ? `等 ${t.dependsOn!.map((d) => `#${d}`).join(',')}`
+                                : `deps ${t.dependsOn!.map((d) => `#${d}`).join(',')}`}
+                            </span>
+                          )}
+                          <span class="badge queued">{uiStep(lang, t.step)}</span>
+                        </div>
+                      </div>
+                      <div>{t.title}</div>
+                    </div>
+                  ))}
+                </>
+              )}
+
+              {(entity.doneTasks?.length ?? 0) > 0 && (
+                <>
+                  <div class="dossier-section">
+                    {lang === 'zh' ? '已完成任务' : 'Completed Tasks'} ({entity.doneTasks!.length})
+                  </div>
+                  {entity.doneTasks!.map((t) => (
+                    <div
+                      key={t.id}
+                      class={`task-card ${onSelectTask ? 'is-clickable' : ''}`}
+                      onClick={() => onSelectTask?.(t)}
+                    >
+                      <div class="task-card-top">
+                        <span class="badge done">#{t.id} · {uiStep(lang, t.step)}</span>
+                        {t.planItemId && <span class="badge">{t.planItemId}</span>}
+                      </div>
+                      <div>{t.title}</div>
+                    </div>
+                  ))}
+                </>
+              )}
+
               <div class="dossier-section">{uiT(lang, 'recentEvents')} ({entity.events.length})</div>
               {entity.events.slice(-8).reverse().map((e) => (
                 <div key={e.n} class="event-line">
@@ -150,16 +236,64 @@ export function DossierDrawer({ entity, lang, onClose, onAskLead, onVerifySubmit
               <div class="dossier-meta">
                 <span class={`badge ${entity.task.priority.toLowerCase()}`}>{entity.task.priority}</span>
                 <span class={`badge ${entity.task.step}`}>{uiStep(lang, entity.task.step)}</span>
-                <span class="badge">{entity.task.agent ? `@${entity.task.agent}` : uiT(lang, 'unassigned')}</span>
+                {entity.ownerPane && onSelectAgent ? (
+                  <button
+                    type="button"
+                    class={`agent-live-pill is-${entity.ownerPane.status}`}
+                    onClick={() => onSelectAgent(entity.ownerPane!)}
+                  >
+                    <i class={`agent-live-dot is-${entity.ownerPane.status}`} />
+                    <span>@{entity.ownerPane.name}</span>
+                    <small>{uiAgentStatus(lang, entity.ownerPane.status)}</small>
+                  </button>
+                ) : (
+                  <span class="badge">{entity.task.agent ? `@${entity.task.agent}` : uiT(lang, 'unassigned')}</span>
+                )}
                 {entity.task.milestoneId && <span class="badge">{entity.task.milestoneId}</span>}
               </div>
-              {entity.task.acceptanceCriteria && (
+
+              {entity.planItem && (
                 <div class="dossier-box">
-                  <small>Acceptance Criteria</small>
-                  <div>{entity.task.acceptanceCriteria}</div>
+                  <small>{lang === 'zh' ? '关联功能点' : 'Linked Feature'}</small>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginTop: '3px' }}>
+                    <span class={`badge ${entity.planItem.priority.toLowerCase()}`}>{entity.planItem.id}</span>
+                    <span>{entity.planItem.title}</span>
+                  </div>
                 </div>
               )}
-              <div class="dossier-section">History</div>
+
+              {(entity.depTasks?.length ?? 0) > 0 && (
+                <div class="dossier-box">
+                  <small>{lang === 'zh' ? '前置任务依赖（点击查看）' : 'Task Dependencies'}</small>
+                  <div class="dossier-meta" style={{ marginTop: '4px' }}>
+                    {entity.depTasks!.map((dep) => (
+                      <button
+                        key={dep.id}
+                        type="button"
+                        class={`badge ${dep.step} ${onSelectTask ? 'is-clickable' : ''}`}
+                        onClick={() => onSelectTask?.(dep)}
+                      >
+                        #{dep.id} · {uiStep(lang, dep.step)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {entity.task.worktreeBranch && (
+                <div class="dossier-box">
+                  <small>{uiT(lang, 'dossierWorktree')}</small>
+                  <code>{entity.task.worktreeBranch}</code>
+                </div>
+              )}
+
+              {entity.task.acceptanceCriteria && (
+                <div class="dossier-box">
+                  <small>{lang === 'zh' ? '验收标准' : 'Acceptance Criteria'}</small>
+                  <div class="dossier-summary-pre">{entity.task.acceptanceCriteria}</div>
+                </div>
+              )}
+              <div class="dossier-section">{lang === 'zh' ? '状态流转历史' : 'History'}</div>
               {entity.task.history.map((h, i) => (
                 <div key={i} class="event-line">
                   <span class={`badge ${h.step}`}>{uiStep(lang, h.step)}</span>
