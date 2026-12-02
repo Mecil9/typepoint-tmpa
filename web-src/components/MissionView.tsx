@@ -1,3 +1,4 @@
+import { useState } from 'preact/hooks';
 import type {
   Agent,
   Event,
@@ -61,6 +62,23 @@ function formatTokensShort(n: number): string {
   return String(n);
 }
 
+type PipeStageKey = 'you' | 'queued' | 'working' | 'review' | 'final' | 'verify' | 'done';
+
+function resolveQueuedTaskOwner(task: Task, members: readonly PaneHealthRow[]): string | null {
+  const byLower = new Map<string, string>();
+  for (const m of members) {
+    byLower.set(m.name.toLowerCase(), m.name);
+  }
+  const re = /\[([a-zA-Z0-9_-]+)\]|@([a-zA-Z0-9_-]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(task.title)) !== null) {
+    const candidate = (match[1] ?? match[2] ?? '').toLowerCase();
+    const hit = byLower.get(candidate);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 function stepProgressBlocks(step: string | undefined, agentStatus: string): number {
   if (step === 'done' || step === 'verify' || step === 'accepted') return 5;
   if (step === 'delivered' || step === 'in_review' || step === 'reviewed') return 4;
@@ -106,6 +124,7 @@ export function MissionView(props: MissionViewProps) {
     onVerifySubmit,
   } = props;
 
+  const [selectedPipeStage, setSelectedPipeStage] = useState<PipeStageKey | null>(null);
   const visibleTasks = replay ? replay.tasks : tasks;
   const openTasks = visibleTasks.filter((t) => t.step !== 'done');
   const doneCount = visibleTasks.filter((t) => t.step === 'done').length;
@@ -183,6 +202,59 @@ export function MissionView(props: MissionViewProps) {
   }
 
   if (subView === 'roster') {
+    const taskById = new Map<number, Task>(visibleTasks.map((t) => [t.id, t]));
+    const teamMetaByName = new Map<string, Agent>(teamAgents.map((a) => [a.name, a]));
+    const queuedByAgent = new Map<string, Task[]>();
+    const unassignedQueued: Task[] = [];
+    for (const t of visibleTasks) {
+      if (t.step !== 'queued') continue;
+      const target = t.agent ?? resolveQueuedTaskOwner(t, paneHealth);
+      if (target) {
+        const list = queuedByAgent.get(target) ?? [];
+        list.push(t);
+        queuedByAgent.set(target, list);
+      } else {
+        unassignedQueued.push(t);
+      }
+    }
+
+    const unmetDepsOf = (task: Task): number[] =>
+      (task.dependsOn ?? []).filter((depId) => taskById.get(depId)?.step !== 'done');
+
+    const toggleStage = (stage: PipeStageKey) => {
+      setSelectedPipeStage((prev) => (prev === stage ? null : stage));
+    };
+
+    const stageTasks = (stage: PipeStageKey): Task[] => {
+      switch (stage) {
+        case 'queued':
+          return visibleTasks.filter((t) => t.step === 'queued');
+        case 'working':
+          return visibleTasks.filter((t) => t.step === 'working' || t.step === 'dispatched');
+        case 'review':
+          return visibleTasks.filter((t) => t.step === 'delivered' || t.step === 'in_review');
+        case 'final':
+          return visibleTasks.filter((t) => t.step === 'reviewed' || t.step === 'accepted');
+        case 'verify':
+          return visibleTasks.filter((t) => t.step === 'verify');
+        case 'done':
+          return visibleTasks.filter((t) => t.step === 'done');
+        default:
+          return [];
+      }
+    };
+
+    const selectedTasks = selectedPipeStage ? stageTasks(selectedPipeStage) : [];
+    const stageLabels: Record<PipeStageKey, string> = {
+      you: uiT(lang, 'pipeYou'),
+      queued: uiT(lang, 'pipeQueued'),
+      working: uiT(lang, 'pipeWorking'),
+      review: uiT(lang, 'pipeReview'),
+      final: uiT(lang, 'pipeFinal'),
+      verify: uiT(lang, 'pipeVerify'),
+      done: uiT(lang, 'pipeDone'),
+    };
+
     return (
       <div class="hub-root">
         <div class="scroll-page" style={{ background: 'rgba(5, 5, 7, 0.92)', padding: '12px' }}>
@@ -201,35 +273,148 @@ export function MissionView(props: MissionViewProps) {
           </div>
 
           <section class="pipe7-grid">
-            <div class={`pipe7-station ${pipeline.you > 0 ? 'is-warn' : ''}`}>
+            <button
+              type="button"
+              class={`pipe7-station ${pipeline.you > 0 ? 'is-warn' : ''} ${selectedPipeStage === 'you' ? 'is-selected' : ''}`}
+              onClick={() => toggleStage('you')}
+            >
               <b>{uiT(lang, 'pipeYou')}</b>
               <em>{pipeline.you}</em>
-            </div>
-            <div class={`pipe7-station ${pipeline.queued > 0 ? 'is-on' : ''}`}>
+            </button>
+            <button
+              type="button"
+              class={`pipe7-station ${pipeline.queued > 0 ? 'is-on' : ''} ${selectedPipeStage === 'queued' ? 'is-selected' : ''}`}
+              onClick={() => toggleStage('queued')}
+            >
               <b>{uiT(lang, 'pipeQueued')}</b>
               <em>{pipeline.queued}</em>
-            </div>
-            <div class={`pipe7-station ${(pipeline.working + pipeline.dispatched) > 0 ? 'is-on' : ''}`}>
+            </button>
+            <button
+              type="button"
+              class={`pipe7-station ${(pipeline.working + pipeline.dispatched) > 0 ? 'is-on' : ''} ${selectedPipeStage === 'working' ? 'is-selected' : ''}`}
+              onClick={() => toggleStage('working')}
+            >
               <b>{uiT(lang, 'pipeWorking')}</b>
               <em>{pipeline.working + pipeline.dispatched}</em>
-            </div>
-            <div class={`pipe7-station ${pipeline.delivered + pipeline.inReview > 0 ? 'is-on' : ''}`}>
+            </button>
+            <button
+              type="button"
+              class={`pipe7-station ${pipeline.delivered + pipeline.inReview > 0 ? 'is-on' : ''} ${selectedPipeStage === 'review' ? 'is-selected' : ''}`}
+              onClick={() => toggleStage('review')}
+            >
               <b>{uiT(lang, 'pipeReview')}</b>
               <em>{pipeline.delivered + pipeline.inReview}</em>
-            </div>
-            <div class={`pipe7-station ${pipeline.reviewed + pipeline.accepted > 0 ? 'is-on' : ''}`}>
+            </button>
+            <button
+              type="button"
+              class={`pipe7-station ${pipeline.reviewed + pipeline.accepted > 0 ? 'is-on' : ''} ${selectedPipeStage === 'final' ? 'is-selected' : ''}`}
+              onClick={() => toggleStage('final')}
+            >
               <b>{uiT(lang, 'pipeFinal')}</b>
               <em>{pipeline.reviewed + pipeline.accepted}</em>
-            </div>
-            <div class={`pipe7-station ${pipeline.verify > 0 ? 'is-warn' : ''}`}>
+            </button>
+            <button
+              type="button"
+              class={`pipe7-station ${pipeline.verify > 0 ? 'is-warn' : ''} ${selectedPipeStage === 'verify' ? 'is-selected' : ''}`}
+              onClick={() => toggleStage('verify')}
+            >
               <b>{uiT(lang, 'pipeVerify')}</b>
               <em>{pipeline.verify}</em>
-            </div>
-            <div class="pipe7-station is-ok">
+            </button>
+            <button
+              type="button"
+              class={`pipe7-station is-ok ${selectedPipeStage === 'done' ? 'is-selected' : ''}`}
+              onClick={() => toggleStage('done')}
+            >
               <b>{uiT(lang, 'pipeDone')}</b>
               <em>{pipeline.done}/{pipeline.total}</em>
-            </div>
+            </button>
           </section>
+
+          {unassignedQueued.length > 0 && selectedPipeStage === null && (
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '6px' }}>
+              <button
+                type="button"
+                class="fx-chip"
+                onClick={() => setSelectedPipeStage('queued')}
+              >
+                {lang === 'zh'
+                  ? `未归属排队任务 ${unassignedQueued.length} 项（点击查看详情）`
+                  : `${unassignedQueued.length} unassigned queued task(s)`}
+              </button>
+            </div>
+          )}
+
+          {selectedPipeStage !== null && (
+            <section class="pipe7-detail-panel" aria-label={stageLabels[selectedPipeStage]}>
+              <div class="pipe7-detail-head">
+                <b>
+                  {stageLabels[selectedPipeStage]} ·{' '}
+                  {selectedPipeStage === 'you' ? pendingVerify.length : selectedTasks.length}
+                </b>
+                <button
+                  type="button"
+                  class="btn"
+                  style={{ padding: '2px 8px', fontSize: '11px' }}
+                  onClick={() => setSelectedPipeStage(null)}
+                >
+                  ✕
+                </button>
+              </div>
+              {selectedPipeStage === 'you' ? (
+                pendingVerify.length === 0 ? (
+                  <div class="pipe7-detail-empty">{uiT(lang, 'verifyEmpty')}</div>
+                ) : (
+                  <div class="pipe7-detail-list">
+                    {pendingVerify.map((item) => (
+                      <div
+                        key={item.id}
+                        class="pipe7-detail-row is-clickable"
+                        onClick={() => onOpenVerifyDossier?.(item)}
+                      >
+                        <span class="badge verify">#{item.id}</span>
+                        <span class="pipe7-detail-title">{item.title}</span>
+                        <span class="badge">@{item.sourceAgent ?? 'lead'}</span>
+                      </div>
+                    ))}
+                  </div>
+                )
+              ) : selectedTasks.length === 0 ? (
+                <div class="pipe7-detail-empty">
+                  {lang === 'zh' ? '当前阶段暂无任务' : 'No tasks in this stage'}
+                </div>
+              ) : (
+                <div class="pipe7-detail-list">
+                  {selectedTasks.map((t) => {
+                    const target = t.agent ?? resolveQueuedTaskOwner(t, paneHealth);
+                    const unmet = unmetDepsOf(t);
+                    return (
+                      <div
+                        key={t.id}
+                        class="pipe7-detail-row is-clickable"
+                        onClick={() => onOpenTaskDossier(t)}
+                      >
+                        <span class={`badge ${t.step}`}>#{t.id}</span>
+                        <span class={`badge ${t.priority.toLowerCase()}`}>{t.priority}</span>
+                        <span class="badge">{uiStep(lang, t.step)}</span>
+                        <span class="pipe7-detail-title">{t.title}</span>
+                        {unmet.length > 0 && (
+                          <span class="badge queued">
+                            {lang === 'zh'
+                              ? `等 ${unmet.map((d) => `#${d}`).join(',')}`
+                              : `waits ${unmet.map((d) => `#${d}`).join(',')}`}
+                          </span>
+                        )}
+                        <span class="badge">
+                          {target ? `@${target}` : uiT(lang, 'unassigned')}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
 
           {nodePlan && nodePlan.nodes.length > 0 && (
             <section class="node-strip-grid">
@@ -250,50 +435,121 @@ export function MissionView(props: MissionViewProps) {
             </section>
           )}
 
-          {Array.from(groupedAgents.entries()).map(([groupName, grp]) => (
-            <section key={groupName} class={`group-band g-${grp.color}`}>
-              <div class="group-band-head">
-                <i class="group-dot" />
-                <b>{groupName}</b>
-                <small>
-                  {grp.rows.length} {uiT(lang, 'membersUnit')} ·{' '}
-                  {grp.rows.filter((r) => r.status === 'working').length} {uiT(lang, 'pipeWorking')}
-                </small>
-              </div>
-              <div class="team-grid">
-                {grp.rows.map((member) => (
-                  <div
-                    key={member.name}
-                    class={`agent-card is-clickable ${member.quietLevel === 'bad' ? 'bad' : member.quietLevel === 'warn' ? 'warn' : ''}`}
-                    onClick={() => onOpenAgentDossier(member)}
-                  >
-                    <div class="task-card-top">
-                      <strong style={{ fontSize: '13px', color: 'var(--accent-bright)' }}>@{member.name}</strong>
-                      <span class={`badge ${member.status}`}>{uiAgentStatus(lang, member.status)}</span>
-                    </div>
-                    <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
-                      {member.role}
-                    </div>
-                    <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', marginBottom: '6px' }}>
-                      <span class="badge">{member.kind}</span>
-                      <span class="badge">{member.runtime}</span>
-                      {member.model && <span class="badge">{member.model}</span>}
-                    </div>
-                    {member.deliverable && (
-                      <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                        {uiT(lang, 'dossierDeliverable')}: {member.deliverable}
+          {Array.from(groupedAgents.entries()).map(([groupName, grp]) => {
+            const activeInGroup = grp.rows.filter((r) => r.status === 'working').length;
+            const queuedInGroup = grp.rows.reduce(
+              (acc, r) => acc + (queuedByAgent.get(r.name)?.length ?? 0),
+              0,
+            );
+            return (
+              <section key={groupName} class={`group-band g-${grp.color}`}>
+                <div class="group-band-head">
+                  <i class="group-dot" />
+                  <b>{groupName}</b>
+                  <small>
+                    {grp.rows.length} {uiT(lang, 'membersUnit')} · {activeInGroup} {uiT(lang, 'pipeWorking')}
+                    {queuedInGroup > 0
+                      ? lang === 'zh'
+                        ? ` · ${queuedInGroup} 排队`
+                        : ` · ${queuedInGroup} queued`
+                      : ''}
+                  </small>
+                </div>
+                <div class="team-grid">
+                  {grp.rows.map((member) => {
+                    const liveTask =
+                      member.currentTaskId != null ? taskById.get(member.currentTaskId) ?? null : null;
+                    const memberQueued = queuedByAgent.get(member.name) ?? [];
+                    const estTok = teamMetaByName.get(member.name)?.estimatedTokens ?? 0;
+                    return (
+                      <div
+                        key={member.name}
+                        class={`agent-card is-clickable ${member.quietLevel === 'bad' ? 'bad' : member.quietLevel === 'warn' ? 'warn' : ''}`}
+                        onClick={() => onOpenAgentDossier(member)}
+                      >
+                        <div class="task-card-top">
+                          <strong style={{ fontSize: '13px', color: 'var(--accent-bright)' }}>
+                            @{member.name}
+                          </strong>
+                          <span class={`badge ${member.status}`}>{uiAgentStatus(lang, member.status)}</span>
+                        </div>
+                        <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
+                          {member.role}
+                        </div>
+                        <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', marginBottom: '6px' }}>
+                          <span class="badge">{member.kind}</span>
+                          <span class="badge">{member.runtime}</span>
+                          {member.model && <span class="badge">{member.model}</span>}
+                          {estTok > 0 && <span class="badge">{formatTokensShort(estTok)} TOK</span>}
+                        </div>
+                        {member.deliverable && (
+                          <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                            {uiT(lang, 'dossierDeliverable')}: {member.deliverable}
+                          </div>
+                        )}
+                        {member.currentTaskTitle && (
+                          <div
+                            class="is-clickable"
+                            style={{
+                              fontSize: '11px',
+                              color: 'var(--ok)',
+                              marginTop: '4px',
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '5px',
+                              flexWrap: 'wrap',
+                            }}
+                            onClick={(e) => {
+                              if (liveTask) {
+                                e.stopPropagation();
+                                onOpenTaskDossier(liveTask);
+                              }
+                            }}
+                          >
+                            {liveTask && (
+                              <span class={`badge ${liveTask.step}`}>{uiStep(lang, liveTask.step)}</span>
+                            )}
+                            <span>
+                              #{member.currentTaskId} {member.currentTaskTitle}
+                            </span>
+                          </div>
+                        )}
+                        {memberQueued.length > 0 && (
+                          <div class="agent-queued-strip">
+                            <span class="agent-queued-label">
+                              {lang === 'zh' ? `排队 ${memberQueued.length}` : `Queued ${memberQueued.length}`}
+                            </span>
+                            {memberQueued.map((qt) => {
+                              const unmet = unmetDepsOf(qt);
+                              return (
+                                <button
+                                  key={qt.id}
+                                  type="button"
+                                  class="agent-queued-chip"
+                                  title={qt.title}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onOpenTaskDossier(qt);
+                                  }}
+                                >
+                                  #{qt.id}
+                                  {unmet.length > 0
+                                    ? lang === 'zh'
+                                      ? ` · 等#${unmet[0]}`
+                                      : ` · w/#${unmet[0]}`
+                                    : ''}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
-                    )}
-                    {member.currentTaskTitle && (
-                      <div style={{ fontSize: '11px', color: 'var(--ok)', marginTop: '3px' }}>
-                        #{member.currentTaskId} {member.currentTaskTitle}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </section>
-          ))}
+                    );
+                  })}
+                </div>
+              </section>
+            );
+          })}
         </div>
       </div>
     );

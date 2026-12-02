@@ -6,7 +6,13 @@ import type { AddressInfo } from 'node:net';
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DeputyWatcher, type SemanticTriageHook } from '../core/deputy.js';
-import { deriveFeatureMatrix, deriveFreshness, derivePaneHealth, derivePipeline } from '../core/derive.js';
+import {
+  deriveFeatureMatrix,
+  deriveFreshness,
+  deriveLiveTokenUsage,
+  derivePaneHealth,
+  derivePipeline,
+} from '../core/derive.js';
 import { BadEvent } from '../core/events.js';
 import { detectGrillIntent } from '../core/grill.js';
 import { attachmentsDir } from '../core/paths.js';
@@ -305,6 +311,13 @@ export async function startTmpaServer(
   const env = options.env ?? withStandardUserPath(process.env);
   const demoMode = Boolean(options.demoMode);
   const requestedPort = options.port;
+  if (!demoMode && options.adapter === undefined) {
+    try {
+      getSharedHeadlessAdapter().hydrateFromTeam(repo.getTeam(), canonicalRoot, env);
+    } catch {
+      // Ignore if database has not been initialized with a team yet.
+    }
+  }
 
   const sseClients = new Set<ServerResponse>();
   const activeResponders = new Set<ChildProcess>();
@@ -350,6 +363,7 @@ export async function startTmpaServer(
       pipeline: derivePipeline(state.tasks.tasks, state.verifyQueue),
       paneHealth: derivePaneHealth(state.team, state.tasks.tasks, events.items, state.panes, nowSec),
       matrix: deriveFeatureMatrix(state.plan, state.tasks.tasks),
+      tokenUsage: deriveLiveTokenUsage(state.tokenUsage, state.team, events.items, state.chat),
       freshness: deriveFreshness(sources, nowSec),
       demo: demoMode,
     };
@@ -993,7 +1007,9 @@ export async function startTmpaServer(
           const adaptersToPoll = new Set<RuntimeAdapter>();
           if (adapter) adaptersToPoll.add(adapter);
           if (options.adapter === undefined && allMembers.some((m) => m.runtime === 'headless')) {
-            adaptersToPoll.add(getSharedHeadlessAdapter());
+            const shared = getSharedHeadlessAdapter();
+            shared.hydrateFromTeam(team, canonicalRoot, env);
+            adaptersToPoll.add(shared);
           }
           if (adaptersToPoll.size > 0) {
             const byId = new Map<string, RuntimePane>();

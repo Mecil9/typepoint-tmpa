@@ -1,6 +1,7 @@
 import type {
   Agent,
   AgentStatus,
+  ChatMessage,
   Event,
   FeatureMatrix,
   FreshnessReport,
@@ -16,6 +17,8 @@ import type {
   Step,
   Task,
   TeamState,
+  TokenUsageBucket,
+  TokenUsageReport,
   VerifyItem,
 } from '../types.js';
 
@@ -109,20 +112,25 @@ export function derivePaneHealth(
     const lastEvent = ownEvents.at(-1);
     const lastDeliver = ownEvents.filter((e) => e.kind === 'deliver').at(-1);
 
-    const openTask =
-      tasks.find(
-        (t) =>
-          t.step !== 'done' &&
-          t.step !== 'queued' &&
-          (t.agent === member.name || activeReviewerName(t) === member.name),
-      ) ?? null;
+    const activeTask =
+      tasks.find((t) => t.step === 'in_review' && activeReviewerName(t) === member.name) ??
+      tasks.find((t) => (t.step === 'working' || t.step === 'dispatched') && t.agent === member.name) ??
+      tasks.find((t) => t.step === 'blocked' && (activeReviewerName(t) ?? t.agent) === member.name) ??
+      null;
 
-    const status: AgentStatus = snap?.status ?? (openTask ? (openTask.step === 'blocked' ? 'blocked' : 'working') : 'idle');
+    const status: AgentStatus =
+      snap?.status === 'blocked' || activeTask?.step === 'blocked'
+        ? 'blocked'
+        : snap?.status === 'working' || activeTask !== null
+        ? 'working'
+        : snap?.status === 'unknown'
+        ? 'unknown'
+        : 'idle';
     const lastTs = lastEvent?.ts ?? snap?.since ?? null;
     const quietMinutes = lastTs !== null ? Math.max(0, Math.round((nowSec - lastTs) / 60)) : null;
 
     let quietLevel: 'ok' | 'warn' | 'bad' = 'ok';
-    if (openTask && quietMinutes !== null) {
+    if (activeTask && quietMinutes !== null) {
       if (quietMinutes >= QUIET_BAD_MINUTES) quietLevel = 'bad';
       else if (quietMinutes >= QUIET_WARN_MINUTES) quietLevel = 'warn';
     }
@@ -141,8 +149,8 @@ export function derivePaneHealth(
       quietMinutes,
       quietLevel,
       interrupted: snap?.interrupted ?? null,
-      currentTaskId: openTask?.id ?? null,
-      currentTaskTitle: openTask?.title ?? null,
+      currentTaskId: activeTask?.id ?? null,
+      currentTaskTitle: activeTask?.title ?? null,
       lastDeliveredAt: lastDeliver?.ts ?? null,
       lastEventAt: lastEvent?.ts ?? null,
       ...(member.groupName !== undefined ? { groupName: member.groupName } : {}),
@@ -295,5 +303,114 @@ export function snapshotAt(
     pipeline: derivePipeline(filteredTasks, verifyAt),
     paneStatuses,
     activeEdges: activeEdges.slice(-24),
+  };
+}
+
+function estimateTextTokens(text: string): number {
+  if (!text) return 0;
+  let cjkCount = 0;
+  let otherCount = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code >= 0x4e00 && code <= 0x9fff) cjkCount += 1;
+    else otherCount += 1;
+  }
+  return Math.ceil(cjkCount / 1.5 + otherCount / 4);
+}
+
+export function deriveLiveTokenUsage(
+  stored: TokenUsageReport | null | undefined,
+  team: TeamState,
+  events: readonly Event[] = [],
+  chat: readonly ChatMessage[] = [],
+): TokenUsageReport | null {
+  if (
+    stored &&
+    stored.total.input + stored.total.cacheRead + stored.total.cacheWrite + stored.total.output > 0
+  ) {
+    return stored;
+  }
+
+  const members = teamMembersList(team);
+  if (members.length === 0) return null;
+
+  const byAgent: TokenUsageBucket[] = [];
+  const byToolMap = new Map<string, TokenUsageBucket>();
+
+  let totalSessions = 0;
+  let totalInferred = 0;
+  let totalInput = 0;
+  let totalOutput = 0;
+
+  for (const member of members) {
+    const ownEvents = events.filter((e) => e.who === member.name);
+    const ownChat = chat.filter((c) => c.who === member.name);
+    const tracked = member.estimatedTokens ?? 0;
+    const activityFallback =
+      tracked > 0
+        ? 0
+        : ownEvents.reduce((acc, e) => acc + estimateTextTokens(e.text), 0) +
+          ownChat.reduce((acc, c) => acc + estimateTextTokens(c.text), 0);
+    const estTotal = tracked > 0 ? tracked : activityFallback;
+    if (estTotal <= 0) continue;
+
+    const input = Math.round(estTotal * 0.72);
+    const output = Math.max(0, estTotal - input);
+    const sessions = Math.max(1, ownEvents.length + (tracked > 0 ? 1 : 0));
+
+    byAgent.push({
+      name: member.name,
+      sessions,
+      inferred: estTotal,
+      input,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output,
+    });
+
+    const toolKey = member.kind;
+    const curTool = byToolMap.get(toolKey) ?? {
+      name: toolKey,
+      sessions: 0,
+      inferred: 0,
+      input: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+    };
+    curTool.sessions += sessions;
+    curTool.inferred = (curTool.inferred ?? 0) + estTotal;
+    curTool.input += input;
+    curTool.output += output;
+    byToolMap.set(toolKey, curTool);
+
+    totalSessions += sessions;
+    totalInferred += estTotal;
+    totalInput += input;
+    totalOutput += output;
+  }
+
+  if (totalInput + totalOutput === 0) {
+    return null;
+  }
+
+  byAgent.sort((a, b) => b.input + b.output - (a.input + a.output));
+  const byTool = Array.from(byToolMap.values()).sort(
+    (a, b) => b.input + b.output - (a.input + a.output),
+  );
+
+  return {
+    generatedAt: Math.round(Date.now() / 1000),
+    total: {
+      name: 'total',
+      sessions: totalSessions,
+      inferred: totalInferred,
+      input: totalInput,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: totalOutput,
+    },
+    byTool,
+    byAgent,
   };
 }

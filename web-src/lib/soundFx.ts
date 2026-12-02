@@ -5,6 +5,17 @@ const BGM_TARGET_VOL = 0.34;
 type AudioCtxCtor = typeof AudioContext;
 type SfxKey = 'hover' | 'scroll' | 'dock' | 'click' | 'confirm' | 'reject';
 
+export interface AudioTelemetry {
+  live: boolean;
+  energy: number;
+  bass: number;
+  mid: number;
+  treble: number;
+  beatPulse: number;
+  swell: number;
+  bands: [number, number, number, number, number];
+}
+
 const SFX_FILES: Record<SfxKey, string> = {
   hover: './audio/hover.mp3',
   scroll: './audio/scroll.mp3',
@@ -51,6 +62,14 @@ class ProceduralSoundFx {
 
   private bgmAudio: HTMLAudioElement | null = null;
   private bgmFadeRaf: number | null = null;
+  private bgmSource: MediaElementAudioSourceNode | null = null;
+  private bgmAnalyser: AnalyserNode | null = null;
+  private bgmGain: GainNode | null = null;
+  private freqBuf: Uint8Array<ArrayBuffer> | null = null;
+  private avgBass = 0.15;
+  private beatPulse = 0;
+  private swell = 0.25;
+  private lastBeatAt = 0;
 
   private lastHoverAt = 0;
   private lastScrollAt = 0;
@@ -148,16 +167,49 @@ class ProceduralSoundFx {
     }
   }
 
+  private attachBgmAnalyser(audio: HTMLAudioElement): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    if (this.bgmSource) return;
+    try {
+      const source = ctx.createMediaElementSource(audio);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.72;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0, ctx.currentTime);
+      audio.volume = 1;
+      source.connect(analyser);
+      analyser.connect(gain);
+      gain.connect(ctx.destination);
+      this.bgmSource = source;
+      this.bgmAnalyser = analyser;
+      this.bgmGain = gain;
+      this.freqBuf = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+    } catch {
+      // Fallback safely to native HTMLAudioElement volume if WebAudio media graph fails.
+    }
+  }
+
   private startBgmIfNeeded(): void {
     if (!this.bgmEnabled || !this.unlocked) return;
     const audio = this.ensureBgmElement();
     if (!audio) return;
+    this.attachBgmAnalyser(audio);
     if (!audio.paused) {
       this.fadeAudioTo(BGM_TARGET_VOL, 600, false);
       return;
     }
     try {
-      audio.volume = 0;
+      if (this.bgmGain && this.ctx) {
+        this.bgmGain.gain.setValueAtTime(0, this.ctx.currentTime);
+        audio.volume = 1;
+      } else {
+        audio.volume = 0;
+      }
       const playPromise = audio.play();
       if (playPromise && typeof playPromise.then === 'function') {
         playPromise
@@ -184,12 +236,18 @@ class ProceduralSoundFx {
       cancelAnimationFrame(this.bgmFadeRaf);
       this.bgmFadeRaf = null;
     }
-    const startVol = audio.volume;
+    const startVol = this.bgmGain ? this.bgmGain.gain.value : audio.volume;
     const startAt = performance.now();
     const step = (now: number) => {
       const t = Math.min(1, (now - startAt) / Math.max(16, durationMs));
       const eased = 1 - Math.pow(1 - t, 2);
-      audio.volume = Math.max(0, Math.min(1, startVol + (targetVol - startVol) * eased));
+      const nextVol = Math.max(0, Math.min(1, startVol + (targetVol - startVol) * eased));
+      if (this.bgmGain && this.ctx) {
+        this.bgmGain.gain.setValueAtTime(nextVol, this.ctx.currentTime);
+        audio.volume = 1;
+      } else {
+        audio.volume = nextVol;
+      }
       if (t < 1) {
         this.bgmFadeRaf = requestAnimationFrame(step);
       } else {
@@ -200,6 +258,80 @@ class ProceduralSoundFx {
       }
     };
     this.bgmFadeRaf = requestAnimationFrame(step);
+  }
+
+  public sampleAudioTelemetry(simTimeSec: number, dtSec: number): AudioTelemetry {
+    const dt = Math.max(0.001, Math.min(0.1, dtSec || 0.016));
+    if (
+      this.bgmEnabled &&
+      this.bgmAudio &&
+      !this.bgmAudio.paused &&
+      this.bgmAnalyser &&
+      this.freqBuf &&
+      this.ctx?.state === 'running'
+    ) {
+      this.bgmAnalyser.getByteFrequencyData(this.freqBuf);
+      const buf = this.freqBuf;
+      const avgRange = (from: number, to: number): number => {
+        const hi = Math.min(buf.length - 1, to);
+        const lo = Math.max(0, from);
+        if (hi < lo) return 0;
+        let sum = 0;
+        for (let i = lo; i <= hi; i += 1) sum += buf[i];
+        return sum / ((hi - lo + 1) * 255);
+      };
+
+      const bass = Math.min(1, avgRange(1, 7) * 1.45);
+      const mid = Math.min(1, avgRange(8, 30) * 1.55);
+      const treble = Math.min(1, avgRange(31, 72) * 1.75);
+      const energy = Math.min(1, bass * 0.5 + mid * 0.35 + treble * 0.15);
+      const bands: [number, number, number, number, number] = [
+        Math.min(1, avgRange(1, 4) * 1.5),
+        Math.min(1, avgRange(5, 10) * 1.55),
+        Math.min(1, avgRange(11, 20) * 1.6),
+        Math.min(1, avgRange(21, 36) * 1.7),
+        Math.min(1, avgRange(37, 64) * 1.85),
+      ];
+
+      this.avgBass += (bass - this.avgBass) * Math.min(1, dt * 2.2);
+      const nowMs = performance.now();
+      if (bass > this.avgBass * 1.16 + 0.045 && nowMs - this.lastBeatAt > 240) {
+        this.beatPulse = Math.min(1, Math.max(this.beatPulse, 0.72 + (bass - this.avgBass) * 1.8));
+        this.lastBeatAt = nowMs;
+      } else {
+        this.beatPulse *= Math.exp(-dt * 4.5);
+      }
+      this.swell += (energy - this.swell) * Math.min(1, dt * 1.35);
+
+      return {
+        live: true,
+        energy,
+        bass,
+        mid,
+        treble,
+        beatPulse: this.beatPulse,
+        swell: this.swell,
+        bands,
+      };
+    }
+
+    const phase = (simTimeSec * (112 / 60)) % 1;
+    const synthBeat = Math.exp(-phase * 6.5) * 0.55;
+    const synthSwell = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(simTimeSec * 0.48));
+    const synthBass = Math.min(1, 0.22 + synthSwell * 0.42 + synthBeat * 0.38);
+    const synthMid = Math.min(1, 0.2 + synthSwell * 0.38 + 0.14 * Math.sin(simTimeSec * 1.9));
+    const synthTreble = Math.min(1, 0.16 + synthSwell * 0.3 + 0.15 * Math.cos(simTimeSec * 2.7));
+    const synthEnergy = Math.min(1, synthBass * 0.5 + synthMid * 0.35 + synthTreble * 0.15);
+    return {
+      live: false,
+      energy: synthEnergy,
+      bass: synthBass,
+      mid: synthMid,
+      treble: synthTreble,
+      beatPulse: synthBeat,
+      swell: synthSwell,
+      bands: [synthBass, synthMid, synthEnergy, synthMid * 0.9, synthTreble],
+    };
   }
 
   private readyContext(): AudioContext | null {

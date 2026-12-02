@@ -549,9 +549,18 @@ export function App() {
   const activePipeline = replaySnapshot ? replaySnapshot.pipeline : displayData?.pipeline;
   const hotIssuesCount =
     displayData?.issues?.filter((i) => !i.closed && (i.severity === 'blocker' || i.severity === 'high')).length ?? 0;
-  const activeAgentsCount = displayData?.paneHealth.filter((p) => p.status === 'working').length ?? 0;
+  const activeExecTasks = activePipeline
+    ? activePipeline.working + activePipeline.dispatched + activePipeline.inReview
+    : 0;
+  const activeAgentsCount = Math.max(
+    displayData?.paneHealth.filter((p) => p.status === 'working').length ?? 0,
+    activeExecTasks,
+  );
   const openIssuesTotal = displayData?.issues?.filter((i) => !i.closed).length ?? 0;
-  const verifyPendingCount = displayData?.verifyQueue.filter((v) => v.status === 'pending').length ?? 0;
+  const rawVerifyQueueCount = displayData?.verifyQueue.filter((v) => v.status === 'pending').length ?? 0;
+  const verifyPendingCount = activePipeline
+    ? Math.max(rawVerifyQueueCount, activePipeline.you, activePipeline.verify)
+    : rawVerifyQueueCount;
   const visibleTasksForKpi = replaySnapshot ? replaySnapshot.tasks : displayData?.tasks.tasks ?? [];
   const doneTasksForKpi = visibleTasksForKpi.filter((t) => t.step === 'done').length;
   const deliveryPctKpi = visibleTasksForKpi.length ? Math.round((doneTasksForKpi / visibleTasksForKpi.length) * 100) : 0;

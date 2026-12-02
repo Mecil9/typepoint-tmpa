@@ -8,10 +8,11 @@ import {
   resolveAgentAccentRgb,
 } from '../lib/agentColors.js';
 import { uiAgentStatus, uiStep, uiT } from '../lib/i18n.js';
-import { soundFx } from '../lib/soundFx.js';
+import { soundFx, type AudioTelemetry } from '../lib/soundFx.js';
 
 export type HaloPreset = 'mono' | 'cyan' | 'amber' | 'violet' | 'crimson';
 export type HaloGlow = 'low' | 'high' | 'overdrive';
+export type DirectorShot = 'WIDE' | 'RING_HERO' | 'ORCH_CORE' | 'JET_CARDS';
 
 export interface HaloVisualOptions {
   preset: HaloPreset;
@@ -365,16 +366,39 @@ export class HaloCoreCanvas {
   private rimFlash = 0;
   private prevTaskSignature = '';
 
-  // Smooth cinematic camera drift & parallax state
+  // Smooth cinematic camera drift & music-synced director state
   private camPanX = 0;
   private camPanY = 0;
   private camScale = 1;
-  private lastCameraState = {
+  private directorShotIndex = 0;
+  private directorShotElapsed = 0;
+  private directorShotDuration = 5.2;
+  private userCameraYieldTimer = 0;
+  private camBeatZoom = 0;
+  private lastAudio: AudioTelemetry = {
+    live: false,
+    energy: 0,
+    bass: 0,
+    mid: 0,
+    treble: 0,
+    beatPulse: 0,
+    swell: 0,
+    bands: [0, 0, 0, 0, 0],
+  };
+  private lastCameraState: {
+    panX: number;
+    panY: number;
+    scale: number;
+    pivotX: number;
+    pivotY: number;
+    shot: DirectorShot | 'MANUAL';
+  } = {
     panX: 0,
     panY: 0,
     scale: 1,
     pivotX: 640,
     pivotY: 310,
+    shot: 'WIDE',
   };
 
   // Far-left Orchestrator semicircle & Deputy supervision/emitter zone state
@@ -563,7 +587,16 @@ export class HaloCoreCanvas {
 
   public getLayoutSnapshot(): {
     ringScrollOffset: number;
-    camera: { panX: number; panY: number; scale: number; driftEnabled: boolean };
+    camera: {
+      panX: number;
+      panY: number;
+      scale: number;
+      driftEnabled: boolean;
+      shot: DirectorShot | 'MANUAL';
+      audioLive: boolean;
+      audioEnergy: number;
+      beatPulse: number;
+    };
     ring: { cx: number; cy: number; innerR: number; outerR: number; bandThick: number };
     orchestrator: { name: string; x: number; y: number; r: number } | null;
     deputy: { name: string; x: number; y: number; w: number; h: number } | null;
@@ -601,6 +634,10 @@ export class HaloCoreCanvas {
         panY: Number(this.lastCameraState.panY.toFixed(2)),
         scale: Number(this.lastCameraState.scale.toFixed(4)),
         driftEnabled: this.opts.cameraDrift,
+        shot: this.lastCameraState.shot,
+        audioLive: this.lastAudio.live,
+        audioEnergy: Number(this.lastAudio.energy.toFixed(3)),
+        beatPulse: Number(this.lastAudio.beatPulse.toFixed(3)),
       },
       ring: {
         cx: Number(this.lastLayoutGeom.cx.toFixed(1)),
@@ -950,7 +987,7 @@ export class HaloCoreCanvas {
   }
 
   private hitTestInnerNode(sx: number, sy: number): InnerNodeHit | null {
-    const pt = this.screenToWorld(sx, sy, 0.65);
+    const pt = this.screenToWorld(sx, sy, 1.0);
     let best: InnerNodeHit | null = null;
     let bestDist = Infinity;
     for (let i = this.innerNodeHits.length - 1; i >= 0; i -= 1) {
@@ -966,7 +1003,7 @@ export class HaloCoreCanvas {
   }
 
   private hitTestController(sx: number, sy: number): ControllerHit | null {
-    const pt = this.screenToWorld(sx, sy, 0.65);
+    const pt = this.screenToWorld(sx, sy, 1.0);
     if (this.deputyHit) {
       const d = this.deputyHit;
       const hw = (d.w ?? 104) * 0.5;
@@ -1017,6 +1054,7 @@ export class HaloCoreCanvas {
 
     ev.preventDefault();
     soundFx.unlock();
+    this.userCameraYieldTimer = 2.8;
 
     const modeMul = ev.deltaMode === 1 ? 18 : ev.deltaMode === 2 ? 220 : 1;
     const normDelta = ev.deltaY * modeMul;
@@ -1042,6 +1080,7 @@ export class HaloCoreCanvas {
     this.dragLastY = sy;
     this.dragLastMs = performance.now();
     this.dragMoved = false;
+    this.userCameraYieldTimer = 2.8;
     soundFx.unlock();
   };
 
@@ -1101,6 +1140,9 @@ export class HaloCoreCanvas {
     this.hoveredBandKey = bHit?.key ?? null;
     this.hoveredNodeKey = nHit?.key ?? null;
     this.hoveredController = cHit?.kind ?? null;
+    if (this.isHoveringRing || fHit || bHit || nHit || cHit) {
+      this.userCameraYieldTimer = 2.8;
+    }
 
     const nextKey = this.hoveredFloatingKey || this.hoveredBandKey || this.hoveredNodeKey || this.hoveredController;
     if (nextKey && nextKey !== prevKey) {
@@ -1316,22 +1358,27 @@ export class HaloCoreCanvas {
       }
     }
 
-    // Idle team -> steady cruise (0.009). Working team -> active scroll. Task changes -> turbine burst!
-    const baseRingVel = workingRatio > 0 ? 0.024 + workingRatio * 0.042 : 0.009;
-    const kineticVel = baseRingVel + this.ringKineticBoost * 0.09;
+    const audio = soundFx.sampleAudioTelemetry(this.simTime, dt);
+    this.lastAudio = audio;
+    this.userCameraYieldTimer = Math.max(0, this.userCameraYieldTimer - dt);
+
+    // Visibly roll ring & floating cards at steady pace, surging smoothly on BGM beats & task activity!
+    const baseRingVel = workingRatio > 0 ? 0.26 + workingRatio * 0.24 : 0.20;
+    const musicRingSurge = audio.bass * 0.20 + audio.beatPulse * 0.38;
+    const kineticVel = baseRingVel + musicRingSurge + this.ringKineticBoost * 0.55;
 
     const pauseAutoDrift =
       this.draggingRing || this.isHoveringRing || Boolean(this.hoveredBandKey || this.hoveredNodeKey);
     const targetMul = pauseAutoDrift ? 0 : 1;
     this.ringScrollVelMul += (targetMul - this.ringScrollVelMul) * Math.min(1, dt * 10);
 
-    const surge = Math.min(1.3, workingRatio * 0.4 + this.ringKineticBoost * 0.65);
-    this.simTime += effDt * (0.9 + workingRatio * 0.5 + this.ringKineticBoost * 0.65);
+    const surge = Math.min(1.4, workingRatio * 0.4 + audio.energy * 0.38 + this.ringKineticBoost * 0.65);
+    this.simTime += effDt * (0.9 + workingRatio * 0.5 + audio.energy * 0.25 + this.ringKineticBoost * 0.65);
 
-    const autoDelta = effDt * kineticVel * 2.8 * this.ringScrollVelMul;
+    const autoDelta = effDt * kineticVel * this.ringScrollVelMul;
     const manualDelta = dt * this.manualScrollVel;
     this.ringScrollOffset += autoDelta + manualDelta;
-    this.gearPhase += (autoDelta + manualDelta) * 0.055 + effDt * this.ringKineticBoost * 0.14;
+    this.gearPhase += (autoDelta + manualDelta) * 0.09 + effDt * this.ringKineticBoost * 0.14;
 
     if (dt > 0) {
       this.manualScrollVel *= Math.exp(-dt * 4.6);
@@ -1350,23 +1397,68 @@ export class HaloCoreCanvas {
     const cyEase = dt === 0 ? 1 : Math.min(1, dt * 6);
     this.currentCy += (targetCy - this.currentCy) * cyEase;
 
-    const camEase = dt === 0 ? 1 : Math.min(1, dt * 4.2);
-    if (this.opts.cameraDrift && !this.opts.dimmed) {
-      const targetScale = 1.0 + 0.028 * Math.sin(this.simTime * 0.52) + 0.01 * Math.cos(this.simTime * 0.27);
-      const targetPanX = Math.sin(this.simTime * 0.48) * 32 + (this.pointerActive ? this.pointerX * -18 : 0);
-      const targetPanY = Math.cos(this.simTime * 0.36) * 20 + (this.pointerActive ? this.pointerY * -12 : 0);
-      this.camScale += (targetScale - this.camScale) * camEase;
-      this.camPanX += (targetPanX - this.camPanX) * camEase;
-      this.camPanY += (targetPanY - this.camPanY) * camEase;
+    const SHOTS: readonly DirectorShot[] = ['WIDE', 'RING_HERO', 'ORCH_CORE', 'JET_CARDS'];
+    if (this.opts.cameraDrift && !this.opts.dimmed && this.userCameraYieldTimer <= 0) {
+      this.directorShotElapsed += effDt;
+      if (
+        this.directorShotElapsed >= this.directorShotDuration ||
+        (this.directorShotElapsed >= 3.6 && audio.beatPulse > 0.52)
+      ) {
+        this.directorShotIndex = (this.directorShotIndex + 1) % SHOTS.length;
+        this.directorShotElapsed = 0;
+        this.directorShotDuration = 4.6 + (this.directorShotIndex % 2) * 1.1;
+      }
+
+      const shot = SHOTS[this.directorShotIndex];
+      const p = Math.min(1, this.directorShotElapsed / Math.max(1, this.directorShotDuration));
+      const sweep = Math.sin((p - 0.5) * Math.PI);
+
+      let baseScale = 1.0;
+      let basePanX = 0;
+      let basePanY = 0;
+      if (shot === 'WIDE') {
+        baseScale = 0.94 + 0.08 * (0.5 + 0.5 * sweep);
+        basePanX = sweep * this.width * 0.055;
+        basePanY = Math.cos(this.simTime * 0.55) * this.height * 0.045;
+      } else if (shot === 'RING_HERO') {
+        baseScale = 1.34 + 0.09 * Math.sin(p * Math.PI);
+        basePanX = -this.width * 0.03 + Math.sin(this.simTime * 0.7) * 26;
+        basePanY = sweep * this.height * 0.12;
+      } else if (shot === 'ORCH_CORE') {
+        baseScale = 1.30 + 0.10 * Math.sin(p * Math.PI);
+        basePanX = this.width * 0.16 + sweep * this.width * 0.04;
+        basePanY = -sweep * this.height * 0.08;
+      } else {
+        baseScale = 1.26 + 0.10 * Math.sin(p * Math.PI);
+        basePanX = -this.width * 0.17 - sweep * this.width * 0.035;
+        basePanY = sweep * this.height * 0.10;
+      }
+
+      const targetBeatZoom = audio.swell * 0.075 + audio.bass * 0.055 + audio.beatPulse * 0.095;
+      this.camBeatZoom += (targetBeatZoom - this.camBeatZoom) * Math.min(1, (dt || 0.016) * 8.5);
+      const musicWaveX = Math.sin(this.simTime * 1.45) * (10 + audio.energy * 24);
+      const musicWaveY = Math.cos(this.simTime * 1.15) * (8 + audio.bass * 22);
+
+      const camEase = dt === 0 ? 1 : Math.min(1, dt * 2.4);
+      this.camScale += (baseScale + this.camBeatZoom - this.camScale) * camEase;
+      this.camPanX += (basePanX + musicWaveX - this.camPanX) * camEase;
+      this.camPanY += (basePanY + musicWaveY - this.camPanY) * camEase;
     } else {
-      this.camScale += (1 - this.camScale) * camEase;
-      this.camPanX += (0 - this.camPanX) * camEase;
-      this.camPanY += (0 - this.camPanY) * camEase;
+      const yieldEase = dt === 0 ? 1 : Math.min(1, dt * 5.2);
+      this.camBeatZoom += (0 - this.camBeatZoom) * yieldEase;
+      this.camScale += (1 - this.camScale) * yieldEase;
+      this.camPanX += (0 - this.camPanX) * yieldEase;
+      this.camPanY += (0 - this.camPanY) * yieldEase;
     }
 
     const beat = Math.min(
-      1.25,
-      0.16 + 0.24 * workingRatio + 0.2 * Math.sin(this.simTime * 2.0) * (0.35 + workingRatio) + this.ringKineticBoost * 0.42,
+      1.35,
+      0.16 +
+        0.22 * workingRatio +
+        audio.bass * 0.32 +
+        audio.beatPulse * 0.36 +
+        0.12 * Math.sin(this.simTime * 2.0) * (0.35 + workingRatio) +
+        this.ringKineticBoost * 0.42,
     );
     return { beat, surge, workingRatio, effDt };
   }
@@ -2089,6 +2181,12 @@ export class HaloCoreCanvas {
     const cy = this.currentCy;
     const innerR = outerR - bandThick;
 
+    const SHOTS: readonly DirectorShot[] = ['WIDE', 'RING_HERO', 'ORCH_CORE', 'JET_CARDS'];
+    const currentShot: DirectorShot | 'MANUAL' =
+      this.opts.cameraDrift && !this.opts.dimmed && this.userCameraYieldTimer <= 0
+        ? SHOTS[this.directorShotIndex]
+        : 'MANUAL';
+
     const heroTop = this.opts.cinemaMode ? 0 : 52;
     const heroBottom = this.opts.cinemaMode ? h : Math.round(h * 0.635);
     this.lastLayoutGeom = { cx, cy, innerR, outerR, bandThick, heroTop, heroBottom };
@@ -2098,24 +2196,25 @@ export class HaloCoreCanvas {
       scale: this.camScale,
       pivotX: Math.round(w * 0.44),
       pivotY: cy,
+      shot: currentShot,
     };
 
     // Compute synchronized ring slots + active tether bubbles BEFORE drawing layers
     this.computeRingAndActiveSlots(cx, cy, innerR, outerR, bandThick, w, heroTop, heroBottom, effDt);
 
     // =====================================================
-    // LAYER 1: Inner Circle Cavity — Spider-Web + ALL To-Do Task Nodes (0.65x camera parallax)
+    // LAYER 1: Inner Circle Cavity — Spider-Web + ALL To-Do Task Nodes (1.0x unified camera space)
     // =====================================================
     ctx.save();
     ctx.beginPath();
     ctx.rect(0, heroTop, w, heroBottom - heroTop);
     ctx.clip();
-    this.applyCameraTransform(ctx, 0.65);
+    this.applyCameraTransform(ctx, 1.0);
     this.drawInnerCavityAndTaskNodes(ctx, cx, cy, innerR, w, heroTop, heroBottom, palette, glowMul, dimMul, beat, effDt);
     ctx.restore();
 
     // =====================================================
-    // LAYER 2 & 3: Mechanical Ring + Cards + Optical Beams (1.0x camera parallax)
+    // LAYER 2 & 3: Mechanical Ring + Cards + Optical Beams (1.0x unified camera space)
     // =====================================================
     ctx.save();
     ctx.beginPath();
@@ -2148,12 +2247,78 @@ export class HaloCoreCanvas {
       ctx.beginPath();
       ctx.rect(0, heroTop, w, heroBottom - heroTop);
       ctx.clip();
-      this.applyCameraTransform(ctx, 0.65);
+      this.applyCameraTransform(ctx, 1.0);
       this.drawHoveredNodeTooltip(ctx, w, heroTop, heroBottom, palette);
       ctx.restore();
     } else {
       this.floatingCardHits = [];
     }
+
+    if (this.opts.cameraDrift && !this.opts.dimmed) {
+      this.drawDirectorCameraBadge(ctx, heroTop, palette, currentShot);
+    }
+  }
+
+  private drawDirectorCameraBadge(
+    ctx: CanvasRenderingContext2D,
+    heroTop: number,
+    palette: PresetPalette,
+    shot: DirectorShot | 'MANUAL',
+  ): void {
+    const shotLabel =
+      shot === 'RING_HERO'
+        ? 'RING HERO'
+        : shot === 'ORCH_CORE'
+        ? 'ORCH CORE'
+        : shot === 'JET_CARDS'
+        ? 'JET CARDS'
+        : shot === 'MANUAL'
+        ? 'MANUAL'
+        : 'WIDE';
+    const zoomStr = `${this.camScale.toFixed(2)}×`;
+    const syncLabel = this.lastAudio.live ? '♫ SYNC' : 'PULSE';
+
+    ctx.save();
+    ctx.font = '600 9.5px "JetBrains Mono", monospace';
+    const textLeft = `CAM · ${shotLabel} · ${zoomStr}`;
+    const textLeftW = ctx.measureText(textLeft).width;
+    const textRightW = ctx.measureText(syncLabel).width;
+    const eqW = 5 * 4 + 4 * 2;
+    const padX = 10;
+    const w = padX * 2 + textLeftW + 10 + eqW + 8 + textRightW;
+    const h = 22;
+    const x = 14;
+    const y = heroTop + 10;
+
+    ctx.fillStyle = 'rgba(6, 7, 11, 0.72)';
+    ctx.strokeStyle = `rgba(${palette.primaryRgb}, 0.34)`;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = `rgba(${palette.primaryRgb}, 0.92)`;
+    ctx.textBaseline = 'middle';
+    ctx.fillText(textLeft, x + padX, y + h * 0.5 + 0.5);
+
+    const eqX = x + padX + textLeftW + 10;
+    const bands = this.lastAudio.bands;
+    for (let i = 0; i < bands.length; i += 1) {
+      const level = Math.max(0.18, Math.min(1, bands[i]));
+      const bh = Math.round(3 + level * 9);
+      const bx = eqX + i * 6;
+      const by = y + (h - bh) * 0.5;
+      ctx.fillStyle =
+        i >= 3
+          ? `rgba(${palette.secondaryRgb}, ${0.55 + level * 0.45})`
+          : `rgba(${palette.primaryRgb}, ${0.55 + level * 0.45})`;
+      ctx.fillRect(bx, by, 3, bh);
+    }
+
+    ctx.fillStyle = 'rgba(215, 224, 238, 0.78)';
+    ctx.fillText(syncLabel, eqX + eqW + 8, y + h * 0.5 + 0.5);
+    ctx.restore();
   }
 
   private drawInnerCavityAndTaskNodes(
@@ -2174,8 +2339,8 @@ export class HaloCoreCanvas {
     ctx.save();
     ctx.beginPath();
     ctx.arc(cx, cy, innerR - 4, -Math.PI * 0.52, Math.PI * 0.52);
-    ctx.lineTo(-140, heroBottom + 60);
-    ctx.lineTo(-140, heroTop - 60);
+    ctx.lineTo(-640, heroBottom + 440);
+    ctx.lineTo(-640, heroTop - 440);
     ctx.closePath();
     ctx.clip();
 
@@ -2193,8 +2358,8 @@ export class HaloCoreCanvas {
     ctx.fillStyle = innerEdgeBg;
     ctx.beginPath();
     ctx.arc(cx, cy, innerR, -Math.PI * 0.52, Math.PI * 0.52);
-    ctx.lineTo(-140, heroBottom + 60);
-    ctx.lineTo(-140, heroTop - 60);
+    ctx.lineTo(-640, heroBottom + 440);
+    ctx.lineTo(-640, heroTop - 440);
     ctx.closePath();
     ctx.fill();
 
@@ -2566,9 +2731,9 @@ export class HaloCoreCanvas {
         fx += tx * tangForce + Math.sin(this.simTime * 1.4 + body.phase) * 26;
         fy += ty * tangForce + Math.cos(this.simTime * 1.15 + body.phase * 1.3) * 22;
 
-        // Cursor water-stirring inside the inner cavity (mapped into 0.65x camera space)
+        // Cursor water-stirring inside the inner cavity (mapped into unified 1.0x camera space)
         if (this.pointerActive && this.hoveredNodeKey !== nd.key) {
-          const innerPtr = this.screenToWorld(this.pointerPxX, this.pointerPxY, 0.65);
+          const innerPtr = this.screenToWorld(this.pointerPxX, this.pointerPxY, 1.0);
           if (innerPtr.x < cx + innerR) {
             const mdx = body.x - innerPtr.x;
             const mdy = body.y - innerPtr.y;

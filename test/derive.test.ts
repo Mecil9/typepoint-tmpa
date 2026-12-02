@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import {
   deriveFeatureMatrix,
   deriveFreshness,
+  deriveLiveTokenUsage,
   derivePaneHealth,
   derivePipeline,
   snapshotAt,
 } from '../src/core/derive.js';
-import type { Event, ProjectState } from '../src/types.js';
+import type { Event, ProjectState, Task, TokenUsageReport } from '../src/types.js';
 
 const baseState: ProjectState = {
   project: {
@@ -165,5 +166,134 @@ describe('derive pure functions', () => {
     assert.equal(snap.tasks.length, 1);
     assert.equal(snap.tasks[0].step, 'working');
     assert.equal(snap.paneStatuses.fe, 'working');
+  });
+
+  it('derives working status from active MCP/review tasks and synthesizes live token usage', () => {
+    const teamWithMcpAndReviewer = {
+      orchestrator: {
+        name: 'lead',
+        role: 'Orchestrator',
+        kind: 'gemini' as const,
+        runtime: 'mcp' as const,
+        model: null,
+        permission: 'default' as const,
+        review: false,
+        pane: null,
+        session: null,
+        createdBy: 'user' as const,
+      },
+      agents: [
+        {
+          name: 'msg-svc',
+          role: 'Messaging',
+          kind: 'gemini' as const,
+          runtime: 'mcp' as const,
+          model: null,
+          permission: 'default' as const,
+          review: false,
+          pane: null,
+          session: null,
+          createdBy: 'tmpa' as const,
+        },
+        {
+          name: 'fw-bsp',
+          role: 'Firmware',
+          kind: 'codex' as const,
+          runtime: 'headless' as const,
+          model: null,
+          permission: 'auto' as const,
+          review: false,
+          pane: 'hl-1',
+          session: null,
+          createdBy: 'tmpa' as const,
+          estimatedTokens: 159035,
+        },
+        {
+          name: 'rv',
+          role: 'Reviewer',
+          kind: 'pi' as const,
+          runtime: 'headless' as const,
+          model: null,
+          permission: 'auto' as const,
+          review: true,
+          pane: 'hl-5',
+          session: null,
+          createdBy: 'tmpa' as const,
+          estimatedTokens: 149,
+        },
+      ],
+    };
+
+    const tasks: Task[] = [
+      {
+        id: 5,
+        title: '[fw-bsp] M1 Demo',
+        agent: 'fw-bsp',
+        step: 'in_review' as const,
+        since: 300,
+        planItemId: null,
+        milestoneId: 'm1',
+        priority: 'P0' as const,
+        acceptanceCriteria: null,
+        externalId: null,
+        history: [
+          { ts: 100, step: 'queued', by: null },
+          { ts: 120, step: 'dispatched', by: 'lead' },
+          { ts: 130, step: 'working', by: 'fw-bsp' },
+          { ts: 250, step: 'delivered', by: 'fw-bsp' },
+          { ts: 300, step: 'in_review', by: 'rv' },
+        ],
+      },
+      {
+        id: 9,
+        title: '[msg-svc] Alert Service',
+        agent: 'msg-svc',
+        step: 'working' as const,
+        since: 310,
+        planItemId: null,
+        milestoneId: 'm1',
+        priority: 'P0' as const,
+        acceptanceCriteria: null,
+        externalId: null,
+        history: [
+          { ts: 200, step: 'queued', by: null },
+          { ts: 220, step: 'dispatched', by: 'lead' },
+          { ts: 310, step: 'working', by: 'msg-svc' },
+        ],
+      },
+    ];
+
+    const snaps = [
+      { name: 'lead', paneId: null, runtime: 'mcp' as const, kind: 'gemini' as const, status: 'idle' as const, interrupted: null, since: 300, lastHeartbeatAt: 320 },
+      { name: 'msg-svc', paneId: null, runtime: 'mcp' as const, kind: 'gemini' as const, status: 'idle' as const, interrupted: null, since: 300, lastHeartbeatAt: 320 },
+      { name: 'fw-bsp', paneId: 'hl-1', runtime: 'headless' as const, kind: 'codex' as const, status: 'idle' as const, interrupted: null, since: 300, lastHeartbeatAt: 320 },
+      { name: 'rv', paneId: 'hl-5', runtime: 'headless' as const, kind: 'pi' as const, status: 'idle' as const, interrupted: null, since: 300, lastHeartbeatAt: 320 },
+    ];
+
+    const health = derivePaneHealth(teamWithMcpAndReviewer, tasks, [], snaps, 330);
+    // MCP worker executing Task #9 is reported as working even when its snapshot is idle
+    assert.equal(health.find((h) => h.name === 'msg-svc')?.status, 'working');
+    assert.equal(health.find((h) => h.name === 'msg-svc')?.currentTaskId, 9);
+    // Reviewer actively reviewing #5 is working with Task #5; developer who already delivered #5 is idle
+    assert.equal(health.find((h) => h.name === 'rv')?.status, 'working');
+    assert.equal(health.find((h) => h.name === 'rv')?.currentTaskId, 5);
+    assert.equal(health.find((h) => h.name === 'fw-bsp')?.status, 'idle');
+    assert.equal(health.find((h) => h.name === 'fw-bsp')?.currentTaskId, null);
+
+    // deriveLiveTokenUsage synthesizes from team.agents[].estimatedTokens when stored === null
+    const liveTok = deriveLiveTokenUsage(null, teamWithMcpAndReviewer, [], []);
+    assert.ok(liveTok);
+    assert.equal(liveTok.total.input + liveTok.total.output, 159035 + 149);
+    assert.equal(liveTok.byAgent[0].name, 'fw-bsp');
+    assert.equal(liveTok.byTool.find((b) => b.name === 'codex')?.inferred, 159035);
+
+    // Returns stored report verbatim when stored already has non-zero totals
+    const storedReport: TokenUsageReport = {
+      generatedAt: 500,
+      total: { name: 'total', sessions: 3, input: 1000, cacheRead: 200, cacheWrite: 0, output: 300 },
+      byTool: [],
+      byAgent: [],
+    };
+    assert.equal(deriveLiveTokenUsage(storedReport, teamWithMcpAndReviewer, [], []), storedReport);
   });
 });

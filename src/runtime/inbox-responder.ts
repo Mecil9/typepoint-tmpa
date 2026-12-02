@@ -5,6 +5,7 @@ import type { AgentKind, ChatMessage, OrchestratorInboxItem, TeamState } from '.
 import {
   buildHeadlessInvocation,
   detectInteractiveBlock,
+  estimateTokensFromText,
   resolveAgentBinaryPath,
   withStandardUserPath,
 } from './agents.js';
@@ -274,6 +275,16 @@ export function launchHeadlessInboxResponder(
           repliedBy: targetController,
           postToChat: true,
         });
+        const deltaTokens = estimateTokensFromText(prompt) + estimateTokensFromText(replyText);
+        if (deltaTokens > 0) {
+          const currentTeam = repo.getTeam();
+          const orchMember = currentTeam.orchestrator;
+          if (orchMember) {
+            repo.updateTeamMemberRuntimeMeta(orchMember.name, {
+              estimatedTokens: (orchMember.estimatedTokens ?? 0) + deltaTokens,
+            });
+          }
+        }
         onReplied?.(res);
       }
     } catch {

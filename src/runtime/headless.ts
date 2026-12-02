@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { HubRepository } from '../db/repository.js';
-import type { AgentKind, AgentStatus, PaneSnapshot, Task } from '../types.js';
+import type { AgentKind, AgentStatus, PaneSnapshot, Task, TeamState } from '../types.js';
 import { RuntimeError, type RuntimeAdapter, type RuntimePane } from './adapter.js';
 import {
   buildHeadlessInvocation,
@@ -132,6 +132,48 @@ export class HeadlessAdapter implements RuntimeAdapter {
     const slot = this.resolveSlot(target);
     if (!slot) return null;
     return this.toSnapshot(slot);
+  }
+
+  hydrateFromTeam(team: TeamState, root: string, env: NodeJS.ProcessEnv = process.env): void {
+    const members = [...(team.orchestrator ? [team.orchestrator] : []), ...team.agents];
+    const now = Math.round((Date.now() / 1000) * 10) / 10;
+    for (const member of members) {
+      if (member.runtime !== 'headless' || !member.pane) continue;
+      const m = /^hl-(\d+)$/.exec(member.pane);
+      if (m) {
+        const seqNum = Number(m[1]);
+        if (Number.isFinite(seqNum) && seqNum > this.slotSeq) {
+          this.slotSeq = seqNum;
+        }
+      }
+      const existing = this.slots.get(member.pane);
+      if (existing && !existing.closed) continue;
+      const bin = resolveAgentBinaryPath(member.kind, env);
+      this.slots.set(member.pane, {
+        paneId: member.pane,
+        name: member.name,
+        kind: member.kind,
+        role: member.role,
+        review: member.review,
+        model: member.model,
+        permission: member.permission,
+        cwd: member.cwd ?? root,
+        sessionId: member.session ?? randomUUID(),
+        label: member.name,
+        status: bin ? 'idle' : 'blocked',
+        pid: null,
+        estimatedTokens: member.estimatedTokens ?? 0,
+        lastExitCode: member.lastExitCode ?? null,
+        lastError: bin ? null : `Executable not found for ${member.kind}`,
+        logs: [],
+        brief: null,
+        args: [],
+        since: now,
+        child: null,
+        closed: false,
+        interactiveBlocked: false,
+      });
+    }
   }
 
   private toSnapshot(slot: InternalSlot): HeadlessSlotSnapshot {

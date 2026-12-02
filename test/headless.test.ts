@@ -586,4 +586,69 @@ setTimeout(() => {
     assert.ok(detectInteractiveBlock('Do you trust this folder? [y/N]'));
     assert.ok(detectInteractiveBlock('Please log in to continue'));
   });
+
+  it('hydrates headless slots from persisted team roster on server restart without unknown missing panes', async () => {
+    const tmpBin = makeTempDir('tmpa-hl-hydrate-bin-');
+    writeFakeCli(tmpBin, 'codex', 'process.exit(0);');
+    writeFakeCli(tmpBin, 'pi', 'process.exit(0);');
+    const env = makeFakeBinEnv(tmpBin);
+
+    const freshAdapter = new HeadlessAdapter({ maxConcurrentWorkers: 4 });
+    freshAdapter.hydrateFromTeam(
+      {
+        orchestrator: {
+          name: 'lead',
+          role: 'Orchestrator',
+          kind: 'gemini',
+          runtime: 'mcp',
+          model: null,
+          permission: 'default',
+          review: false,
+          pane: null,
+          session: null,
+          createdBy: 'user',
+        },
+        agents: [
+          {
+            name: 'fw-bsp',
+            role: 'Firmware BSP',
+            kind: 'codex',
+            runtime: 'headless',
+            model: null,
+            permission: 'auto',
+            review: false,
+            pane: 'hl-1',
+            session: null,
+            createdBy: 'tmpa',
+            estimatedTokens: 159035,
+          },
+          {
+            name: 'rv',
+            role: 'Reviewer',
+            kind: 'pi',
+            runtime: 'headless',
+            model: null,
+            permission: 'auto',
+            review: true,
+            pane: 'hl-5',
+            session: null,
+            createdBy: 'tmpa',
+            estimatedTokens: 149,
+          },
+        ],
+      },
+      tmpBin,
+      env,
+    );
+
+    const panes = await freshAdapter.listPanes();
+    assert.equal(panes.length, 2);
+    assert.equal(panes.find((p) => p.paneId === 'hl-1')?.status, 'idle');
+    assert.equal(panes.find((p) => p.paneId === 'hl-5')?.status, 'idle');
+    assert.equal(freshAdapter.getSlot('hl-1')?.estimatedTokens, 159035);
+
+    // Subsequent splitPane advances past hl-5 instead of colliding with hl-1
+    const nextPane = await freshAdapter.splitPane('', 'right', tmpBin);
+    assert.equal(nextPane, 'hl-6');
+  });
 });
