@@ -1,6 +1,6 @@
 # TypePoint Multi-Agents (`tmpa`)
 
-> **Mission Control for Multi-Agent Software Delivery (`v0.1.0`)** — Zero-CLI onboarding from any AI agent chat (Antigravity, Claude Code, Codex, Cursor, WorkBuddy) with `tmpa doctor`, auto-triggered `grill-me` requirements discovery, bidirectional `docs/PROJECT-PLAN.md ↔ .tmpa/hub.db` sync + Task DAG, cross-platform `headless` CLI orchestration, deterministic `@deputy` watcher + structured Mailbox, bidirectional 60fps Obsidian Web HUD, and per-task Git Worktree isolation with safe `--no-ff` local merge.
+> **Mission Control for Multi-Agent Software Delivery (`v0.1.1`)** — Zero-CLI onboarding from any AI agent chat (Antigravity, Claude Code, Codex, Cursor, WorkBuddy) with `tmpa doctor`, auto-triggered `grill-me` requirements discovery, bidirectional `docs/PROJECT-PLAN.md ↔ .tmpa/hub.db` sync + Task DAG, cross-platform `headless` CLI orchestration, deterministic `@deputy` watcher + structured Mailbox, bidirectional 60fps Obsidian Web HUD, and per-task Git Worktree isolation with safe `--no-ff` local merge.
 
 [中文文档](README.zh.md) · Apache-2.0 License · **Zero Runtime Dependencies** (`dependencies: {}`) · Node `>= 22.13.0`
 
@@ -14,7 +14,7 @@
 Please set up and launch TypePoint Multi-Agents (github:Mecil9/typepoint-tmpa) for the current workspace:
 1. Run `npx -y github:Mecil9/typepoint-tmpa doctor --json` first (ask me before `--fix-empty-git` if no Git HEAD exists; missing tmux/herdr is fine and defaults to `headless`).
 2. Run `npx -y github:Mecil9/typepoint-tmpa install --lang en --mcp` to configure MCP plus managed `tmpa` and built-in auto-triggered `grill-me` skills.
-3. Initialize `.tmpa/hub.db` (`--runtime headless --max-workers 3`), start the Web dashboard in the background (`up --port 8770`), and share the URL.
+3. Initialize `.tmpa/hub.db` (`--runtime headless --max-workers 3`), start the Web dashboard in the background (`up`, automatically picks a non-colliding random 5-digit port across projects), and share the URL.
 4. Immediately start the built-in `grill-me` interview (one question at a time with recommended options) to align goals, milestones, task dependencies, and team roles into `docs/` before dispatching workers.
 ```
 
@@ -64,7 +64,7 @@ npx -y github:Mecil9/typepoint-tmpa demo
 
 ---
 
-## Key Capabilities (`v0.1.0`)
+## Key Capabilities (`v0.1.1`)
 
 1. **Agent-First Zero-Config & `tmpa doctor`**: Detects Node `>= 22.13`, Git worktree readiness, installed CLIs, and multiplexers automatically; falls back cleanly to zero-dependency `headless` execution when `herdr`/`tmux` are absent.
 2. **Built-in Auto-Triggered `grill-me` Gate & Bidirectional Sync**: Automatically intercepts new requirements and scope changes into structured discovery (`--skip-grill` escape hatch available) and syncs bidirectionally between `docs/PROJECT-PLAN.md` (`docs/ARCHITECTURE.md`) and `.tmpa/hub.db` without touching user prose or active task state.
@@ -83,7 +83,7 @@ npx -y github:Mecil9/typepoint-tmpa demo
 ### Install & Register Desktop Plugins from GitHub
 
 ```sh
-npm install -g github:Mecil9/typepoint-tmpa#v0.1.0
+npm install -g github:Mecil9/typepoint-tmpa#v0.1.1
 tmpa install --mcp
 ```
 

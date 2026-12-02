@@ -1,11 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HubRepository } from '../src/db/repository.js';
 import { startDemoSimulator } from '../src/demo/simulator.js';
-import { startTmpaServer } from '../src/server/http.js';
+import { RANDOM_PORT_MAX, RANDOM_PORT_MIN, startTmpaServer } from '../src/server/http.js';
 
 describe('HTTP + SSE server & demo simulator', () => {
   it('enforces Host/Origin/Token security, broadcasts SSE events, and handles verify & upload', async () => {
@@ -135,6 +135,57 @@ describe('HTTP + SSE server & demo simulator', () => {
       assert.ok(data.verifyQueue.length >= 2);
     } finally {
       await demo.stop();
+    }
+  });
+
+  it('allocates distinct random 5-digit ports for multiple projects and falls back on collision', async () => {
+    const dirA = mkdtempSync(join(tmpdir(), 'tmpa-multi-a-'));
+    const dirB = mkdtempSync(join(tmpdir(), 'tmpa-multi-b-'));
+    const dirC = mkdtempSync(join(tmpdir(), 'tmpa-multi-c-'));
+    const webDir = join(dirA, 'web');
+    mkdirSync(webDir, { recursive: true });
+    writeFileSync(join(webDir, 'index.html'), '<!doctype html><html><body>OK</body></html>', 'utf8');
+
+    HubRepository.init(dirA, { name: 'proj-a', verifyMode: 'human' }).close();
+    HubRepository.init(dirB, { name: 'proj-b', verifyMode: 'human' }).close();
+    HubRepository.init(dirC, { name: 'proj-c', verifyMode: 'human' }).close();
+
+    const srvA = await startTmpaServer(dirA, { webDir, watchdogIntervalMs: 0, deputyIntervalMs: 0 });
+    const srvB = await startTmpaServer(dirB, { webDir, watchdogIntervalMs: 0, deputyIntervalMs: 0 });
+    let srvC: Awaited<ReturnType<typeof startTmpaServer>> | null = null;
+
+    try {
+      assert.ok(srvA.port >= RANDOM_PORT_MIN && srvA.port <= RANDOM_PORT_MAX, `Expected 5-digit random port, got ${srvA.port}`);
+      assert.ok(srvB.port >= RANDOM_PORT_MIN && srvB.port <= RANDOM_PORT_MAX, `Expected 5-digit random port, got ${srvB.port}`);
+      assert.notEqual(srvA.port, srvB.port);
+
+      const healthA = (await (await fetch(`${srvA.url}/api/health`)).json()) as { ok: boolean; root: string };
+      const healthB = (await (await fetch(`${srvB.url}/api/health`)).json()) as { ok: boolean; root: string };
+      assert.equal(healthA.ok, true);
+      assert.equal(healthB.ok, true);
+      assert.equal(healthA.root, realpathSync(dirA));
+      assert.equal(healthB.root, realpathSync(dirB));
+
+      // Collision without strictPort automatically falls back to another random 5-digit port.
+      srvC = await startTmpaServer(dirC, { port: srvA.port, webDir, watchdogIntervalMs: 0, deputyIntervalMs: 0 });
+      assert.notEqual(srvC.port, srvA.port);
+      assert.notEqual(srvC.port, srvB.port);
+      assert.ok(srvC.port >= RANDOM_PORT_MIN && srvC.port <= RANDOM_PORT_MAX, `Expected fallback 5-digit port, got ${srvC.port}`);
+
+      // Collision with strictPort rejects with EADDRINUSE.
+      await assert.rejects(
+        () => startTmpaServer(dirC, { port: srvA.port, strictPort: true, webDir, watchdogIntervalMs: 0, deputyIntervalMs: 0 }),
+        (err: NodeJS.ErrnoException) => err.code === 'EADDRINUSE',
+      );
+    } finally {
+      await Promise.all([
+        srvA.close(),
+        srvB.close(),
+        srvC ? srvC.close() : Promise.resolve(),
+      ]);
+      rmSync(dirA, { recursive: true, force: true });
+      rmSync(dirB, { recursive: true, force: true });
+      rmSync(dirC, { recursive: true, force: true });
     }
   });
 });

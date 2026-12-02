@@ -1,6 +1,6 @@
 # TypePoint Multi-Agents (`tmpa`)
 
-> **面向真实软件交付的多智能体指挥中枢（`v0.1.0`）** —— 在你常用的桌面端或 CLI 对话框（Antigravity、Claude Code、Codex、Cursor、WorkBuddy）直接担任总控：内置零终端体检（`doctor`）与自动触发的 `grill-me` 需求/变更对齐、`docs/PROJECT-PLAN.md ↔ .tmpa/hub.db` 双向增量同步 + Task DAG 依赖编排、跨平台 `headless` 无头直驱各家模型 CLI、后台 `@deputy` 零 Token 巡检 + 结构化 Mailbox、双向 Web 指挥大屏，以及每任务独立 Git Worktree 隔离开发与 `Pass` 安全 `--no-ff` 本地合入。
+> **面向真实软件交付的多智能体指挥中枢（`v0.1.1`）** —— 在你常用的桌面端或 CLI 对话框（Antigravity、Claude Code、Codex、Cursor、WorkBuddy）直接担任总控：内置零终端体检（`doctor`）与自动触发的 `grill-me` 需求/变更对齐、`docs/PROJECT-PLAN.md ↔ .tmpa/hub.db` 双向增量同步 + Task DAG 依赖编排、跨平台 `headless` 无头直驱各家模型 CLI、后台 `@deputy` 零 Token 巡检 + 结构化 Mailbox、双向 Web 指挥大屏，以及每任务独立 Git Worktree 隔离开发与 `Pass` 安全 `--no-ff` 本地合入。
 
 [English](README.md) · Apache-2.0 开源协议 · **零运行时依赖**（`dependencies: {}`） · Node `>= 22.13.0`
 
@@ -14,7 +14,7 @@
 请帮我在当前项目接入并启动 TypePoint Multi-Agents（github:Mecil9/typepoint-tmpa），全程由你执行：
 1. 先跑 `npx -y github:Mecil9/typepoint-tmpa doctor --json --lang zh` 检查环境（无仓库或缺初始提交先问我再 `--fix-empty-git`，无 tmux/herdr 默认走 `headless`）；
 2. 运行 `npx -y github:Mecil9/typepoint-tmpa install --lang zh --mcp` 安装 `tmpa` 总控技能、内置 `grill-me` 技能与 MCP 配置；
-3. 初始化项目（`--lang zh --runtime headless --max-workers 3`）并在后台拉起 Web 指挥大屏（`up --port 8770`），把地址贴给我；
+3. 初始化项目（`--lang zh --runtime headless --max-workers 3`）并在后台拉起 Web 指挥大屏（`up`，默认自动分配随机 5 位空闲端口，多项目互不冲突），把地址贴给我；
 4. 立即自动进入内置 `grill-me` 需求访谈（每次只问 1 题并给推荐选项），梳理目标、里程碑、任务依赖与团队分工并同步写入 `docs/` 后开工。
 ```
 
@@ -64,7 +64,7 @@ npx -y github:Mecil9/typepoint-tmpa demo
 
 ---
 
-## 核心特性（v0.1.0 P0 完整能力）
+## 核心特性（v0.1.1 P0 + 多项目端口隔离）
 
 1. **Agent-First 零手工配置与 `tmpa doctor`**：用户无需手写 JSON/YAML。通过 `doctor` 自动识别 Node `>= 22.13`、Git HEAD 与本机已装模型 CLI；缺失 `herdr`/`tmux` 时自动降级至零依赖 `headless` 直驱，并支持 WorkBuddy、Antigravity、Claude Code、Codex 等跨宿主一键接入。
 2. **内置自动触发 `grill-me` 需求/变更闸门**：识别到新需求或范围变更意图时自动启动逐题依赖追问（带 `--skip-grill` 逃生阀），并与 `docs/PROJECT-PLAN.md`、`docs/ARCHITECTURE.md` 及 `.tmpa/hub.db` 双向增量同步（保留非托管段落与在制任务进度）。
@@ -83,7 +83,7 @@ npx -y github:Mecil9/typepoint-tmpa demo
 ### 从 GitHub 安装与一键接入桌面总控
 
 ```sh
-npm install -g github:Mecil9/typepoint-tmpa#v0.1.0
+npm install -g github:Mecil9/typepoint-tmpa#v0.1.1
 tmpa install --lang zh --mcp
 ```
 

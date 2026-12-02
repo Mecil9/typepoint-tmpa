@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -40,8 +40,12 @@ class HttpError extends Error {
   }
 }
 
+export const RANDOM_PORT_MIN = 18000;
+export const RANDOM_PORT_MAX = 58999;
+
 export interface CreateServerOptions {
   port?: number;
+  strictPort?: boolean;
   token?: string;
   webDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -50,6 +54,58 @@ export interface CreateServerOptions {
   watchdogIntervalMs?: number;
   deputyIntervalMs?: number;
   deputyTriageHook?: SemanticTriageHook | null;
+}
+
+function listenOnPort(server: Server, port: number, host = '127.0.0.1'): Promise<number> {
+  return new Promise<number>((resolvePort, rejectPort) => {
+    const onError = (err: Error) => {
+      server.removeListener('listening', onListening);
+      rejectPort(err);
+    };
+    const onListening = () => {
+      server.removeListener('error', onError);
+      resolvePort((server.address() as AddressInfo).port);
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, host);
+  });
+}
+
+async function bindServerPort(server: Server, requestedPort: number | undefined, strictPort: boolean): Promise<number> {
+  if (requestedPort === 0) {
+    return listenOnPort(server, 0);
+  }
+  if (requestedPort !== undefined && Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort <= 65535) {
+    try {
+      return await listenOnPort(server, requestedPort);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (strictPort || (code !== 'EADDRINUSE' && code !== 'EACCES')) {
+        throw error;
+      }
+    }
+  }
+
+  const tried = new Set<number>();
+  if (requestedPort !== undefined) tried.add(requestedPort);
+  for (let i = 0; i < 32; i += 1) {
+    let candidate = randomInt(RANDOM_PORT_MIN, RANDOM_PORT_MAX + 1);
+    while (tried.has(candidate)) {
+      candidate = randomInt(RANDOM_PORT_MIN, RANDOM_PORT_MAX + 1);
+    }
+    tried.add(candidate);
+    try {
+      return await listenOnPort(server, candidate);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'EADDRINUSE' && code !== 'EACCES') {
+        throw error;
+      }
+    }
+  }
+
+  return listenOnPort(server, 0);
 }
 
 export interface TmpaServerHandle {
@@ -233,12 +289,19 @@ export async function startTmpaServer(
   root: string,
   options: CreateServerOptions = {},
 ): Promise<TmpaServerHandle> {
+  const canonicalRoot = (() => {
+    try {
+      return realpathSync(root);
+    } catch {
+      return resolve(root);
+    }
+  })();
   const repo = HubRepository.open(root);
   const token = options.token || randomBytes(24).toString('hex');
   const webDir = options.webDir ?? defaultWebDir();
   const env = options.env ?? process.env;
   const demoMode = Boolean(options.demoMode);
-  const requestedPort = options.port ?? 0;
+  const requestedPort = options.port;
 
   const sseClients = new Set<ServerResponse>();
   let lastDbPollAt: number | null = Date.now() / 1000;
@@ -312,7 +375,7 @@ export async function startTmpaServer(
   server.headersTimeout = 5000;
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const actualPort = (server.address() as AddressInfo | null)?.port ?? requestedPort;
+    const actualPort = (server.address() as AddressInfo | null)?.port ?? (requestedPort ?? 0);
     const host = req.headers.host;
     const hostHeaders = req.rawHeaders.filter(
       (_v, idx) => idx % 2 === 0 && req.rawHeaders[idx].toLowerCase() === 'host',
@@ -348,6 +411,7 @@ export async function startTmpaServer(
         ok: true,
         now: nowSec,
         pid: process.pid,
+        root: canonicalRoot,
         demo: demoMode,
         freshness: deriveFreshness(sources, nowSec),
       });
@@ -851,15 +915,13 @@ export async function startTmpaServer(
     serveStaticFile(webDir, path, req, res);
   }
 
-  await new Promise<void>((resolveListen, rejectListen) => {
-    server.once('error', rejectListen);
-    server.listen(requestedPort, '127.0.0.1', () => {
-      server.removeListener('error', rejectListen);
-      resolveListen();
-    });
-  });
-
-  const actualPort = (server.address() as AddressInfo).port;
+  let actualPort: number;
+  try {
+    actualPort = await bindServerPort(server, requestedPort, Boolean(options.strictPort));
+  } catch (error) {
+    repo.close();
+    throw error;
+  }
   const url = `http://127.0.0.1:${actualPort}`;
 
   if (!demoMode) {

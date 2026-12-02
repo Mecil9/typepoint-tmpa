@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { derivePipeline } from './core/derive.js';
@@ -83,10 +83,35 @@ function readServerMeta(root: string): ServerState | null {
   }
 }
 
-async function isServerHealthy(port: number): Promise<boolean> {
+function canonicalRootPath(root: string): string {
+  try {
+    return realpathSync(root);
+  } catch {
+    return resolve(root);
+  }
+}
+
+function parsePortFlag(raw: string | boolean | undefined): number | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'auto') return undefined;
+  const parsed = Number(trimmed);
+  if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535) {
+    return parsed;
+  }
+  return undefined;
+}
+
+async function isServerHealthy(port: number, expectedRoot?: string): Promise<boolean> {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(1500) });
-    return res.ok;
+    if (!res.ok) return false;
+    const data = (await res.json()) as { ok?: unknown; root?: unknown };
+    if (data?.ok !== true) return false;
+    if (expectedRoot && typeof data.root === 'string' && data.root.trim()) {
+      return canonicalRootPath(data.root) === canonicalRootPath(expectedRoot);
+    }
+    return true;
   } catch {
     return false;
   }
@@ -97,8 +122,8 @@ function printHelp(): void {
 
 Usage:
   tmpa init [--name NAME] [--lang en|zh] [--verify human|none] [--runtime headless|mcp|herdr|tmux|orca] [--max-workers N] [--goal TEXT]
-  tmpa up [--port 8770]            Start or reuse background mission-control server
-  tmpa serve [--port 8770]         Run mission-control server in foreground
+  tmpa up [--port AUTO|PORT] [--strict-port]     Start or reuse background mission-control server (default: random 5-digit port)
+  tmpa serve [--port AUTO|PORT] [--strict-port]  Run mission-control server in foreground (default: random 5-digit port)
   tmpa down                        Stop verified background server
   tmpa url                         Print active mission-control URL
   tmpa status [--json]             Show project, pipeline, pane health, and verify queue
@@ -187,8 +212,12 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
 
     case 'serve': {
       const root = requireRoot(cwd);
-      const port = typeof flags.port === 'string' ? Number(flags.port) : 8770;
-      const handle = await startTmpaServer(root, { port, env });
+      const port = parsePortFlag(flags.port);
+      const handle = await startTmpaServer(root, {
+        port,
+        strictPort: Boolean(flags['strict-port']),
+        env,
+      });
       writeFileSync(
         serverMetaPath(root),
         JSON.stringify({ pid: process.pid, port: handle.port, token: handle.token, startedAt: new Date().toISOString() }, null, 2),
@@ -213,24 +242,38 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
     case 'up': {
       const root = requireRoot(cwd);
       const existing = readServerMeta(root);
-      if (existing && (await isServerHealthy(existing.port))) {
+      if (existing && (await isServerHealthy(existing.port, root))) {
         const url = `http://127.0.0.1:${existing.port}`;
         process.stdout.write(asJson ? JSON.stringify({ url, reused: true, pid: existing.pid }) + '\n' : `${url}\n`);
         return 0;
       }
+      if (existing) {
+        try {
+          unlinkSync(serverMetaPath(root));
+        } catch {
+          // ignore stale server metadata cleanup errors
+        }
+      }
       const { spawn } = await import('node:child_process');
-      const port = typeof flags.port === 'string' ? flags.port : '8770';
-      const child = spawn(process.execPath, [process.argv[1], 'serve', '--port', port], {
+      const parsedPort = parsePortFlag(flags.port);
+      const spawnArgs = [process.argv[1], 'serve'];
+      if (parsedPort !== undefined) {
+        spawnArgs.push('--port', String(parsedPort));
+      }
+      if (flags['strict-port']) {
+        spawnArgs.push('--strict-port');
+      }
+      const child = spawn(process.execPath, spawnArgs, {
         cwd: root,
         env,
         detached: true,
         stdio: 'ignore',
       });
       child.unref();
-      for (let i = 0; i < 30; i += 1) {
+      for (let i = 0; i < 50; i += 1) {
         await new Promise((r) => setTimeout(r, 100));
         const meta = readServerMeta(root);
-        if (meta && (await isServerHealthy(meta.port))) {
+        if (meta && (await isServerHealthy(meta.port, root))) {
           const url = `http://127.0.0.1:${meta.port}`;
           process.stdout.write(asJson ? JSON.stringify({ url, reused: false, pid: meta.pid }) + '\n' : `${url}\n`);
           return 0;
@@ -243,7 +286,7 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
     case 'url': {
       const root = requireRoot(cwd);
       const meta = readServerMeta(root);
-      if (!meta || !(await isServerHealthy(meta.port))) {
+      if (!meta || !(await isServerHealthy(meta.port, root))) {
         process.stderr.write('Service is not running. Start with `tmpa up`.\n');
         return 1;
       }
@@ -258,7 +301,7 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
         process.stdout.write('No active server metadata found.\n');
         return 0;
       }
-      if (await isServerHealthy(meta.port)) {
+      if (await isServerHealthy(meta.port, root)) {
         try {
           process.kill(meta.pid, 'SIGTERM');
         } catch {
