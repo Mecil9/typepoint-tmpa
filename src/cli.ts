@@ -29,7 +29,7 @@ import {
   verifyAndMergeTask,
 } from './runtime/orchestrator.js';
 import { startTmpaServer } from './server/http.js';
-import type { EventKind, Language, Priority, RuntimeKind, ServerState, TeamState, VerifyMode } from './types.js';
+import type { EventKind, IssueRecord, KbDocRecord, Language, Priority, RuntimeKind, ServerState, TeamState, VerifyMode } from './types.js';
 
 function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
   const positional: string[] = [];
@@ -145,6 +145,10 @@ Usage:
   tmpa dispatch <agent> <taskId> <message>
   tmpa event <kind> <text> [--task N] [--who NAME] [--file PATH]
   tmpa verify list | tmpa verify <id> <pass|reject|skip> [--note TEXT]
+  tmpa issue list [--open|--closed] [--json]
+  tmpa issue add <title> [--severity blocker|high|medium|low] [--group NAME] [--owner AGENT] [--milestone ID] [--task N] [--root-cause TEXT] [--json]
+  tmpa issue resolve <id> --root-cause TEXT --resolution TEXT --effect TEXT [--refs a,b] [--tags t1,t2] [--no-kb] [--json]
+  tmpa kb list [--kind KIND] [--query TEXT] [--json]
   tmpa import <path|github> [--type bundle|md|legacy|github] [--dry-run]
   tmpa export md [--out-dir DIR]
 `);
@@ -636,6 +640,111 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
         writeFileSync(join(outDir, 'ROADMAP.md'), bundle.roadmapMd, 'utf8');
         writeFileSync(join(outDir, 'REPORT.md'), bundle.reportMd, 'utf8');
         process.stdout.write(`Exported ROADMAP.md and REPORT.md to ${outDir}\n`);
+      } finally {
+        repo.close();
+      }
+      return 0;
+    }
+
+    case 'issue': {
+      const sub = positional[1];
+      const root = requireRoot(cwd);
+      const repo = HubRepository.open(root);
+      try {
+        if (!sub || sub === 'list') {
+          let items = repo.listIssues();
+          if (flags.open) items = items.filter((i) => !i.closed);
+          else if (flags.closed) items = items.filter((i) => i.closed);
+          if (asJson) {
+            process.stdout.write(JSON.stringify({ items }, null, 2) + '\n');
+          } else {
+            for (const it of items) {
+              process.stdout.write(
+                `${it.id} [${it.severity}] (${it.closed ? 'closed' : it.status}) ${it.title}${it.kbDocId ? ` -> ${it.kbDocId}` : ''}\n`,
+              );
+            }
+          }
+          return 0;
+        }
+        if (sub === 'add') {
+          const title = positional.slice(2).join(' ').trim();
+          if (!title) {
+            process.stderr.write('Usage: tmpa issue add <title> [--severity ...] [--group ...] [--owner ...] [--task N]\n');
+            return 1;
+          }
+          const issue = repo.upsertIssue({
+            id: typeof flags.id === 'string' ? flags.id : undefined,
+            title,
+            severity: (typeof flags.severity === 'string' ? flags.severity : 'medium') as IssueRecord['severity'],
+            group: typeof flags.group === 'string' ? flags.group : 'General',
+            owner: typeof flags.owner === 'string' ? flags.owner : null,
+            milestone: typeof flags.milestone === 'string' ? flags.milestone : null,
+            taskId: typeof flags.task === 'string' ? Number(flags.task) : null,
+            foundAt: typeof flags['found-at'] === 'string' ? flags['found-at'] : undefined,
+            rootCause: typeof flags['root-cause'] === 'string' ? flags['root-cause'] : null,
+            refs: typeof flags.refs === 'string' ? flags.refs.split(',').map((s) => s.trim()).filter(Boolean) : [],
+          });
+          process.stdout.write(JSON.stringify(issue, null, 2) + '\n');
+          return 0;
+        }
+        if (sub === 'resolve') {
+          const id = positional[2];
+          const rootCause = typeof flags['root-cause'] === 'string' ? flags['root-cause'] : '';
+          const resolution = typeof flags.resolution === 'string' ? flags.resolution : '';
+          const effect = typeof flags.effect === 'string' ? flags.effect : '';
+          if (!id || !rootCause || !resolution || !effect) {
+            process.stderr.write(
+              'Usage: tmpa issue resolve <id> --root-cause TEXT --resolution TEXT --effect TEXT [--refs a,b] [--tags t1,t2] [--no-kb]\n',
+            );
+            return 1;
+          }
+          const res = repo.resolveIssue({
+            id,
+            rootCause,
+            resolution,
+            effect,
+            owner: typeof flags.owner === 'string' ? flags.owner : undefined,
+            refs: typeof flags.refs === 'string' ? flags.refs.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
+            tags: typeof flags.tags === 'string' ? flags.tags.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
+            promoteToKb: !flags['no-kb'],
+          });
+          process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+          return 0;
+        }
+        process.stderr.write(`Unknown issue subcommand: ${sub}\n`);
+        return 1;
+      } finally {
+        repo.close();
+      }
+    }
+
+    case 'kb': {
+      const sub = positional[1];
+      if (sub && sub !== 'list') {
+        process.stderr.write('Usage: tmpa kb list [--kind KIND] [--query TEXT] [--json]\n');
+        return 1;
+      }
+      const root = requireRoot(cwd);
+      const repo = HubRepository.open(root);
+      try {
+        let docs = repo.listKbDocs();
+        if (typeof flags.kind === 'string') {
+          const kind = flags.kind as KbDocRecord['kind'];
+          docs = docs.filter((d) => d.kind === kind);
+        }
+        if (typeof flags.query === 'string' && flags.query.trim()) {
+          const q = flags.query.trim().toLowerCase();
+          docs = docs.filter((d) =>
+            `${d.id} ${d.title} ${d.path} ${d.summary} ${d.tags.join(' ')}`.toLowerCase().includes(q),
+          );
+        }
+        if (asJson) {
+          process.stdout.write(JSON.stringify({ docs }, null, 2) + '\n');
+        } else {
+          for (const d of docs) {
+            process.stdout.write(`${d.id} [${d.kind}] ${d.title} (${d.path})\n`);
+          }
+        }
       } finally {
         repo.close();
       }

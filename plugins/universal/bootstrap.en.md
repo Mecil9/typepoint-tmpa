@@ -14,3 +14,6 @@ Please use your tools to set up and launch **TypePoint Multi-Agents (`tmpa`)** f
    - Produce and confirm **`docs/PRD.md` (PRD) + `docs/ARCHITECTURE.md` (System Architecture) + V1 Feature List (`tmpa_plan_set`)**;
    - Lay out the **Feature-to-Subagent staffing roster** (including independent reviewer + QA/testing) and apply via `tmpa_team_apply`;
    - Run `tmpa_plan_compile` (`dryRun: true` preview → `dryRun: false`) to generate ordered **Design → Dev (+ Review) → Milestone Integration Test** DAG tasks across milestones so subagents claim and execute tasks in order and cadence.
+5. **Mandatory Bug → Knowledge Base Loop**:
+   - Log every discovered bug or regression via `tmpa_issue_upsert`;
+   - On fix verification, close it via `tmpa_issue_resolve` with **rootCause, resolution, and effect**, automatically generating `docs/kb/<ISS-ID>.md` and promoting it into the **Knowledge Base** (`tmpa_kb_list`).

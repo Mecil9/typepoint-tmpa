@@ -21,6 +21,8 @@ import type {
   EventKind,
   GrillQuestionCard,
   ImportBundleV1,
+  IssueRecord,
+  KbDocRecord,
   Language,
   MailboxKind,
   MailboxStatus,
@@ -310,6 +312,98 @@ export const MCP_TOOLS: McpToolDef[] = [
       },
     },
   },
+  {
+    name: 'tmpa_issue_upsert',
+    description:
+      'Record or update a discovered bug/issue (auto-generates ISS-NNN when id omitted). If closed with rootCause + resolution + effect, auto-promotes to knowledge base.',
+    inputSchema: {
+      type: 'object',
+      required: ['title'],
+      properties: {
+        root: { type: 'string' },
+        id: { type: 'string' },
+        title: { type: 'string' },
+        severity: { type: 'string', enum: ['blocker', 'high', 'medium', 'low'] },
+        status: { type: 'string', enum: ['new', 'locating', 'fixing', 'verify', 'watching', 'todo', 'closed'] },
+        group: { type: 'string' },
+        owner: { type: 'string' },
+        milestone: { type: 'string' },
+        foundAt: { type: 'string' },
+        rootCause: { type: 'string' },
+        resolution: { type: 'string' },
+        effect: { type: 'string' },
+        taskId: { type: 'number' },
+        refs: { type: 'array', items: { type: 'string' } },
+        tags: { type: 'array', items: { type: 'string' } },
+        closed: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'tmpa_issue_resolve',
+    description:
+      'Close a fixed bug/issue with mandatory rootCause, resolution, and verification effect, automatically generating docs/kb/<ISS-ID>.md and adding a knowledge base record.',
+    inputSchema: {
+      type: 'object',
+      required: ['id', 'rootCause', 'resolution', 'effect'],
+      properties: {
+        root: { type: 'string' },
+        id: { type: 'string' },
+        rootCause: { type: 'string' },
+        resolution: { type: 'string' },
+        effect: { type: 'string' },
+        owner: { type: 'string' },
+        refs: { type: 'array', items: { type: 'string' } },
+        tags: { type: 'array', items: { type: 'string' } },
+        promoteToKb: { type: 'boolean' },
+        writeKbFile: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'tmpa_issue_list',
+    description: 'List recorded issues/bugs (filterable by closed status, severity, or group).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        root: { type: 'string' },
+        closed: { type: 'boolean' },
+        severity: { type: 'string', enum: ['blocker', 'high', 'medium', 'low'] },
+        group: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'tmpa_kb_upsert',
+    description: 'Create or update a knowledge base document entry (spec, analysis, delivery, review, rule, evidence, doc).',
+    inputSchema: {
+      type: 'object',
+      required: ['id', 'title', 'path', 'summary'],
+      properties: {
+        root: { type: 'string' },
+        id: { type: 'string' },
+        title: { type: 'string' },
+        kind: { type: 'string', enum: ['spec', 'analysis', 'delivery', 'review', 'rule', 'evidence', 'doc'] },
+        path: { type: 'string' },
+        summary: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+        refs: { type: 'array', items: { type: 'string' } },
+        citedCount: { type: 'number' },
+      },
+    },
+  },
+  {
+    name: 'tmpa_kb_list',
+    description: 'Search and list knowledge base entries (postmortems, specs, rules, and learnings) by kind or keyword.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        root: { type: 'string' },
+        kind: { type: 'string', enum: ['spec', 'analysis', 'delivery', 'review', 'rule', 'evidence', 'doc'] },
+        query: { type: 'string' },
+      },
+    },
+  },
 ];
 
 function resolveRepoRoot(args: Record<string, unknown>, defaultCwd: string): string {
@@ -343,7 +437,7 @@ export class TmpaMcpHandler {
             result: {
               protocolVersion: '2024-11-05',
               capabilities: { tools: {} },
-              serverInfo: { name: 'typepoint-tmpa', version: '0.1.4' },
+              serverInfo: { name: 'typepoint-tmpa', version: '0.1.5' },
             },
           };
         case 'ping':
@@ -732,6 +826,97 @@ export class TmpaMcpHandler {
             grillCard,
             postToChat: args.postToChat !== false,
           });
+        }
+        case 'tmpa_issue_upsert': {
+          const wantsClose = Boolean(args.closed) || args.status === 'closed';
+          const issue = repo.upsertIssue({
+            id: typeof args.id === 'string' ? args.id : undefined,
+            title: String(args.title ?? ''),
+            severity: (args.severity as IssueRecord['severity']) ?? undefined,
+            status: wantsClose ? 'new' : (args.status as IssueRecord['status']) ?? undefined,
+            group: typeof args.group === 'string' ? args.group : undefined,
+            owner: typeof args.owner === 'string' ? args.owner : undefined,
+            milestone: typeof args.milestone === 'string' ? args.milestone : undefined,
+            foundAt: typeof args.foundAt === 'string' ? args.foundAt : undefined,
+            rootCause: typeof args.rootCause === 'string' ? args.rootCause : undefined,
+            resolution: typeof args.resolution === 'string' ? args.resolution : undefined,
+            effect: typeof args.effect === 'string' ? args.effect : undefined,
+            taskId: typeof args.taskId === 'number' ? args.taskId : undefined,
+            refs: Array.isArray(args.refs) ? args.refs.map(String) : undefined,
+            closed: wantsClose ? false : undefined,
+          });
+          if (
+            wantsClose &&
+            typeof args.rootCause === 'string' &&
+            typeof args.resolution === 'string' &&
+            typeof args.effect === 'string'
+          ) {
+            return repo.resolveIssue({
+              id: issue.id,
+              rootCause: args.rootCause,
+              resolution: args.resolution,
+              effect: args.effect,
+              owner: typeof args.owner === 'string' ? args.owner : undefined,
+              refs: Array.isArray(args.refs) ? args.refs.map(String) : undefined,
+              tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+            });
+          }
+          return { issue };
+        }
+        case 'tmpa_issue_resolve': {
+          return repo.resolveIssue({
+            id: String(args.id ?? ''),
+            rootCause: String(args.rootCause ?? ''),
+            resolution: String(args.resolution ?? ''),
+            effect: String(args.effect ?? ''),
+            owner: typeof args.owner === 'string' ? args.owner : undefined,
+            refs: Array.isArray(args.refs) ? args.refs.map(String) : undefined,
+            tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+            promoteToKb: args.promoteToKb !== false,
+            writeKbFile: args.writeKbFile !== false,
+          });
+        }
+        case 'tmpa_issue_list': {
+          let items = repo.listIssues();
+          if (typeof args.closed === 'boolean') {
+            items = items.filter((i) => i.closed === args.closed);
+          }
+          if (typeof args.severity === 'string') {
+            items = items.filter((i) => i.severity === args.severity);
+          }
+          if (typeof args.group === 'string' && args.group.trim()) {
+            const g = args.group.trim().toLowerCase();
+            items = items.filter((i) => i.group.toLowerCase() === g);
+          }
+          return { items };
+        }
+        case 'tmpa_kb_upsert': {
+          const doc: KbDocRecord = {
+            id: String(args.id ?? '').trim(),
+            title: String(args.title ?? '').trim(),
+            kind: (args.kind as KbDocRecord['kind']) ?? 'doc',
+            path: String(args.path ?? '').trim(),
+            summary: String(args.summary ?? '').trim(),
+            tags: Array.isArray(args.tags) ? args.tags.map(String) : [],
+            refs: Array.isArray(args.refs) ? args.refs.map(String) : [],
+            updatedAt: Math.round(Date.now() / 1000),
+            citedCount: typeof args.citedCount === 'number' ? Math.max(0, Math.round(args.citedCount)) : 1,
+          };
+          repo.upsertKbDoc(doc);
+          return { doc };
+        }
+        case 'tmpa_kb_list': {
+          let docs = repo.listKbDocs();
+          if (typeof args.kind === 'string') {
+            docs = docs.filter((d) => d.kind === args.kind);
+          }
+          if (typeof args.query === 'string' && args.query.trim()) {
+            const q = args.query.trim().toLowerCase();
+            docs = docs.filter((d) =>
+              `${d.id} ${d.title} ${d.path} ${d.summary} ${d.tags.join(' ')}`.toLowerCase().includes(q),
+            );
+          }
+          return { docs };
         }
         default:
           throw new Error(`Unknown tool: ${name}`);

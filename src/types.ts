@@ -286,6 +286,9 @@ export interface IssueRecord {
   foundAt: string | null;
   rootCause: string | null;
   resolution: string | null;
+  effect?: string | null;
+  kbDocId?: string | null;
+  taskId?: number | null;
   refs: string[];
   closed: boolean;
 }

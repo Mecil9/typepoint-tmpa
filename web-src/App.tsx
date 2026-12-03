@@ -446,6 +446,21 @@ export function App() {
     setDossier({ kind: 'agent', agent, tasks: [], events: [] });
   };
 
+  const openTaskById = (taskId: number) => {
+    const found = displayData?.tasks.tasks.find((t) => t.id === taskId);
+    if (found) setDossier({ kind: 'task', task: found, events: [] });
+  };
+
+  const openKbDocById = (kbDocId: string) => {
+    const found = displayData?.kbDocs?.find((d) => d.id === kbDocId);
+    if (found) {
+      setDossier({ kind: 'kb', doc: found });
+    } else {
+      setTab('kb');
+      setDossier(null);
+    }
+  };
+
   const liveDossier: DossierEntity | null = useMemo(() => {
     if (!dossier) return null;
     if (!displayData) return dossier;
@@ -520,6 +535,16 @@ export function App() {
         queueIndex: idx + 1,
         queueTotal: Math.max(1, pending.length),
       };
+    }
+
+    if (dossier.kind === 'issue') {
+      const liveIssue = displayData.issues?.find((i) => i.id === dossier.issue.id) ?? dossier.issue;
+      return { kind: 'issue', issue: liveIssue };
+    }
+
+    if (dossier.kind === 'kb') {
+      const liveDoc = displayData.kbDocs?.find((d) => d.id === dossier.doc.id) ?? dossier.doc;
+      return { kind: 'kb', doc: liveDoc };
     }
 
     return dossier;
@@ -846,6 +871,8 @@ export function App() {
                   lang={lang}
                   onInspectIssue={(issue) => setDossier({ kind: 'issue', issue })}
                   onAskLead={(p) => handleAskLead(p, 'issue')}
+                  onOpenKbDoc={openKbDocById}
+                  onOpenTask={openTaskById}
                 />
               )}
 
@@ -941,6 +968,8 @@ export function App() {
               onVerifySubmit={handleVerifySubmit}
               onSelectTask={openTaskDossier}
               onSelectAgent={openAgentDossier}
+              onSelectTaskId={openTaskById}
+              onSelectKbDoc={openKbDocById}
             />
 
             {toast && <div class="toast">{toast}</div>}

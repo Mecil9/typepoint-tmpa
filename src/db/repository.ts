@@ -1,5 +1,5 @@
-import { mkdirSync } from 'node:fs';
-import { basename, dirname, resolve } from 'node:path';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { normalizeEvent } from '../core/events.js';
 import { t, type MessageKey } from '../core/i18n.js';
@@ -1488,12 +1488,32 @@ export class HubRepository {
     return out;
   }
 
+  private rowToIssue(r: Record<string, unknown>): IssueRecord {
+    return {
+      id: String(r.id),
+      title: String(r.title),
+      severity: r.severity as IssueRecord['severity'],
+      status: r.status as IssueRecord['status'],
+      group: String(r.grp),
+      owner: r.owner == null ? null : String(r.owner),
+      milestone: r.milestone == null ? null : String(r.milestone),
+      foundAt: r.found_at == null ? null : String(r.found_at),
+      rootCause: r.root_cause == null ? null : String(r.root_cause),
+      resolution: r.resolution == null ? null : String(r.resolution),
+      effect: r.effect == null ? null : String(r.effect),
+      kbDocId: r.kb_doc_id == null ? null : String(r.kb_doc_id),
+      taskId: r.task_id == null ? null : Number(r.task_id),
+      refs: parseJson<string[]>(String(r.refs_json), []),
+      closed: Number(r.closed) === 1,
+    };
+  }
+
   upsertIssues(items: IssueRecord[]): void {
     this.transaction(() => {
       this.db.exec(`DELETE FROM issues;`);
       const stmt = this.db.prepare(
-        `INSERT OR REPLACE INTO issues (id, title, severity, status, grp, owner, milestone, found_at, root_cause, resolution, refs_json, closed)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO issues (id, title, severity, status, grp, owner, milestone, found_at, root_cause, resolution, effect, kb_doc_id, task_id, refs_json, closed)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const item of items) {
         stmt.run(
@@ -1507,6 +1527,9 @@ export class HubRepository {
           item.foundAt ?? null,
           item.rootCause ?? null,
           item.resolution ?? null,
+          item.effect ?? null,
+          item.kbDocId ?? null,
+          item.taskId ?? null,
           JSON.stringify(item.refs ?? []),
           item.closed ? 1 : 0,
         );
@@ -1518,20 +1541,202 @@ export class HubRepository {
     const rows = this.db.prepare(`SELECT * FROM issues ORDER BY closed ASC, id ASC`).all() as Array<
       Record<string, unknown>
     >;
-    return rows.map((r) => ({
-      id: String(r.id),
-      title: String(r.title),
-      severity: r.severity as IssueRecord['severity'],
-      status: r.status as IssueRecord['status'],
-      group: String(r.grp),
-      owner: r.owner == null ? null : String(r.owner),
-      milestone: r.milestone == null ? null : String(r.milestone),
-      foundAt: r.found_at == null ? null : String(r.found_at),
-      rootCause: r.root_cause == null ? null : String(r.root_cause),
-      resolution: r.resolution == null ? null : String(r.resolution),
-      refs: parseJson<string[]>(String(r.refs_json), []),
-      closed: Number(r.closed) === 1,
-    }));
+    return rows.map((r) => this.rowToIssue(r));
+  }
+
+  getIssue(id: string): IssueRecord | null {
+    const r = this.db.prepare(`SELECT * FROM issues WHERE id = ?`).get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return r ? this.rowToIssue(r) : null;
+  }
+
+  nextIssueId(): string {
+    const rows = this.db.prepare(`SELECT id FROM issues`).all() as Array<{ id: string }>;
+    let maxNum = 0;
+    for (const row of rows) {
+      const m = /^ISS-(\d+)$/i.exec(String(row.id));
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n) && n > maxNum) maxNum = n;
+      }
+    }
+    return `ISS-${String(maxNum + 1).padStart(3, '0')}`;
+  }
+
+  private writeIssueRow(input: Partial<IssueRecord> & { title: string }): IssueRecord {
+    const id = input.id?.trim() || this.nextIssueId();
+    const existing = this.getIssue(id);
+    const closed = input.closed ?? (input.status === 'closed' ? true : existing?.closed ?? false);
+    const status: IssueRecord['status'] =
+      input.status ?? (closed ? 'closed' : existing?.status ?? 'new');
+    const next: IssueRecord = {
+      id,
+      title: input.title.trim() || existing?.title || id,
+      severity: input.severity ?? existing?.severity ?? 'medium',
+      status,
+      group: input.group?.trim() || existing?.group || 'General',
+      owner: input.owner !== undefined ? input.owner : existing?.owner ?? null,
+      milestone: input.milestone !== undefined ? input.milestone : existing?.milestone ?? null,
+      foundAt: input.foundAt !== undefined ? input.foundAt : existing?.foundAt ?? new Date().toISOString().slice(0, 10),
+      rootCause: input.rootCause !== undefined ? input.rootCause : existing?.rootCause ?? null,
+      resolution: input.resolution !== undefined ? input.resolution : existing?.resolution ?? null,
+      effect: input.effect !== undefined ? input.effect : existing?.effect ?? null,
+      kbDocId: input.kbDocId !== undefined ? input.kbDocId : existing?.kbDocId ?? null,
+      taskId: input.taskId !== undefined ? input.taskId : existing?.taskId ?? null,
+      refs: input.refs !== undefined ? input.refs : existing?.refs ?? [],
+      closed,
+    };
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO issues (id, title, severity, status, grp, owner, milestone, found_at, root_cause, resolution, effect, kb_doc_id, task_id, refs_json, closed)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        next.id,
+        next.title,
+        next.severity,
+        next.status,
+        next.group,
+        next.owner,
+        next.milestone,
+        next.foundAt,
+        next.rootCause,
+        next.resolution,
+        next.effect ?? null,
+        next.kbDocId ?? null,
+        next.taskId ?? null,
+        JSON.stringify(next.refs),
+        next.closed ? 1 : 0,
+      );
+    return this.getIssue(id)!;
+  }
+
+  upsertIssue(input: Partial<IssueRecord> & { title: string }): IssueRecord {
+    return this.transaction(() => {
+      this.getProject();
+      return this.writeIssueRow(input);
+    });
+  }
+
+  resolveIssue(input: {
+    id: string;
+    rootCause: string;
+    resolution: string;
+    effect: string;
+    owner?: string | null;
+    refs?: string[];
+    tags?: string[];
+    promoteToKb?: boolean;
+    writeKbFile?: boolean;
+  }): { issue: IssueRecord; kbDoc: KbDocRecord | null; kbFile: string | null } {
+    const rootCause = input.rootCause?.trim() ?? '';
+    const resolution = input.resolution?.trim() ?? '';
+    const effect = input.effect?.trim() ?? '';
+    if (!rootCause || !resolution || !effect) {
+      throw new RepositoryError(
+        'invalid_issue_resolution',
+        'Resolving an issue requires non-empty rootCause, resolution, and effect.',
+      );
+    }
+
+    return this.transaction(() => {
+      this.getProject();
+      const existing = this.getIssue(input.id.trim());
+      if (!existing) {
+        throw new RepositoryError('unknown_issue', `Unknown issue id: ${input.id}`);
+      }
+
+      const mergedRefs = Array.from(
+        new Set([...(existing.refs ?? []), ...(input.refs ?? [])].map((s) => s.trim()).filter(Boolean)),
+      );
+      const promote = input.promoteToKb !== false;
+      const kbDocId = promote ? existing.kbDocId ?? `KB-${existing.id}` : existing.kbDocId ?? null;
+      const kbRelPath = `docs/kb/${existing.id}.md`;
+      const absKbPath = join(this.root, kbRelPath);
+      const nowSec = Math.round(Date.now() / 1000);
+
+      let kbDoc: KbDocRecord | null = null;
+      let kbFile: string | null = null;
+
+      if (promote && kbDocId) {
+        if (input.writeKbFile !== false) {
+          mkdirSync(dirname(absKbPath), { recursive: true });
+          const mdLines = [
+            `# ${kbDocId}: ${existing.title}`,
+            '',
+            `- **Issue ID**: \`${existing.id}\``,
+            `- **Severity**: \`${existing.severity}\` | **Group**: \`${existing.group}\``,
+            `- **Owner**: ${input.owner ?? existing.owner ?? 'unassigned'}`,
+            ...(existing.milestone ? [`- **Milestone**: \`${existing.milestone}\``] : []),
+            ...(existing.taskId != null ? [`- **Linked Task**: \`#${existing.taskId}\``] : []),
+            ...(existing.foundAt ? [`- **Found At**: ${existing.foundAt}`] : []),
+            `- **Resolved At**: ${new Date(nowSec * 1000).toISOString()}`,
+            '',
+            '## 根本原因（Root Cause）',
+            '',
+            rootCause,
+            '',
+            '## 解决方案（Resolution）',
+            '',
+            resolution,
+            '',
+            '## 验证效果（Verification Effect）',
+            '',
+            effect,
+            ...(mergedRefs.length > 0 ? ['', '## 相关文件 / 引用（References）', '', ...mergedRefs.map((r) => `- \`${r}\``)] : []),
+            '',
+          ];
+          writeFileSync(absKbPath, mdLines.join('\n'), 'utf8');
+          kbFile = kbRelPath;
+        }
+
+        const existingKb = this.listKbDocs().find((d) => d.id === kbDocId);
+        const tags = Array.from(
+          new Set(
+            ['bug-postmortem', existing.severity, existing.group, ...(input.tags ?? []), ...(existingKb?.tags ?? [])]
+              .map((s) => s.trim())
+              .filter(Boolean),
+          ),
+        );
+        kbDoc = {
+          id: kbDocId,
+          title: `${existing.id} · ${existing.title}`,
+          kind: 'analysis',
+          path: kbRelPath,
+          summary: `[原因] ${rootCause} | [方案] ${resolution} | [效果] ${effect}`,
+          tags,
+          refs: Array.from(new Set([...(existingKb?.refs ?? []), ...mergedRefs])),
+          updatedAt: nowSec,
+          citedCount: Math.max(1, existingKb?.citedCount ?? 1),
+        };
+        this.upsertKbDoc(kbDoc);
+      }
+
+      const resolved = this.writeIssueRow({
+        ...existing,
+        owner: input.owner !== undefined ? input.owner : existing.owner,
+        rootCause,
+        resolution,
+        effect,
+        kbDocId,
+        refs: mergedRefs,
+        status: 'closed',
+        closed: true,
+      });
+
+      this.appendEventRow(
+        normalizeEvent({
+          ts: nowSec,
+          who: input.owner ?? existing.owner ?? this.getTeam().orchestrator?.name ?? 'lead',
+          kind: 'note',
+          task: existing.taskId ?? null,
+          text: `[issue:resolved] ${resolved.id}: ${resolved.title}${kbDoc ? ` -> ${kbDoc.id}` : ''}`,
+        }),
+      );
+
+      return { issue: resolved, kbDoc, kbFile };
+    });
   }
 
   updatePlanItemStatus(id: string, status: PlanItem['status']): boolean {

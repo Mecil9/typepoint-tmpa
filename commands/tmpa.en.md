@@ -32,3 +32,15 @@ Follow the 6 machine-checked `workflowGates` reported by `tmpa_status` in strict
 
 6. **Gate 6 · Incremental Scope Change Loop**
    - When features change later, run the `grill-me` impact review first, update `docs/PRD.md`, `docs/ARCHITECTURE.md`, and `tmpa_plan_set`, then re-run `tmpa_plan_compile` to idempotently generate tasks for newly added features without duplicating or resetting completed tasks.
+
+## Mandatory Issue Tracking → 3-Part Resolution → Knowledge Base Loop
+
+Whenever a bug, blocker, or architectural defect is discovered during development, review, testing, or hardware verification:
+
+1. **Log Immediately (`tmpa_issue_upsert`)**: Record title, `severity`, `group`, `foundAt`, `owner`, and linked `taskId` into the Issue tracker right away.
+2. **Resolve with Mandatory Trio & Auto-Promote to KB (`tmpa_issue_resolve`)**: Never just say "fixed". Before closing an issue, record all three fields via `tmpa_issue_resolve`:
+   - **`rootCause`**: why the bug happened;
+   - **`resolution`**: how it was fixed;
+   - **`effect`**: verified test/hardware outcome proving the fix works.
+   `tmpa_issue_resolve` closes the issue, generates `docs/kb/<ISS-ID>.md`, and promotes it into the **Knowledge Base** (`kb_docs` + `kbDocId`).
+3. **Consult KB First (`tmpa_kb_list`)**: Search `tmpa_kb_list` when diagnosing recurring issues or touching risky modules so lessons stay reusable across the team.

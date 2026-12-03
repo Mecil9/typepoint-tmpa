@@ -168,6 +168,9 @@ CREATE TABLE IF NOT EXISTS issues (
   found_at TEXT,
   root_cause TEXT,
   resolution TEXT,
+  effect TEXT,
+  kb_doc_id TEXT,
+  task_id INTEGER,
   refs_json TEXT NOT NULL,
   closed INTEGER NOT NULL DEFAULT 0
 );
@@ -313,6 +316,9 @@ export function applySchema(db: DatabaseSync): void {
   ensureColumn(db, 'tasks', 'depends_on_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, 'tasks', 'worktree_path', 'TEXT');
   ensureColumn(db, 'tasks', 'worktree_branch', 'TEXT');
+  ensureColumn(db, 'issues', 'effect', 'TEXT');
+  ensureColumn(db, 'issues', 'kb_doc_id', 'TEXT');
+  ensureColumn(db, 'issues', 'task_id', 'INTEGER');
   db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').run('schema_version', SCHEMA_VERSION);
   db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').run('next_task_id', '1');
 }

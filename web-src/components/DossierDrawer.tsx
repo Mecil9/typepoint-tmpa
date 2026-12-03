@@ -42,6 +42,8 @@ interface DossierDrawerProps {
   onVerifySubmit?: (id: number, decision: 'pass' | 'reject' | 'skip', note?: string) => Promise<void>;
   onSelectTask?: (task: Task) => void;
   onSelectAgent?: (agent: PaneHealthRow) => void;
+  onSelectTaskId?: (taskId: number) => void;
+  onSelectKbDoc?: (kbDocId: string) => void;
 }
 
 export function DossierDrawer({
@@ -52,6 +54,8 @@ export function DossierDrawer({
   onVerifySubmit,
   onSelectTask,
   onSelectAgent,
+  onSelectTaskId,
+  onSelectKbDoc,
 }: DossierDrawerProps) {
   const [verifyNote, setVerifyNote] = useState('');
   const [verifyBusy, setVerifyBusy] = useState(false);
@@ -409,24 +413,48 @@ export function DossierDrawer({
                 <span class={`badge ${entity.issue.severity === 'blocker' ? 'p0' : 'p1'}`}>
                   {entity.issue.severity.toUpperCase()}
                 </span>
-                <span class="badge">{uiIssueStatus(lang, entity.issue.status)}</span>
+                <span class={`badge ${entity.issue.closed ? 'done' : 'working'}`}>{uiIssueStatus(lang, entity.issue.status)}</span>
                 <span class="badge">{entity.issue.group}</span>
                 {entity.issue.owner && <span class="badge">@{entity.issue.owner}</span>}
+                {entity.issue.taskId != null && (
+                  <button
+                    type="button"
+                    class={`badge ${onSelectTaskId ? 'is-clickable' : ''}`}
+                    onClick={() => onSelectTaskId?.(entity.issue.taskId!)}
+                  >
+                    #{entity.issue.taskId}
+                  </button>
+                )}
+                {entity.issue.kbDocId && (
+                  <button
+                    type="button"
+                    class={`badge done ${onSelectKbDoc ? 'is-clickable' : ''}`}
+                    onClick={() => onSelectKbDoc?.(entity.issue.kbDocId!)}
+                  >
+                    {lang === 'zh' ? `知识库 ${entity.issue.kbDocId}` : `KB ${entity.issue.kbDocId}`}
+                  </button>
+                )}
               </div>
               {entity.issue.foundAt && (
                 <div class="dossier-box">
-                  <small>Found</small>
+                  <small>{lang === 'zh' ? '发现位置 / 环节' : 'Found At'}</small>
                   <div>{entity.issue.foundAt}</div>
                 </div>
               )}
               <div class="dossier-box">
                 <small>{uiT(lang, 'rootCause')}</small>
-                <div>{entity.issue.rootCause || 'Pending investigation'}</div>
+                <div class="dossier-summary-pre">{entity.issue.rootCause || 'Pending investigation'}</div>
               </div>
               <div class="dossier-box">
                 <small>{uiT(lang, 'resolution')}</small>
-                <div>{entity.issue.resolution || '—'}</div>
+                <div class="dossier-summary-pre">{entity.issue.resolution || '—'}</div>
               </div>
+              {entity.issue.effect && (
+                <div class="dossier-box">
+                  <small>{lang === 'zh' ? '验证效果' : 'Verification Effect'}</small>
+                  <div class="dossier-summary-pre" style={{ color: 'var(--ok)' }}>{entity.issue.effect}</div>
+                </div>
+              )}
               {entity.issue.refs.length > 0 && (
                 <div class="dossier-meta" style={{ marginTop: '8px' }}>
                   {entity.issue.refs.map((r) => (

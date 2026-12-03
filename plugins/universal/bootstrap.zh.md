@@ -14,3 +14,6 @@
    - 收敛后产出 **`docs/PRD.md`（PRD）+ `docs/ARCHITECTURE.md`（系统架构图）+ V1 功能点清单（`tmpa_plan_set`）** 给我确认；
    - 我确认功能点后，排出**功能点 → 专职子代理分工表**（含独立审查与测试）并用 `tmpa_team_apply` 建队；
    - 建队后调用 `tmpa_plan_compile` 把各里程碑功能点编译为 **设计 → 开发 → 评审 → 里程碑测试** DAG 计划任务预览给我确认并正式落库，再让各子代理按依赖顺序和节奏认领执行。
+5. **Bug 与知识库闭环（必记必沉淀）**：
+   - 开发或测试中遇到任何 Bug/问题，立刻调用 `tmpa_issue_upsert` 记入问题面板；
+   - 修复完成后，必须调用 `tmpa_issue_resolve` 写清 **根本原因（`rootCause`）、解决方案（`resolution`）、验证效果（`effect`）**，由系统自动生成 `docs/kb/<ISS-ID>.md` 并沉淀进**知识库**；排障前优先检索 `tmpa_kb_list`。
