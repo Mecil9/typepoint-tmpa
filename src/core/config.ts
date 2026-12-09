@@ -1,13 +1,227 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Project, TeamState } from '../types.js';
 import { projectConfigPath, rootConfigPath } from './paths.js';
+
+export interface NamedPathConfig {
+  id?: string;
+  name?: string;
+  label?: string;
+  path: string;
+}
+
+export type PathSourceEntry = string | NamedPathConfig;
+
+export interface ProjectSourcesConfig {
+  gitRepos?: PathSourceEntry[];
+  diagramDirs?: PathSourceEntry[];
+  prototypeDirs?: PathSourceEntry[];
+  kbRoots?: PathSourceEntry[];
+}
 
 export interface ProjectConfig {
   goal?: string;
   autoDispatch?: boolean;
   currentMilestone?: string;
+  gitRepos?: PathSourceEntry[];
+  diagramDirs?: PathSourceEntry[];
+  prototypeDirs?: PathSourceEntry[];
+  kbRoots?: PathSourceEntry[];
+  sources?: ProjectSourcesConfig;
   [key: string]: unknown;
+}
+
+export interface ResolvedPathSource {
+  id: string;
+  label: string;
+  path: string;
+  configuredPath: string;
+  exists: boolean;
+}
+
+export interface ResolvedDiagramSource extends ResolvedPathSource {
+  category: 'diagram' | 'prototype';
+}
+
+function slugifyId(raw: string, fallbackIndex: number): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return cleaned || `src-${fallbackIndex + 1}`;
+}
+
+function normalizePathEntries(
+  projectRoot: string,
+  entries: unknown,
+  usedIds: Set<string>,
+): ResolvedPathSource[] {
+  if (!Array.isArray(entries)) return [];
+  const seenPaths = new Set<string>();
+  const out: ResolvedPathSource[] = [];
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const raw = entries[i];
+    let rawPath = '';
+    let explicitId: string | undefined;
+    let explicitLabel: string | undefined;
+
+    if (typeof raw === 'string') {
+      rawPath = raw.trim();
+    } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const obj = raw as Record<string, unknown>;
+      rawPath = typeof obj.path === 'string' ? obj.path.trim() : '';
+      explicitId =
+        typeof obj.id === 'string' && obj.id.trim()
+          ? obj.id.trim()
+          : typeof obj.name === 'string' && obj.name.trim()
+            ? obj.name.trim()
+            : undefined;
+      explicitLabel =
+        typeof obj.label === 'string' && obj.label.trim()
+          ? obj.label.trim()
+          : typeof obj.name === 'string' && obj.name.trim()
+            ? obj.name.trim()
+            : undefined;
+    }
+
+    if (!rawPath) continue;
+    const absPath = isAbsolute(rawPath) ? resolve(rawPath) : resolve(projectRoot, rawPath);
+    if (seenPaths.has(absPath)) continue;
+    seenPaths.add(absPath);
+
+    const baseName = basename(absPath) || 'root';
+    const label = explicitLabel || baseName;
+    let id = slugifyId(explicitId || label || baseName, out.length);
+    if (usedIds.has(id)) {
+      let n = 2;
+      while (usedIds.has(`${id}-${n}`)) n += 1;
+      id = `${id}-${n}`;
+    }
+    usedIds.add(id);
+
+    out.push({
+      id,
+      label,
+      path: absPath,
+      configuredPath: rawPath,
+      exists: existsSync(absPath),
+    });
+  }
+
+  return out;
+}
+
+/**
+ * D13: Resolve configured Git repositories from project config (`gitRepos` or `sources.gitRepos`).
+ * Falls back to the project root itself when none are configured.
+ */
+export function resolveConfiguredGitRepos(
+  projectRoot: string,
+  config: ProjectConfig,
+): { repos: ResolvedPathSource[]; configured: boolean } {
+  const rawList = config.gitRepos ?? config.sources?.gitRepos;
+  const usedIds = new Set<string>();
+  const resolved = normalizePathEntries(projectRoot, rawList, usedIds);
+  if (resolved.length > 0) {
+    return { repos: resolved, configured: true };
+  }
+  const absRoot = resolve(projectRoot);
+  return {
+    repos: [
+      {
+        id: 'main',
+        label: basename(absRoot) || 'main',
+        path: absRoot,
+        configuredPath: '.',
+        exists: existsSync(absRoot),
+      },
+    ],
+    configured: false,
+  };
+}
+
+/**
+ * D13: Resolve configured diagram and prototype directories from project config
+ * (`diagramDirs`, `prototypeDirs`, or `sources.*`).
+ * Falls back to `<root>/docs` and `<root>/diagrams` when neither is configured.
+ */
+export function resolveConfiguredDiagramSources(
+  projectRoot: string,
+  config: ProjectConfig,
+  extraDefaultDirs: string[] = [],
+): { sources: ResolvedDiagramSource[]; configured: boolean } {
+  const rawDiagrams = config.diagramDirs ?? config.sources?.diagramDirs;
+  const rawProtos = config.prototypeDirs ?? config.sources?.prototypeDirs;
+  const usedIds = new Set<string>();
+
+  const diagrams = normalizePathEntries(projectRoot, rawDiagrams, usedIds).map((s) => ({
+    ...s,
+    category: 'diagram' as const,
+  }));
+  const prototypes = normalizePathEntries(projectRoot, rawProtos, usedIds).map((s) => ({
+    ...s,
+    category: 'prototype' as const,
+  }));
+
+  if (diagrams.length > 0 || prototypes.length > 0) {
+    const extra = extraDefaultDirs
+      .filter(Boolean)
+      .map((dir, idx) => ({
+        id: `demo-${idx + 1}`,
+        label: basename(dir) || `demo-${idx + 1}`,
+        path: resolve(dir),
+        configuredPath: dir,
+        exists: existsSync(dir),
+        category: 'diagram' as const,
+      }));
+    return { sources: [...diagrams, ...prototypes, ...extra], configured: true };
+  }
+
+  const defaults: ResolvedDiagramSource[] = [
+    {
+      id: 'docs',
+      label: 'docs',
+      path: join(projectRoot, 'docs'),
+      configuredPath: 'docs',
+      exists: existsSync(join(projectRoot, 'docs')),
+      category: 'diagram',
+    },
+    {
+      id: 'diagrams',
+      label: 'diagrams',
+      path: join(projectRoot, 'diagrams'),
+      configuredPath: 'diagrams',
+      exists: existsSync(join(projectRoot, 'diagrams')),
+      category: 'diagram',
+    },
+    ...extraDefaultDirs
+      .filter(Boolean)
+      .map((dir, idx) => ({
+        id: `demo-${idx + 1}`,
+        label: basename(dir) || `demo-${idx + 1}`,
+        path: resolve(dir),
+        configuredPath: dir,
+        exists: existsSync(dir),
+        category: 'diagram' as const,
+      })),
+  ];
+
+  return { sources: defaults, configured: false };
+}
+
+/**
+ * D13: Resolve configured knowledge base root directories from project config (`kbRoots` or `sources.kbRoots`).
+ */
+export function resolveConfiguredKbRoots(
+  projectRoot: string,
+  config: ProjectConfig,
+): { roots: ResolvedPathSource[]; configured: boolean } {
+  const rawList = config.kbRoots ?? config.sources?.kbRoots;
+  const usedIds = new Set<string>();
+  const resolved = normalizePathEntries(projectRoot, rawList, usedIds);
+  return { roots: resolved, configured: resolved.length > 0 };
 }
 
 export interface AutoDispatchContext {

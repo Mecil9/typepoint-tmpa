@@ -1,4 +1,12 @@
-import type { DiagramItem, GitGraphPayload, InboxSource, OrchestratorInboxItem, PlanCheckRecord } from '../../src/types.js';
+import type {
+  DiagramItem,
+  DiagramSourceMeta,
+  GitGraphPayload,
+  InboxSource,
+  OrchestratorInboxItem,
+  PlanCheckRecord,
+  ReportRecord,
+} from '../../src/types.js';
 import type { DashboardPayload } from './demoClient.js';
 
 export interface GitCommitDetail {
@@ -130,26 +138,81 @@ export class TmpaApiClient {
     return this.postJson<{ ok: boolean; current: 'lead' | 'deputy' }>('/api/hub/current', { current });
   }
 
-  async fetchDiagrams(): Promise<DiagramItem[]> {
-    const res = await fetch('/api/diagrams', { cache: 'no-store' });
-    if (!res.ok) return [];
-    const data = (await res.json()) as { items?: DiagramItem[] };
-    return data.items ?? [];
+  async fetchDiagrams(category?: 'diagram' | 'prototype'): Promise<{
+    items: DiagramItem[];
+    sources: DiagramSourceMeta[];
+    configured: boolean;
+  }> {
+    const qs = category ? `?category=${encodeURIComponent(category)}` : '';
+    const res = await fetch(`/api/diagrams${qs}`, { cache: 'no-store' });
+    if (!res.ok) return { items: [], sources: [], configured: false };
+    const data = (await res.json()) as {
+      items?: DiagramItem[];
+      sources?: DiagramSourceMeta[];
+      configured?: boolean;
+    };
+    return {
+      items: data.items ?? [],
+      sources: data.sources ?? [],
+      configured: Boolean(data.configured),
+    };
   }
 
   rerenderDiagram(name: string) {
     return this.postJson<{ ok: boolean; name: string; message?: string }>('/api/diagrams/render', { name });
   }
 
-  async fetchGitGraph(): Promise<GitGraphPayload | null> {
-    const res = await fetch('/api/git', { cache: 'no-store' });
+  async fetchGitGraph(repoId?: string): Promise<GitGraphPayload | null> {
+    const qs = repoId ? `?repo=${encodeURIComponent(repoId)}` : '';
+    const res = await fetch(`/api/git${qs}`, { cache: 'no-store' });
     if (!res.ok) return null;
     return (await res.json()) as GitGraphPayload;
   }
 
-  async fetchGitCommit(sha: string): Promise<GitCommitDetail | null> {
-    const res = await fetch(`/api/git/show?sha=${encodeURIComponent(sha)}`, { cache: 'no-store' });
+  async fetchGitCommit(sha: string, repoId?: string): Promise<GitCommitDetail | null> {
+    const params = new URLSearchParams({ sha });
+    if (repoId) params.set('repo', repoId);
+    const res = await fetch(`/api/git/show?${params.toString()}`, { cache: 'no-store' });
     if (!res.ok) return null;
     return (await res.json()) as GitCommitDetail;
+  }
+
+  async fetchReports(options: {
+    kind?: string;
+    page?: number;
+    limit?: number;
+    q?: string;
+  } = {}): Promise<{
+    items: ReportRecord[];
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+    countsByKind: Record<string, number>;
+  }> {
+    const params = new URLSearchParams();
+    if (options.kind && options.kind !== 'all') params.set('kind', options.kind);
+    if (options.page) params.set('page', String(options.page));
+    if (options.limit) params.set('limit', String(options.limit));
+    if (options.q?.trim()) params.set('q', options.q.trim());
+    const qs = params.toString();
+    const res = await fetch(`/api/reports${qs ? `?${qs}` : ''}`, { cache: 'no-store' });
+    if (!res.ok) {
+      return { items: [], total: 0, page: 1, limit: options.limit ?? 20, totalPages: 1, countsByKind: {} };
+    }
+    return (await res.json()) as {
+      items: ReportRecord[];
+      total: number;
+      page: number;
+      limit: number;
+      totalPages: number;
+      countsByKind: Record<string, number>;
+    };
+  }
+
+  async fetchReportDetail(id: string): Promise<ReportRecord | null> {
+    const res = await fetch(`/api/reports/${encodeURIComponent(id)}`, { cache: 'no-store' });
+    if (!res.ok) return null;
+    return (await res.json()) as ReportRecord;
   }
 }

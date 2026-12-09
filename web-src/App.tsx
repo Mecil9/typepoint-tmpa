@@ -654,7 +654,7 @@ export function App() {
         return { id: res.id, mime: res.mime, size: res.size };
       };
 
-  const handleInspectCommit = async (sha: string) => {
+  const handleInspectCommit = async (sha: string, repoId?: string) => {
     if (staticFallback) {
       setDossier({
         kind: 'commit',
@@ -669,7 +669,7 @@ export function App() {
       });
       return;
     }
-    const detail = await clientRef.current.fetchGitCommit(sha);
+    const detail = await clientRef.current.fetchGitCommit(sha, repoId);
     if (detail) {
       setDossier({ kind: 'commit', detail });
     }
@@ -974,7 +974,11 @@ export function App() {
               {tab === 'diagrams' && (
                 <DiagramsView
                   lang={lang}
-                  fetchDiagrams={staticFallback ? async () => [] : () => clientRef.current.fetchDiagrams()}
+                  fetchDiagrams={
+                    staticFallback
+                      ? async () => ({ items: [], sources: [], configured: false })
+                      : () => clientRef.current.fetchDiagrams()
+                  }
                   onRedraw={async (name) => {
                     if (!staticFallback) await clientRef.current.rerenderDiagram(name);
                   }}
@@ -984,7 +988,7 @@ export function App() {
               {tab === 'git' && (
                 <GitGraphView
                   lang={lang}
-                  fetchGitGraph={staticFallback ? async () => null : () => clientRef.current.fetchGitGraph()}
+                  fetchGitGraph={staticFallback ? async () => null : (repoId) => clientRef.current.fetchGitGraph(repoId)}
                   onInspectCommit={handleInspectCommit}
                 />
               )}

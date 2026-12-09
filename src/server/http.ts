@@ -5,6 +5,11 @@ import { createServer as createHttpServer, type IncomingMessage, type Server, ty
 import type { AddressInfo } from 'node:net';
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  resolveConfiguredDiagramSources,
+  resolveConfiguredGitRepos,
+  resolveConfiguredKbRoots,
+} from '../core/config.js';
 import { DeputyWatcher, type SemanticTriageHook } from '../core/deputy.js';
 import {
   deriveFeatureMatrix,
@@ -33,7 +38,13 @@ import {
 } from '../runtime/orchestrator.js';
 import type { FreshnessSource, GrillQuestionCard, InboxSource, InboxStatus, MailboxKind, PaneSnapshot } from '../types.js';
 import { listDiagrams, resolveDiagramFile } from './diagrams.js';
-import { createDemoCommitDetail, createDemoGitGraph, readGitCommitFiles, readGitGraph } from './gitgraph.js';
+import {
+  createDemoCommitDetail,
+  createDemoGitGraph,
+  inspectGitRepoSummary,
+  readGitCommitFiles,
+  readGitGraph,
+} from './gitgraph.js';
 
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_UPLOAD_BODY_BYTES = 12 * 1024 * 1024;
@@ -487,10 +498,23 @@ export async function startTmpaServer(
     }
 
     if (req.method === 'GET' && path === '/api/config') {
+      const cfg = repo.getProjectConfig();
+      const gitResolved = resolveConfiguredGitRepos(repo.root, cfg);
+      const diagResolved = resolveConfiguredDiagramSources(repo.root, cfg);
+      const kbResolved = resolveConfiguredKbRoots(repo.root, cfg);
       sendJson(res, 200, {
-        config: repo.getProjectConfig(),
+        config: cfg,
         autoDispatch: repo.isAutoDispatchEnabled(),
         goal: repo.getPlan().goal,
+        sources: {
+          gitRepos: gitResolved.repos,
+          gitConfigured: gitResolved.configured,
+          diagramDirs: diagResolved.sources.filter((s) => s.category === 'diagram'),
+          prototypeDirs: diagResolved.sources.filter((s) => s.category === 'prototype'),
+          diagramsConfigured: diagResolved.configured,
+          kbRoots: kbResolved.roots,
+          kbConfigured: kbResolved.configured,
+        },
       });
       return;
     }
@@ -877,15 +901,37 @@ export async function startTmpaServer(
     }
 
     if (req.method === 'GET' && path === '/api/diagrams') {
-      const dirs = [join(repo.root, 'docs'), join(repo.root, 'diagrams'), ...(demoMode ? [packageDocsDir()] : [])];
-      sendJson(res, 200, { items: listDiagrams(dirs) });
+      const cfg = repo.getProjectConfig();
+      const { sources, configured } = resolveConfiguredDiagramSources(
+        repo.root,
+        cfg,
+        demoMode ? [packageDocsDir()] : [],
+      );
+      const rawCat = urlObj.searchParams.get('category');
+      const category = rawCat === 'diagram' || rawCat === 'prototype' ? rawCat : 'all';
+      sendJson(res, 200, {
+        items: listDiagrams(sources, { category }),
+        sources: sources.map((s) => ({
+          id: s.id,
+          label: s.label,
+          path: s.configuredPath,
+          category: s.category,
+          exists: s.exists,
+        })),
+        configured,
+      });
       return;
     }
 
     if (req.method === 'GET' && path.startsWith('/api/diagrams/file/')) {
       const name = path.slice('/api/diagrams/file/'.length);
-      const dirs = [join(repo.root, 'docs'), join(repo.root, 'diagrams'), ...(demoMode ? [packageDocsDir()] : [])];
-      const file = resolveDiagramFile(dirs, name);
+      const cfg = repo.getProjectConfig();
+      const { sources } = resolveConfiguredDiagramSources(
+        repo.root,
+        cfg,
+        demoMode ? [packageDocsDir()] : [],
+      );
+      const file = resolveDiagramFile(sources, name);
       if (!file) {
         throw new HttpError(404, 'not_found');
       }
@@ -909,21 +955,57 @@ export async function startTmpaServer(
     }
 
     if (req.method === 'GET' && path === '/api/git') {
-      const graph = readGitGraph(repo.root) ?? (demoMode ? createDemoGitGraph() : {
-        repo: 'main',
-        main: null,
-        refs: [],
-        commits: [],
-        worktrees: [],
-        generatedAt: Math.round(Date.now() / 1000),
-      });
+      const cfg = repo.getProjectConfig();
+      const { repos: configuredRepos, configured } = resolveConfiguredGitRepos(repo.root, cfg);
+      const repoSummaries = configuredRepos.map((r) => inspectGitRepoSummary(r.id, r.label, r.path));
+      const requestedId = urlObj.searchParams.get('repo')?.trim() || '';
+      const selected =
+        (requestedId ? configuredRepos.find((r) => r.id === requestedId || r.label === requestedId) : null) ??
+        configuredRepos.find((r, idx) => repoSummaries[idx]?.valid) ??
+        configuredRepos[0];
+
+      const rawGraph = selected ? readGitGraph(selected.path, selected.label) : null;
+      const graph = rawGraph
+        ? {
+            ...rawGraph,
+            repoId: selected.id,
+            repos: repoSummaries,
+            configured,
+          }
+        : demoMode
+          ? {
+              ...createDemoGitGraph(),
+              repoId: 'main',
+              repos: [{ id: 'main', name: 'main', path: repo.root, valid: true }],
+              configured: false,
+            }
+          : {
+              repo: selected?.label ?? 'main',
+              repoId: selected?.id ?? 'main',
+              repos: repoSummaries,
+              configured,
+              main: null,
+              refs: [],
+              commits: [],
+              worktrees: [],
+              generatedAt: Math.round(Date.now() / 1000),
+            };
       sendJson(res, 200, graph);
       return;
     }
 
     if (req.method === 'GET' && path === '/api/git/show') {
       const sha = urlObj.searchParams.get('sha') ?? '';
-      const detail = readGitCommitFiles(repo.root, sha) ?? (demoMode && /^[0-9a-f]{7,40}$/i.test(sha) ? createDemoCommitDetail(sha) : null);
+      const requestedId = urlObj.searchParams.get('repo')?.trim() || '';
+      const cfg = repo.getProjectConfig();
+      const { repos: configuredRepos } = resolveConfiguredGitRepos(repo.root, cfg);
+      const selected =
+        (requestedId ? configuredRepos.find((r) => r.id === requestedId || r.label === requestedId) : null) ??
+        configuredRepos[0];
+      const targetDir = selected?.path ?? repo.root;
+      const detail =
+        readGitCommitFiles(targetDir, sha) ??
+        (demoMode && /^[0-9a-f]{7,40}$/i.test(sha) ? createDemoCommitDetail(sha) : null);
       if (!detail) {
         throw new HttpError(404, 'commit_not_found');
       }

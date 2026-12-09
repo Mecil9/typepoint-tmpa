@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import type { GitGraphPayload } from '../types.js';
+import type { GitGraphPayload, GitRepoSummary } from '../types.js';
 
 function runGit(repoDir: string, args: string[]): string | null {
   try {
@@ -15,10 +15,25 @@ function runGit(repoDir: string, args: string[]): string | null {
   }
 }
 
+export function isGitRepository(repoDir: string): boolean {
+  if (!repoDir || !existsSync(repoDir)) return false;
+  if (existsSync(join(repoDir, '.git'))) return true;
+  const inside = runGit(repoDir, ['rev-parse', '--is-inside-work-tree']);
+  return inside?.trim() === 'true';
+}
+
+export function inspectGitRepoSummary(id: string, name: string, repoDir: string): GitRepoSummary {
+  if (!isGitRepository(repoDir)) {
+    return { id, name, path: repoDir, valid: false, head: null, branch: null };
+  }
+  const head = runGit(repoDir, ['rev-parse', '--short', 'HEAD'])?.trim() || null;
+  const branch = runGit(repoDir, ['rev-parse', '--abbrev-ref', 'HEAD'])?.trim() || null;
+  return { id, name, path: repoDir, valid: true, head, branch };
+}
+
 export function readGitGraph(repoDir: string, repoName = 'main'): GitGraphPayload | null {
-  if (!existsSync(join(repoDir, '.git'))) {
-    const inside = runGit(repoDir, ['rev-parse', '--is-inside-work-tree']);
-    if (inside?.trim() !== 'true') return null;
+  if (!isGitRepository(repoDir)) {
+    return null;
   }
 
   const headSha = runGit(repoDir, ['rev-parse', 'HEAD'])?.trim() || null;

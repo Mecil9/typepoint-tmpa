@@ -347,6 +347,14 @@ export interface PageProgressRecord {
   note: string | null;
 }
 
+export interface DiagramSourceMeta {
+  id: string;
+  label: string;
+  path: string;
+  category: 'diagram' | 'prototype';
+  exists: boolean;
+}
+
 export interface DiagramItem {
   name: string;
   title: string;
@@ -355,10 +363,27 @@ export interface DiagramItem {
   sources: Array<{ name: string; mtime: number }>;
   stale: boolean;
   rendererType: string | null;
+  category?: 'diagram' | 'prototype';
+  sourceId?: string;
+  sourceLabel?: string;
+  folder?: string;
+  relPath?: string;
+}
+
+export interface GitRepoSummary {
+  id: string;
+  name: string;
+  path: string;
+  valid: boolean;
+  head?: string | null;
+  branch?: string | null;
 }
 
 export interface GitGraphPayload {
   repo: string;
+  repoId?: string;
+  repos?: GitRepoSummary[];
+  configured?: boolean;
   main: string | null;
   refs: Array<{ kind: 'head' | 'tag'; name: string; sha: string; ts: number }>;
   commits: Array<[string, string[], number, string, string]>;
