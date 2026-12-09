@@ -4,6 +4,22 @@
 
 ---
 
+## [0.1.7] - 2026-12-09
+
+### 新增与改进
+- **按真实活动时间计算静默时长 & 动态同步当前任务**：
+  - `RuntimePane`、`PaneSnapshot` 与 SQLite `pane_snapshots` 新增 `lastActivityAt`（`last_activity_at` 幂等列迁移），`OrcaAdapter.listPanes()` 直接透传会话真实的 `lastActivityAt ?? updatedAt`（`src/runtime/orca.ts`、`src/db/schema.ts`、`src/db/repository.ts`、`src/server/http.ts`）。
+  - `derivePaneHealth` 综合实时会话活动时间、成员事件、发给该成员的派单/通知（`to === member`）及结构化转发回报计算 `quietMinutes`，并从最新派单事件同步当前活跃任务，避免卡片长期停留在旧导入任务（`src/core/derive.ts`）。
+  - 修复假告警：仅对 `status === 'working'` 的执行中会话触发「无回报」告警；`idle`（`done` 待命）会话与 `queued` 排队/等前置任务不再误报静默告警，也不把排队任务误挂为待命面板的进行中任务。
+- **问题页新增「✓ 关闭并通知」手动闭环**：
+  - 新增 `HubRepository.closeIssueManually` 与 `POST /api/issues/close`，手动关闭问题时自动记录关闭说明、写事件流、入队 `orchestrator_inbox`（`source='issue'`），在启用通知时同步提醒目标智能体或编排者会话（`src/db/repository.ts`、`src/server/http.ts`）。
+  - `IssuesView` 在未关闭问题卡片右侧新增 **`✓ 关闭并通知`** 按钮及行内确认抽屉，支持选择通知对象（总控收件箱 / 负责人 / 任意团队成员）与填写关闭说明（`web-src/components/IssuesView.tsx`、`web-src/App.tsx`、`web-src/lib/api.ts`、`web-src/styles/hud.css`）。
+
+### 验证
+- 新增 `test/activity-and-issue-close.test.ts` 覆盖真实活动时长、排队/待命防误报与手动关闭问题闭环，全量 23 suites / **135 tests** 全部通过。
+
+---
+
 ## [0.1.6] - 2026-12-09
 
 ### 新增与重大改进
