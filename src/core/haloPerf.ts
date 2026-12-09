@@ -332,6 +332,8 @@ export function partitionInnerBubbles(input: PartitionInnerBubblesInput): Partit
     pushSample(clusters.issues, `${iss.id} ${iss.title}`);
   }
 
+  // Completed (`done`) items are intentionally omitted from the active task-pickup pool
+  // (already summarized in KPI / footer counters) so only remaining work appears inside the ring.
   const clusterDefs: Array<{
     kind: InnerClusterKind;
     zhLabel: string;
@@ -345,7 +347,6 @@ export function partitionInnerBubbles(input: PartitionInnerBubblesInput): Partit
     { kind: 'review', zhLabel: '评审', enLabel: 'REVIEW', tone: 'lavender', accentRgb: fluorescentToneRgb('lavender'), priorityRank: 1 },
     { kind: 'queued', zhLabel: '待办', enLabel: 'QUEUE', tone: 'silver', accentRgb: NEUTRAL_RGB, priorityRank: 1 },
     { kind: 'open_plan', zhLabel: '规划', enLabel: 'PLAN', tone: 'lavender', accentRgb: NEUTRAL_RGB, priorityRank: 2 },
-    { kind: 'done', zhLabel: '完成', enLabel: 'DONE', tone: 'white', accentRgb: '188, 210, 228', priorityRank: 2 },
   ];
 
   const clusterItems: InnerBubbleItem[] = [];

@@ -123,9 +123,9 @@ describe('D6 HaloCoreCanvas performance primitives', () => {
 
     // All 156 non-done tasks + 1 in_progress plan + 19 open plans = 176 individual bubbles
     assert.equal(res.activeCount, 176);
-    // 2 compact innermost clusters: issues (132) and done (15 + 900 = 915)
-    assert.equal(res.clusterCount, 2);
-    assert.equal(res.items.length, 178);
+    // 1 compact innermost cluster: issues (132); completed (`done`) items do NOT appear as bubbles
+    assert.equal(res.clusterCount, 1);
+    assert.equal(res.items.length, 177);
     assert.equal(res.totalSourceItems, tasks.length + 1 + 19 + 900 + 132);
 
     const byKey = new Map(res.items.map((it) => [it.key, it]));
@@ -133,8 +133,7 @@ describe('D6 HaloCoreCanvas performance primitives', () => {
     assert.equal(byKey.get('t-1')?.isCluster, false);
     assert.equal(byKey.get('t-11')?.orbitLayer, 'pickup'); // queued task on outer pickup rim
     assert.equal(byKey.get('p-f-open-0')?.orbitLayer, 'pickup'); // open plan on outer pickup rim
-    assert.equal(byKey.get('cluster-done')?.orbitLayer, 'cluster');
-    assert.equal(byKey.get('cluster-done')?.clusterCount, 915);
+    assert.equal(byKey.get('cluster-done'), undefined);
     assert.equal(byKey.get('cluster-issues')?.orbitLayer, 'cluster');
     assert.equal(byKey.get('cluster-issues')?.clusterCount, 132);
     assert.ok(byKey.get('cluster-issues')?.statusLabel.includes('2 高优'));
