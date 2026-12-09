@@ -1,4 +1,5 @@
 import { useState } from 'preact/hooks';
+import { resolveConcurrencyTone } from '../../src/core/homeMetrics.js';
 import type { FreshnessReport, Language, PipelineCounts } from '../../src/types.js';
 import type { HaloGlow, HaloPreset } from '../canvas/HaloCoreCanvas.js';
 import { uiT } from '../lib/i18n.js';
@@ -42,6 +43,8 @@ interface TopBarProps {
   overallPct?: number;
   agentCount: number;
   activeAgents: number;
+  abnormalAgents?: number;
+  warnAgents?: number;
   maxConcurrentWorkers?: number;
   openIssues: number;
   blockerCount?: number;
@@ -89,6 +92,8 @@ export function TopBar(props: TopBarProps) {
     overallPct,
     agentCount,
     activeAgents,
+    abnormalAgents = 0,
+    warnAgents = 0,
     maxConcurrentWorkers = 3,
     openIssues,
     blockerCount = 0,
@@ -139,6 +144,9 @@ export function TopBar(props: TopBarProps) {
   ];
 
   const slotPct = Math.min(100, Math.round((activeAgents / Math.max(1, maxConcurrentWorkers)) * 100));
+  const concurrencyTone = resolveConcurrencyTone(activeAgents, abnormalAgents, warnAgents);
+  const concurrencyCls =
+    concurrencyTone === 'danger' ? 'is-rose' : concurrencyTone === 'amber' ? 'is-amber' : concurrencyTone === 'ok' ? 'is-mint' : '';
   const issuePct = openIssues > 0 ? Math.min(100, openIssues * 14) : 0;
   const verifyPct = verifyCount > 0 ? Math.min(100, verifyCount * 22) : 0;
   const hasReportedTokens = totalTokens !== null && totalTokens > 0;
@@ -303,18 +311,18 @@ export function TopBar(props: TopBarProps) {
             class="kpi-cell is-clickable"
             title={
               lang === 'zh'
-                ? `当前正在运行的会话数 ${activeAgents} / 并发上限 ${maxConcurrentWorkers}（共 ${agentCount} 席）`
-                : `Live working sessions ${activeAgents} / max ${maxConcurrentWorkers} (${agentCount} seats)`
+                ? `当前正在运行的会话数 ${activeAgents} / 并发上限 ${maxConcurrentWorkers}（共 ${agentCount} 席${abnormalAgents > 0 ? ` · ${abnormalAgents} 异常` : ''}）`
+                : `Live working sessions ${activeAgents} / max ${maxConcurrentWorkers} (${agentCount} seats${abnormalAgents > 0 ? ` · ${abnormalAgents} abnormal` : ''})`
             }
             onClick={() => onOpenRoster?.()}
           >
             <span class="kpi-label">{uiT(lang, 'kpiConcurrency')}</span>
-            <strong class={`kpi-val ${activeAgents >= maxConcurrentWorkers ? 'is-rose' : activeAgents > 0 ? 'is-mint' : ''}`}>
+            <strong class={`kpi-val ${concurrencyCls}`}>
               {activeAgents}/{maxConcurrentWorkers}{' '}
               <small>{lang === 'zh' ? `运行中 · 共 ${agentCount} 席` : `RUN · ${agentCount} SEATS`}</small>
             </strong>
             <div class="kpi-rule">
-              <i class={activeAgents >= maxConcurrentWorkers ? 'is-rose' : 'is-mint'} style={{ width: `${slotPct}%` }} />
+              <i class={concurrencyCls} style={{ width: `${slotPct}%` }} />
             </div>
           </button>
 
@@ -324,21 +332,21 @@ export function TopBar(props: TopBarProps) {
             onClick={() => (verifyCount > 0 && onOpenVerify ? onOpenVerify() : onTab('hub'))}
           >
             <span class="kpi-label">{uiT(lang, 'kpiVerify')}</span>
-            <strong class={`kpi-val ${verifyCount > 0 ? 'is-mint' : ''}`}>
+            <strong class={`kpi-val ${verifyCount > 0 ? 'is-amber' : ''}`}>
               {verifyCount} <small>{verifyCount > 0 ? (lang === 'zh' ? '待处理' : 'ACTION') : 'CLEAR'}</small>
             </strong>
             <div class="kpi-rule">
-              <i class="is-mint" style={{ width: `${verifyPct}%` }} />
+              <i class={verifyCount > 0 ? 'is-amber' : 'is-mint'} style={{ width: `${verifyPct}%` }} />
             </div>
           </button>
 
           <button type="button" class="kpi-cell is-clickable" onClick={() => onTab('issues')}>
             <span class="kpi-label">{uiT(lang, 'kpiIssues')}</span>
-            <strong class={`kpi-val ${blockerCount > 0 ? 'is-rose' : ''}`}>
-              {openIssues} <small>{blockerCount > 0 ? `${blockerCount} BLK` : 'OK'}</small>
+            <strong class={`kpi-val ${blockerCount > 0 ? 'is-rose' : openIssues > 0 ? 'is-amber' : ''}`}>
+              {openIssues} <small>{blockerCount > 0 ? `${blockerCount} BLK` : openIssues > 0 ? (lang === 'zh' ? '关注' : 'OPEN') : 'OK'}</small>
             </strong>
             <div class="kpi-rule">
-              <i class={blockerCount > 0 ? 'is-rose' : ''} style={{ width: `${issuePct}%` }} />
+              <i class={blockerCount > 0 ? 'is-rose' : openIssues > 0 ? 'is-amber' : ''} style={{ width: `${issuePct}%` }} />
             </div>
           </button>
 

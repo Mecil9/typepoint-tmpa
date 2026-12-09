@@ -19,10 +19,10 @@ html[data-preset="mono"] {
 
   --ok: #93e5c6;
   --ok-soft: rgba(147, 229, 198, 0.14);
-  --warn: #e592b6;
-  --warn-soft: rgba(229, 146, 182, 0.16);
-  --danger: #f472b6;
-  --danger-soft: rgba(244, 114, 182, 0.18);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.14);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.16);
 
   --text-primary: #f4f4f6;
   --text-secondary: #adaebe;

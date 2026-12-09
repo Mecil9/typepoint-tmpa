@@ -2293,8 +2293,9 @@ export class HubRepository {
             externalId: tIn.externalId,
           });
           const created = taskState.tasks.at(-1)!;
-          if (tIn.agent || (tIn.step && tIn.step !== 'queued')) {
-            created.agent = tIn.agent ?? null;
+          const resolvedAssignee = tIn.assignee?.trim() || tIn.agent?.trim() || null;
+          if (resolvedAssignee || (tIn.step && tIn.step !== 'queued')) {
+            created.agent = resolvedAssignee;
             created.step = tIn.step ?? 'queued';
             if (created.step !== 'queued') {
               created.history.push({ ts, step: created.step, by: created.agent });

@@ -179,10 +179,10 @@ export function computeMilestoneProgress(
     const nodeMeta = nodeById.get(m.id.toLowerCase());
     const explicitStatus = normalizeMilestoneStatus(m.status) ?? normalizeMilestoneStatus(nodeMeta?.status);
     let status: 'todo' | 'in_progress' | 'done';
-    if (explicitStatus) {
-      status = explicitStatus;
-    } else if (isCompleted) {
+    if (isCompleted) {
       status = 'done';
+    } else if (explicitStatus) {
+      status = explicitStatus;
     } else if ((done > 0 && done < total) || hasExplicitInProgressItem || activeTaskMilestones.has(m.id)) {
       status = 'in_progress';
     } else {
@@ -380,4 +380,65 @@ export function formatEventTimeShort(ts: number): string {
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
   return `${hh}:${mm}`;
+}
+
+export type SemanticTone = 'ok' | 'amber' | 'danger' | 'neutral';
+
+/**
+ * D24: Unified concurrency slot semantic color:
+ *  - Red ('danger') ONLY when an agent is abnormal (blocked / timeout >90m / failed).
+ *  - Yellow ('amber') when any agent needs attention (quiet warning >45m).
+ *  - Green ('ok') whenever workers are running normally (even at full capacity N/N).
+ */
+export function resolveConcurrencyTone(
+  activeCount: number,
+  abnormalCount: number,
+  warnCount: number,
+): SemanticTone {
+  if (abnormalCount > 0) return 'danger';
+  if (warnCount > 0) return 'amber';
+  if (activeCount > 0) return 'ok';
+  return 'neutral';
+}
+
+/**
+ * D24: Unified task step semantic tone:
+ *  - Green ('ok') = normal active or completed (`working`, `done`, `accepted`)
+ *  - Yellow ('amber') = waiting / needs attention (`dispatched`, `delivered`, `in_review`, `reviewed`, `verify`)
+ *  - Red ('danger') = problem / error (`blocked`)
+ *  - Neutral = queued
+ */
+export function resolveTaskStepTone(step: Task['step'] | string): SemanticTone {
+  if (step === 'blocked') return 'danger';
+  if (step === 'working' || step === 'done' || step === 'accepted') return 'ok';
+  if (step === 'verify' || step === 'in_review' || step === 'delivered' || step === 'reviewed' || step === 'dispatched') {
+    return 'amber';
+  }
+  return 'neutral';
+}
+
+export interface PartitionedTasks {
+  assigned: Array<{ task: Task; assignee: string }>;
+  unassigned: Task[];
+}
+
+/**
+ * D22: Partition tasks into explicitly assigned tasks vs unassigned tasks ("待分派"),
+ * using optional fallback resolver (e.g., title tag matching known members).
+ */
+export function partitionTasksByAssignee(
+  tasks: readonly Task[],
+  fallbackOwner?: (task: Task) => string | null,
+): PartitionedTasks {
+  const assigned: Array<{ task: Task; assignee: string }> = [];
+  const unassigned: Task[] = [];
+  for (const task of tasks) {
+    const owner = task.agent?.trim() || fallbackOwner?.(task)?.trim() || null;
+    if (owner) {
+      assigned.push({ task, assignee: owner });
+    } else {
+      unassigned.push(task);
+    }
+  }
+  return { assigned, unassigned };
 }

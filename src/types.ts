@@ -412,6 +412,7 @@ export interface ImportBundleV1 {
     title: string;
     step?: Step;
     agent?: string | null;
+    assignee?: string | null;
     priority?: Priority;
     milestoneId?: string | null;
     planItemExternalId?: string | null;

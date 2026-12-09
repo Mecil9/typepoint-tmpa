@@ -21,6 +21,9 @@ import {
   countLiveWorkingSessions,
   deriveFocusTaskDisplay,
   formatEventTimeShort,
+  partitionTasksByAssignee,
+  resolveConcurrencyTone,
+  resolveTaskStepTone,
 } from '../../src/core/homeMetrics.js';
 import { buildAgentColorMap, isDeputyAgent, isOrchestratorAgent } from '../lib/agentColors.js';
 import { uiAgentStatus, uiEventKind, uiPlanStatus, uiStep, uiT } from '../lib/i18n.js';
@@ -118,10 +121,27 @@ export function MissionView(props: MissionViewProps) {
 
   const pendingVerify = verifyQueue.filter((v) => v.status === 'pending');
   const focusVerify = pendingVerify[0] ?? null;
+
+  // Prioritize active tasks for Cell 3 focus task and Cell 5 route list
+  const prioritizedRouteTasks = [...visibleTasks].sort((a, b) => {
+    const rank = (step: Task['step']) => {
+      if (step === 'working') return 0;
+      if (step === 'dispatched') return 1;
+      if (step === 'verify' || step === 'blocked') return 2;
+      if (step === 'in_review' || step === 'delivered' || step === 'reviewed') return 3;
+      if (step === 'queued') return 4;
+      return 5;
+    };
+    const ra = rank(a.step);
+    const rb = rank(b.step);
+    if (ra !== rb) return ra - rb;
+    return a.id - b.id;
+  });
+
   const activeTask =
-    (selectedAgent && visibleTasks.find((t) => t.agent === selectedAgent && t.step !== 'done')) ||
-    openTasks[0] ||
-    visibleTasks[0] ||
+    (selectedAgent && prioritizedRouteTasks.find((t) => t.agent === selectedAgent && t.step !== 'done')) ||
+    prioritizedRouteTasks.find((t) => t.step !== 'done') ||
+    prioritizedRouteTasks[0] ||
     null;
 
   const workingAgents = countLiveWorkingSessions(paneHealth);
@@ -135,7 +155,12 @@ export function MissionView(props: MissionViewProps) {
   const openIssues = issues.filter((i) => !i.closed);
   const blockerIssues = openIssues.filter((i) => i.severity === 'blocker').length;
   const badQuietCount = paneHealth.filter((p) => p.quietLevel === 'bad' || p.status === 'blocked').length;
-  const warnQuietCount = paneHealth.filter((p) => p.quietLevel === 'warn').length;
+  const warnQuietCount = paneHealth.filter((p) => p.quietLevel === 'warn' && p.status !== 'blocked').length;
+  const concurrencyTone = resolveConcurrencyTone(workingAgents, badQuietCount, warnQuietCount);
+  const concurrencyCls =
+    concurrencyTone === 'danger' ? 'is-rose' : concurrencyTone === 'amber' ? 'is-amber' : concurrencyTone === 'ok' ? 'is-mint' : '';
+  const toneToCls = (t: ReturnType<typeof resolveTaskStepTone>) =>
+    t === 'danger' ? 'is-rose' : t === 'amber' ? 'is-amber' : t === 'ok' ? 'is-mint' : '';
 
   const orchName = teamAgents.find((a) => a.role.toLowerCase().includes('orchestrator'))?.name ?? 'lead';
   const workerAgentsList = teamAgents.filter((a) => !isOrchestratorAgent(a, orchName) && !isDeputyAgent(a, orchName));
@@ -172,22 +197,6 @@ export function MissionView(props: MissionViewProps) {
 
   // D12 + D17: Sorted single-column seat rows with full member names and model badges.
   const seatRows = buildSortedSeatRows(paneHealth, teamAgents);
-
-  // Prioritize active tasks in Cell 5 route list
-  const prioritizedRouteTasks = [...visibleTasks].sort((a, b) => {
-    const rank = (step: Task['step']) => {
-      if (step === 'dispatched') return 0;
-      if (step === 'working') return 1;
-      if (step === 'verify' || step === 'blocked') return 2;
-      if (step === 'in_review' || step === 'delivered' || step === 'reviewed') return 3;
-      if (step === 'queued') return 4;
-      return 5;
-    };
-    const ra = rank(a.step);
-    const rb = rank(b.step);
-    if (ra !== rb) return ra - rb;
-    return a.id - b.id;
-  });
 
   const groupedAgents = new Map<string, { color: string; rows: PaneHealthRow[] }>();
   for (const row of paneHealth) {
@@ -295,7 +304,7 @@ export function MissionView(props: MissionViewProps) {
             </button>
             <button
               type="button"
-              class={`pipe7-station ${(pipeline.working + pipeline.dispatched) > 0 ? 'is-on' : ''} ${selectedPipeStage === 'working' ? 'is-selected' : ''}`}
+              class={`pipe7-station ${(pipeline.working + pipeline.dispatched) > 0 ? 'is-ok' : ''} ${selectedPipeStage === 'working' ? 'is-selected' : ''}`}
               onClick={() => toggleStage('working')}
             >
               <b>{uiT(lang, 'pipeWorking')}</b>
@@ -303,7 +312,7 @@ export function MissionView(props: MissionViewProps) {
             </button>
             <button
               type="button"
-              class={`pipe7-station ${pipeline.delivered + pipeline.inReview > 0 ? 'is-on' : ''} ${selectedPipeStage === 'review' ? 'is-selected' : ''}`}
+              class={`pipe7-station ${pipeline.delivered + pipeline.inReview > 0 ? 'is-warn' : ''} ${selectedPipeStage === 'review' ? 'is-selected' : ''}`}
               onClick={() => toggleStage('review')}
             >
               <b>{uiT(lang, 'pipeReview')}</b>
@@ -311,7 +320,7 @@ export function MissionView(props: MissionViewProps) {
             </button>
             <button
               type="button"
-              class={`pipe7-station ${pipeline.reviewed + pipeline.accepted > 0 ? 'is-on' : ''} ${selectedPipeStage === 'final' ? 'is-selected' : ''}`}
+              class={`pipe7-station ${pipeline.reviewed + pipeline.accepted > 0 ? 'is-warn' : ''} ${selectedPipeStage === 'final' ? 'is-selected' : ''}`}
               onClick={() => toggleStage('final')}
             >
               <b>{uiT(lang, 'pipeFinal')}</b>
@@ -331,7 +340,7 @@ export function MissionView(props: MissionViewProps) {
               onClick={() => toggleStage('done')}
             >
               <b>{uiT(lang, 'pipeDone')}</b>
-              <em>{pipeline.done}/{pipeline.total}</em>
+              <em>{overallProgress.done}/{overallProgress.total}</em>
             </button>
           </section>
 
@@ -343,8 +352,8 @@ export function MissionView(props: MissionViewProps) {
                 onClick={() => setSelectedPipeStage('queued')}
               >
                 {lang === 'zh'
-                  ? `未归属排队任务 ${unassignedQueued.length} 项（点击查看详情）`
-                  : `${unassignedQueued.length} unassigned queued task(s)`}
+                  ? `待分派任务 ${unassignedQueued.length} 项（点击查看）`
+                  : `${unassignedQueued.length} pending-assignment task(s)`}
               </button>
             </div>
           )}
@@ -377,8 +386,11 @@ export function MissionView(props: MissionViewProps) {
                         onClick={() => onOpenVerifyDossier?.(item)}
                       >
                         <span class="badge verify">#{item.id}</span>
-                        <span class="pipe7-detail-title">{item.title}</span>
-                        <span class="badge">@{item.sourceAgent ?? 'lead'}</span>
+                        <span class="badge verify">{lang === 'zh' ? '待验收' : 'VERIFY'}</span>
+                        <span class="pipe7-detail-title" title={item.title}>{item.title}</span>
+                        <span class="badge">
+                          {item.sourceAgent ? `@${item.sourceAgent}` : lang === 'zh' ? '待分派' : 'Unassigned'}
+                        </span>
                       </div>
                     ))}
                   </div>
@@ -388,9 +400,11 @@ export function MissionView(props: MissionViewProps) {
                   {lang === 'zh' ? '当前阶段暂无任务' : 'No tasks in this stage'}
                 </div>
               ) : (
-                <div class="pipe7-detail-list">
-                  {selectedTasks.map((t) => {
-                    const target = t.agent ?? extractTaskOwnerTag(t.title, paneHealth);
+                (() => {
+                  const partitioned = partitionTasksByAssignee(selectedTasks, (t) =>
+                    extractTaskOwnerTag(t.title, paneHealth),
+                  );
+                  const renderRow = (t: Task, owner: string | null) => {
                     const unmet = unmetDepsOf(t);
                     return (
                       <div
@@ -400,58 +414,82 @@ export function MissionView(props: MissionViewProps) {
                       >
                         <span class={`badge ${t.step}`}>#{t.id}</span>
                         <span class={`badge ${t.priority.toLowerCase()}`}>{t.priority}</span>
-                        <span class="badge">{uiStep(lang, t.step)}</span>
-                        <span class="pipe7-detail-title">{t.title}</span>
-                        {unmet.length > 0 && (
-                          <span class="badge queued">
-                            {lang === 'zh'
-                              ? `等 ${unmet.map((d) => `#${d}`).join(',')}`
-                              : `waits ${unmet.map((d) => `#${d}`).join(',')}`}
+                        <span class="pipe7-detail-title" title={t.title}>{t.title}</span>
+                        <span class="pipe7-detail-right">
+                          {unmet.length > 0 && (
+                            <span class="badge queued">
+                              {lang === 'zh'
+                                ? `等 ${unmet.map((d) => `#${d}`).join(',')}`
+                                : `waits ${unmet.map((d) => `#${d}`).join(',')}`}
+                            </span>
+                          )}
+                          <span class={`badge ${t.step}`}>{uiStep(lang, t.step)}</span>
+                          <span class={`badge ${owner ? 'is-owner' : 'unassigned'}`}>
+                            {owner ? `@${owner}` : lang === 'zh' ? '待分派' : 'Unassigned'}
                           </span>
-                        )}
-                        <span class="badge">
-                          {target ? `@${target}` : uiT(lang, 'unassigned')}
                         </span>
                       </div>
                     );
-                  })}
-                </div>
+                  };
+                  return (
+                    <div class="pipe7-detail-list">
+                      {partitioned.assigned.length > 0 && (
+                        <>
+                          {partitioned.unassigned.length > 0 && (
+                            <div class="pipe7-group-label is-ok">
+                              {lang === 'zh'
+                                ? `已指派负责人 · ${partitioned.assigned.length}`
+                                : `Assigned · ${partitioned.assigned.length}`}
+                            </div>
+                          )}
+                          {partitioned.assigned.map(({ task: t, assignee }) => renderRow(t, assignee))}
+                        </>
+                      )}
+                      {partitioned.unassigned.length > 0 && (
+                        <>
+                          <div class="pipe7-group-label is-amber">
+                            {lang === 'zh'
+                              ? `待分派 · ${partitioned.unassigned.length}`
+                              : `Pending Assignment · ${partitioned.unassigned.length}`}
+                          </div>
+                          {partitioned.unassigned.map((t) => renderRow(t, null))}
+                        </>
+                      )}
+                    </div>
+                  );
+                })()
               )}
             </section>
           )}
 
-          {milestones.length > 0 ? (
+          {overallProgress.rows.length > 0 ? (
             <section class="node-strip-grid">
-              {milestones.map((m) => {
-                const mTasks = visibleTasks.filter((t) => t.milestoneId === m.id);
-                const mItems = planItems.filter((p) => p.milestone === m.id);
-                const total = mTasks.length > 0 ? mTasks.length : mItems.length;
-                const done =
-                  mTasks.length > 0
-                    ? mTasks.filter((t) => t.step === 'done').length
-                    : mItems.filter((p) => p.status === 'done').length;
+              {overallProgress.rows.map((ms) => {
+                const mTasks = visibleTasks.filter((t) => t.milestoneId === ms.id);
                 const active = mTasks.filter((t) => t.step !== 'done' && t.step !== 'queued').length;
-                const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-                const isDone = total > 0 && done === total;
+                const queued = mTasks.filter((t) => t.step === 'queued').length;
+                const isDone = ms.isCompleted;
+                const isCur = ms.status === 'in_progress' && !isDone;
                 return (
                   <div
-                    key={m.id}
-                    class={`node-mini-card is-clickable ${active > 0 && !isDone ? 'is-cur' : ''} ${isDone ? 'is-done' : ''}`}
+                    key={ms.id}
+                    class={`node-mini-card is-clickable ${isCur ? 'is-cur' : ''} ${isDone ? 'is-done' : ''}`}
+                    title={`${ms.title} (${ms.done}/${ms.total} · ${ms.pct}%)`}
                     onClick={() => onJumpTab?.('plan')}
                   >
                     <div class="task-card-top">
-                      <b>{m.title}</b>
-                      <span class={`badge ${isDone ? 'done' : active > 0 ? 'working' : ''}`}>
-                        {done}/{total} · {pct}%
+                      <b class="node-mini-title">{ms.title}</b>
+                      <span class={`badge ${isDone ? 'done' : isCur ? 'working' : ''}`}>
+                        {ms.done}/{ms.total} · {ms.pct}%
                       </span>
                     </div>
                     <div class="progress-track" style={{ margin: '5px 0 4px' }}>
-                      <div class="progress-fill" style={{ width: `${pct}%` }} />
+                      <div class="progress-fill" style={{ width: `${ms.pct}%` }} />
                     </div>
                     <div style={{ fontSize: '10px', fontFamily: 'var(--font-mono)', color: 'var(--text-dim)' }}>
                       {lang === 'zh'
-                        ? `${mItems.length} 功能 · ${active} 进行中 · ${mTasks.filter((t) => t.step === 'queued').length} 排队`
-                        : `${mItems.length} features · ${active} active · ${mTasks.filter((t) => t.step === 'queued').length} queued`}
+                        ? `${ms.total} 条目 · ${active} 进行中 · ${queued} 排队`
+                        : `${ms.total} items · ${active} active · ${queued} queued`}
                     </div>
                   </div>
                 );
@@ -631,7 +669,7 @@ export function MissionView(props: MissionViewProps) {
             <b>
               {overallProgress.done.toLocaleString()} / {overallProgress.total.toLocaleString()}
             </b>{' '}
-            {uiT(lang, 'pipeDone').toUpperCase()} · <span class="is-rose">{pendingVerify.length}</span>{' '}
+            {uiT(lang, 'pipeDone').toUpperCase()} · <span class={pendingVerify.length > 0 ? 'is-amber' : ''}>{pendingVerify.length}</span>{' '}
             {uiT(lang, 'pipeVerify').toUpperCase()}
           </div>
           <div class="hero-sub-line">{uiT(lang, 'heroSubCaption')}</div>
@@ -726,20 +764,14 @@ export function MissionView(props: MissionViewProps) {
                 }
               >
                 <span class="deputy-k">{lang === 'zh' ? '并发槽位' : 'CONCURRENCY'}</span>
-                <span class={`deputy-v ${workingAgents >= maxSlots ? 'is-rose' : workingAgents > 0 ? 'is-mint' : ''}`}>
+                <span class={`deputy-v ${concurrencyCls}`}>
                   <span class="slot-segs">
                     {Array.from({ length: Math.min(maxSlots, 16) }, (_, i) => {
                       const lit = Math.round((workingAgents / maxSlots) * Math.min(maxSlots, 16));
                       return (
                         <i
                           key={i}
-                          class={
-                            i < lit
-                              ? workingAgents >= maxSlots
-                                ? 'is-rose'
-                                : 'is-mint'
-                              : ''
-                          }
+                          class={i < lit ? concurrencyCls || 'is-mint' : ''}
                         />
                       );
                     })}
@@ -816,7 +848,7 @@ export function MissionView(props: MissionViewProps) {
               {activeTask ? (
                 <>
                   <span>#{activeTask.id}</span>
-                  <span class={`focus-step-pill ${activeTask.step === 'working' ? 'is-mint' : activeTask.step === 'blocked' || activeTask.step === 'verify' ? 'is-rose' : ''}`}>
+                  <span class={`focus-step-pill ${toneToCls(resolveTaskStepTone(activeTask.step))}`}>
                     {uiStep(lang, activeTask.step)}
                   </span>
                 </>
@@ -961,7 +993,7 @@ export function MissionView(props: MissionViewProps) {
                     <span>
                       {lang === 'zh' ? '审' : 'R'} <b>{pipeRevTotal}</b>
                     </span>
-                    <span class="is-rose">
+                    <span class="is-amber">
                       {lang === 'zh' ? '验' : 'V'} <b>{pipeVerifyTotal}</b>
                     </span>
                     <span class="is-mint">
@@ -999,17 +1031,7 @@ export function MissionView(props: MissionViewProps) {
                     <span class={`route-owner ${ownerName ? '' : 'is-empty'}`}>
                       {ownerName ? `@${ownerName}` : '—'}
                     </span>
-                    <span
-                      class={`route-step ${
-                        t.step === 'done' || t.step === 'working'
-                          ? 'is-mint'
-                          : t.step === 'dispatched'
-                          ? 'is-disp'
-                          : t.step === 'verify' || t.step === 'blocked'
-                          ? 'is-rose'
-                          : ''
-                      }`}
-                    >
+                    <span class={`route-step ${toneToCls(resolveTaskStepTone(t.step))}`}>
                       {uiStep(lang, t.step)}
                     </span>
                   </div>
@@ -1194,7 +1216,7 @@ export function MissionView(props: MissionViewProps) {
             </div>
             <div class="gate-pills">
               <span class="gate-pill is-mint">{lang === 'zh' ? 'WT 隔离' : 'WT ISO'}</span>
-              <span class={`gate-pill ${reviewerCount > 0 ? 'is-mint' : 'is-rose'}`}>
+              <span class={`gate-pill ${reviewerCount > 0 ? 'is-mint' : 'is-amber'}`}>
                 {lang === 'zh' ? `独立审 ${reviewerCount}` : `REV ${reviewerCount}`}
               </span>
               <span class={`gate-pill ${blockerIssues > 0 ? 'is-rose' : 'is-mint'}`}>

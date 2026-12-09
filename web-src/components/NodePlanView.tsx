@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'preact/hooks';
+import { computeMilestoneProgress } from '../../src/core/homeMetrics.js';
 import type {
   Language,
   NodePlanOverview,
@@ -182,42 +183,45 @@ export function NodePlanView({
           onClick={() => onOpenTaskDossier?.(task)}
         >
           <span class={`live-step-dot tone-${tone}`} />
-          <span class={`badge ${task.step}`}>#{task.id} · {uiStep(lang, task.step)}</span>
+          <span class={`badge ${task.step}`}>#{task.id}</span>
           {phaseTag && <span class="badge">{phaseTag}</span>}
           <span class={`badge ${task.priority.toLowerCase()}`}>{task.priority}</span>
-          <span class="live-task-title">{task.title}</span>
-          {unmetDeps.length > 0 && (
-            <span class="badge queued" title={lang === 'zh' ? '等待前置任务完成' : 'Waiting on dependencies'}>
-              {lang === 'zh'
-                ? `等 ${unmetDeps.map((d) => `#${d}`).join(',')}`
-                : `waits ${unmetDeps.map((d) => `#${d}`).join(',')}`}
-            </span>
-          )}
-          {ownerInfo.name ? (
-            <button
-              type="button"
-              class={`agent-live-pill is-${ownerPane?.status ?? 'idle'}`}
-              title={
-                ownerPane
-                  ? `@${ownerInfo.name} · ${uiAgentStatus(lang, ownerPane.status)}`
-                  : `@${ownerInfo.name}`
-              }
-              onClick={(e) => {
-                e.stopPropagation();
-                if (ownerPane && onOpenAgentDossier) {
-                  onOpenAgentDossier(ownerPane);
-                } else {
-                  onOpenTaskDossier?.(task);
+          <span class="live-task-title" title={task.title}>{task.title}</span>
+          <span class="live-task-right">
+            {unmetDeps.length > 0 && (
+              <span class="badge queued" title={lang === 'zh' ? '等待前置任务完成' : 'Waiting on dependencies'}>
+                {lang === 'zh'
+                  ? `等 ${unmetDeps.map((d) => `#${d}`).join(',')}`
+                  : `waits ${unmetDeps.map((d) => `#${d}`).join(',')}`}
+              </span>
+            )}
+            <span class={`badge ${task.step}`}>{uiStep(lang, task.step)}</span>
+            {ownerInfo.name ? (
+              <button
+                type="button"
+                class={`agent-live-pill is-${ownerPane?.status ?? 'idle'}`}
+                title={
+                  ownerPane
+                    ? `@${ownerInfo.name} · ${uiAgentStatus(lang, ownerPane.status)}`
+                    : `@${ownerInfo.name}`
                 }
-              }}
-            >
-              <i class={`agent-live-dot is-${ownerPane?.status ?? 'idle'}`} />
-              <span>@{ownerInfo.name}</span>
-              {ownerPane && <small>{uiAgentStatus(lang, ownerPane.status)}</small>}
-            </button>
-          ) : (
-            <span class="badge">{uiT(lang, 'unassigned')}</span>
-          )}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (ownerPane && onOpenAgentDossier) {
+                    onOpenAgentDossier(ownerPane);
+                  } else {
+                    onOpenTaskDossier?.(task);
+                  }
+                }}
+              >
+                <i class={`agent-live-dot is-${ownerPane?.status ?? 'idle'}`} />
+                <span>@{ownerInfo.name}</span>
+                {ownerPane && <small>{uiAgentStatus(lang, ownerPane.status)}</small>}
+              </button>
+            ) : (
+              <span class="badge unassigned">{lang === 'zh' ? '待分派' : 'Unassigned'}</span>
+            )}
+          </span>
         </div>
       );
     };
@@ -285,53 +289,62 @@ export function NodePlanView({
           </div>
         </section>
 
-        {/* Live Milestone Progress Cards */}
+        {/* Live Milestone Progress Cards (D8: full-item progress) */}
         <section class="node-timeline-row">
-          {milestoneBuckets.map((ms) => {
-            const msTasks = tasks.filter((t) =>
-              ms.id === '_unassigned' ? !t.milestoneId || !milestoneSet.has(t.milestoneId) : t.milestoneId === ms.id,
-            );
-            const msItems = plan.items.filter((it) =>
-              ms.id === '_unassigned' ? !it.milestone || !milestoneSet.has(it.milestone) : it.milestone === ms.id,
-            );
-            const total = msTasks.length > 0 ? msTasks.length : msItems.length;
-            const done =
-              msTasks.length > 0
-                ? msTasks.filter((t) => t.step === 'done').length
-                : msItems.filter((it) => it.status === 'done').length;
-            const working = msTasks.filter((t) => t.step === 'working' || t.step === 'dispatched').length;
-            const reviewing = msTasks.filter((t) => t.step === 'delivered' || t.step === 'in_review' || t.step === 'verify').length;
-            const queued = msTasks.filter((t) => t.step === 'queued').length;
-            const blocked = msTasks.filter((t) => t.step === 'blocked').length;
-            const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-            const isDone = total > 0 && done === total;
-            const isSel = selectedMsId === ms.id;
-            return (
-              <button
-                key={ms.id}
-                type="button"
-                class={`node-tl-card ${isSel ? 'is-sel' : ''} ${isDone ? 'is-done' : working + reviewing > 0 ? 'is-cur' : ''}`}
-                onClick={() => setSelectedMsId((prev) => (prev === ms.id ? null : ms.id))}
-              >
-                <div class="task-card-top">
-                  <b>{ms.title}</b>
-                  <span class={`badge ${isDone ? 'done' : working + reviewing > 0 ? 'working' : ''}`}>
-                    {done}/{total} · {pct}%
-                  </span>
-                </div>
-                <div class="progress-track" style={{ margin: '6px 0' }}>
-                  <div class="progress-fill" style={{ width: `${pct}%` }} />
-                </div>
-                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', fontSize: '10px', fontFamily: 'var(--font-mono)', color: 'var(--text-secondary)' }}>
-                  <span>{lang === 'zh' ? `${msItems.length} 功能` : `${msItems.length} feat`}</span>
-                  {working > 0 && <span style={{ color: 'var(--accent-bright)' }}>{lang === 'zh' ? `${working} 执行` : `${working} run`}</span>}
-                  {reviewing > 0 && <span style={{ color: 'var(--warn)' }}>{lang === 'zh' ? `${reviewing} 审/验` : `${reviewing} rev`}</span>}
-                  {queued > 0 && <span>{lang === 'zh' ? `${queued} 排队` : `${queued} q`}</span>}
-                  {blocked > 0 && <span style={{ color: 'var(--danger)' }}>{lang === 'zh' ? `${blocked} 阻塞` : `${blocked} blk`}</span>}
-                </div>
-              </button>
-            );
-          })}
+          {(() => {
+            const msSummary = computeMilestoneProgress(plan.milestones, plan.items, tasks, {
+              currentMilestone: plan.currentMilestone ?? null,
+              nodePlan: nodePlan ?? null,
+            });
+            const summaryById = new Map(msSummary.rows.map((r) => [r.id, r]));
+            return milestoneBuckets.map((ms) => {
+              const msTasks = tasks.filter((t) =>
+                ms.id === '_unassigned' ? !t.milestoneId || !milestoneSet.has(t.milestoneId) : t.milestoneId === ms.id,
+              );
+              const msItems = plan.items.filter((it) =>
+                ms.id === '_unassigned' ? !it.milestone || !milestoneSet.has(it.milestone) : it.milestone === ms.id,
+              );
+              const calc = summaryById.get(ms.id);
+              const total = calc ? calc.total : msItems.length > 0 ? msItems.length : msTasks.length;
+              const done = calc
+                ? calc.done
+                : msItems.length > 0
+                ? msItems.filter((it) => it.status === 'done').length
+                : msTasks.filter((t) => t.step === 'done').length;
+              const working = msTasks.filter((t) => t.step === 'working' || t.step === 'dispatched').length;
+              const reviewing = msTasks.filter((t) => t.step === 'delivered' || t.step === 'in_review' || t.step === 'verify').length;
+              const queued = msTasks.filter((t) => t.step === 'queued').length;
+              const blocked = msTasks.filter((t) => t.step === 'blocked').length;
+              const pct = calc ? calc.pct : total > 0 ? Math.round((done / total) * 100) : 0;
+              const isDone = total > 0 && done >= total;
+              const isSel = selectedMsId === ms.id;
+              return (
+                <button
+                  key={ms.id}
+                  type="button"
+                  class={`node-tl-card ${isSel ? 'is-sel' : ''} ${isDone ? 'is-done' : working + reviewing > 0 || calc?.status === 'in_progress' ? 'is-cur' : ''}`}
+                  onClick={() => setSelectedMsId((prev) => (prev === ms.id ? null : ms.id))}
+                >
+                  <div class="task-card-top">
+                    <b>{ms.title}</b>
+                    <span class={`badge ${isDone ? 'done' : working + reviewing > 0 || calc?.status === 'in_progress' ? 'working' : ''}`}>
+                      {done}/{total} · {pct}%
+                    </span>
+                  </div>
+                  <div class="progress-track" style={{ margin: '6px 0' }}>
+                    <div class="progress-fill" style={{ width: `${pct}%` }} />
+                  </div>
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', fontSize: '10px', fontFamily: 'var(--font-mono)', color: 'var(--text-secondary)' }}>
+                    <span>{lang === 'zh' ? `${msItems.length} 功能` : `${msItems.length} feat`}</span>
+                    {working > 0 && <span style={{ color: 'var(--ok)' }}>{lang === 'zh' ? `${working} 执行` : `${working} run`}</span>}
+                    {reviewing > 0 && <span style={{ color: 'var(--warn)' }}>{lang === 'zh' ? `${reviewing} 审/验` : `${reviewing} rev`}</span>}
+                    {queued > 0 && <span>{lang === 'zh' ? `${queued} 排队` : `${queued} q`}</span>}
+                    {blocked > 0 && <span style={{ color: 'var(--danger)' }}>{lang === 'zh' ? `${blocked} 阻塞` : `${blocked} blk`}</span>}
+                  </div>
+                </button>
+              );
+            });
+          })()}
         </section>
 
         {/* Step Filter Bar */}

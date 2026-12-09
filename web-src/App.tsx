@@ -708,6 +708,11 @@ export function App() {
     displayData?.issues?.filter((i) => !i.closed && (i.severity === 'blocker' || i.severity === 'high')).length ?? 0;
   // D9: Count concurrency strictly from live sessions actually in 'working' status (same source as Deputy Watcher).
   const activeAgentsCount = countLiveWorkingSessions(displayData?.paneHealth ?? []);
+  // D24: Track abnormal (blocked / timeout) and warning sessions for semantic concurrency color.
+  const abnormalAgentsCount =
+    displayData?.paneHealth.filter((p) => p.status === 'blocked' || p.quietLevel === 'bad').length ?? 0;
+  const warnAgentsCount =
+    displayData?.paneHealth.filter((p) => p.quietLevel === 'warn' && p.status !== 'blocked').length ?? 0;
   const openIssuesTotal = displayData?.issues?.filter((i) => !i.closed).length ?? 0;
   const rawVerifyQueueCount = displayData?.verifyQueue.filter((v) => v.status === 'pending').length ?? 0;
   const verifyPendingCount = activePipeline
@@ -786,6 +791,8 @@ export function App() {
               overallPct={overallProgressKpi.pct}
               agentCount={displayData.paneHealth.length}
               activeAgents={activeAgentsCount}
+              abnormalAgents={abnormalAgentsCount}
+              warnAgents={warnAgentsCount}
               maxConcurrentWorkers={maxConcurrentWorkersKpi}
               openIssues={openIssuesTotal}
               blockerCount={blockerCountKpi}

@@ -12,6 +12,9 @@ import {
   formatEventTimeShort,
   formatSeatModelShort,
   formatShortSessionId,
+  partitionTasksByAssignee,
+  resolveConcurrencyTone,
+  resolveTaskStepTone,
 } from '../src/core/homeMetrics.js';
 import { HubRepository } from '../src/db/repository.js';
 import { startTmpaServer } from '../src/server/http.js';
@@ -287,5 +290,53 @@ describe('D7-D12 & D17 homepage telemetry fixes', () => {
     assert.equal(formatSeatModelShort('pi · DeepSeek v4 flash'), 'DeepSeek v4');
     assert.equal(formatSeatModelShort(''), null);
     assert.match(formatEventTimeShort(1796813553.7), /^\d{2}:\d{2}$/);
+  });
+
+  it('D22: imports task assignee field cleanly and partitions assigned vs pending-assignment tasks', () => {
+    const dir = makeTempDir();
+    const repo = HubRepository.init(dir, { name: 'assignee-import', runtime: 'mcp', autoDispatch: false });
+    try {
+      repo.importBundle({
+        version: 1,
+        source: 'external-tasks',
+        tasks: [
+          { externalId: 't-1', title: 'Assigned via assignee', step: 'working', assignee: 'core-asr', priority: 'P1' },
+          { externalId: 't-2', title: 'Assigned via legacy agent', step: 'queued', agent: 'win-ui', priority: 'P2' },
+          { externalId: 't-3', title: 'Truly unassigned item', step: 'queued', priority: 'P2' },
+        ],
+      });
+      const tasks = repo.getTasks().tasks;
+      assert.equal(tasks.find((t) => t.externalId === 't-1')?.agent, 'core-asr');
+      assert.equal(tasks.find((t) => t.externalId === 't-2')?.agent, 'win-ui');
+      assert.equal(tasks.find((t) => t.externalId === 't-3')?.agent, null);
+
+      const partitioned = partitionTasksByAssignee(tasks);
+      assert.equal(partitioned.assigned.length, 2);
+      assert.equal(partitioned.unassigned.length, 1);
+      assert.equal(partitioned.unassigned[0].externalId, 't-3');
+    } finally {
+      repo.close();
+    }
+  });
+
+  it('D24: enforces unified color semantics (green=normal active, amber=waiting/warn, red=abnormal/error)', () => {
+    // Full capacity 16/16 running normally MUST be green ('ok'), NOT red
+    assert.equal(resolveConcurrencyTone(16, 0, 0), 'ok');
+    assert.equal(resolveConcurrencyTone(3, 0, 0), 'ok');
+    assert.equal(resolveConcurrencyTone(0, 0, 0), 'neutral');
+    // Quiet warning -> amber
+    assert.equal(resolveConcurrencyTone(16, 0, 1), 'amber');
+    // Blocked / timeout / failed -> red ('danger')
+    assert.equal(resolveConcurrencyTone(16, 1, 0), 'danger');
+    assert.equal(resolveConcurrencyTone(0, 1, 2), 'danger');
+
+    // Task step tones
+    assert.equal(resolveTaskStepTone('working'), 'ok');
+    assert.equal(resolveTaskStepTone('done'), 'ok');
+    assert.equal(resolveTaskStepTone('verify'), 'amber');
+    assert.equal(resolveTaskStepTone('in_review'), 'amber');
+    assert.equal(resolveTaskStepTone('dispatched'), 'amber');
+    assert.equal(resolveTaskStepTone('blocked'), 'danger');
+    assert.equal(resolveTaskStepTone('queued'), 'neutral');
   });
 });
