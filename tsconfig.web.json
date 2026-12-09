@@ -10,5 +10,5 @@
     "skipLibCheck": true,
     "lib": ["ES2022", "DOM", "DOM.Iterable"]
   },
-  "include": ["web-src/**/*.ts", "web-src/**/*.tsx", "src/types.ts", "src/core/derive.ts", "src/core/demoSeed.ts"]
+  "include": ["web-src/**/*.ts", "web-src/**/*.tsx", "src/types.ts", "src/core/derive.ts", "src/core/demoSeed.ts", "src/core/haloPerf.ts"]
 }

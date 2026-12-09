@@ -55,6 +55,8 @@ interface TopBarProps {
   onToggleSfx: () => void;
   bgmEnabled: boolean;
   onToggleBgm: () => void;
+  animationsEnabled: boolean;
+  onToggleAnimations: () => void;
   tab: ActiveTab;
   onTab: (tab: ActiveTab) => void;
   lang: Language;
@@ -95,6 +97,8 @@ export function TopBar(props: TopBarProps) {
     onToggleSfx,
     bgmEnabled,
     onToggleBgm,
+    animationsEnabled,
+    onToggleAnimations,
     tab,
     onTab,
     lang,
@@ -361,6 +365,16 @@ export function TopBar(props: TopBarProps) {
 
               <button
                 type="button"
+                data-testid="anim-toggle"
+                aria-pressed={animationsEnabled}
+                class={`btn btn-hud ${animationsEnabled ? 'is-on' : ''}`}
+                onClick={onToggleAnimations}
+              >
+                {animationsEnabled ? `◉ ${uiT(lang, 'animOn')}` : `○ ${uiT(lang, 'animOff')}`}
+              </button>
+
+              <button
+                type="button"
                 class={`btn btn-hud ${bgmEnabled ? 'is-on' : ''}`}
                 onClick={onToggleBgm}
               >
@@ -401,6 +415,16 @@ export function TopBar(props: TopBarProps) {
           >
             {uiT(lang, 'tabIssues')}
             {openIssues > 0 ? ` ${openIssues}` : ''}
+          </button>
+
+          <button
+            type="button"
+            data-testid="anim-toggle"
+            aria-pressed={animationsEnabled}
+            class={`btn-mono ${animationsEnabled ? 'is-mint' : ''}`}
+            onClick={onToggleAnimations}
+          >
+            {animationsEnabled ? `◉ ${uiT(lang, 'animOn')}` : `○ ${uiT(lang, 'animOff')}`}
           </button>
 
           <div class="views-anchor">

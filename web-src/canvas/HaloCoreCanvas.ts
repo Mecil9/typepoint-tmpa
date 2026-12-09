@@ -1,5 +1,17 @@
 import type { Event, EventKind, IssueRecord, Language, PaneHealthRow, PlanItem, Task } from '../../src/types.js';
 import {
+  ClaimAnimationQueue,
+  FrameCadenceController,
+  PhysicsSleepTracker,
+  SpatialGrid,
+  applyCardRepulsionGrid,
+  fastIntHash01,
+  partitionInnerBubbles,
+  resolveOrbCollisionsGrid,
+  type FrameCadenceMode,
+  type InnerBubbleItem,
+} from '../../src/core/haloPerf.js';
+import {
   DEPUTY_RGB,
   ORCHESTRATOR_RGB,
   hashSeed,
@@ -21,6 +33,7 @@ export interface HaloVisualOptions {
   dimmed: boolean;
   speed?: number;
   cinemaMode?: boolean;
+  animationsEnabled?: boolean;
 }
 
 export interface HaloBeam {
@@ -60,6 +73,8 @@ interface InnerNodeHit {
   taskId?: number;
   milestoneId?: string | null;
   squeezing: boolean;
+  isCluster?: boolean;
+  clusterCount?: number;
 }
 
 interface ControllerHit {
@@ -192,6 +207,7 @@ interface RingSlotItem {
   step: string;
   tone: 'mint' | 'rose' | 'lavender' | 'white' | 'silver';
   seed: number;
+  seedInt: number;
   isActive: boolean;
   isWorking: boolean;
   isBlocked: boolean;
@@ -199,7 +215,8 @@ interface RingSlotItem {
   statusText: string;
   tipText: string;
   priorityWeight: number;
-  elapsedSec: number;
+  sinceSec: number | null;
+  fallbackElapsedSec: number;
   evtCount: number;
   accentRgb: string;
 }
@@ -336,7 +353,46 @@ export class HaloCoreCanvas {
     dimmed: false,
     speed: 1,
     cinemaMode: false,
+    animationsEnabled: true,
   };
+
+  // Derived data caches (computed on setData/state transitions, NOT per frame)
+  private cacheDirty = true;
+  private cachedHierarchy: {
+    orchestrator: PaneHealthRow | null;
+    deputy: PaneHealthRow | null;
+    workers: PaneHealthRow[];
+  } = { orchestrator: null, deputy: null, workers: [] };
+  private cachedRingItems: RingSlotItem[] = [];
+  private cachedWorkingRatio = 0;
+  private cachedInnerItems: InnerBubbleItem[] = [];
+  private cachedInnerActiveCount = 0;
+  private cachedInnerClusterCount = 0;
+  private cachedInnerTotalSource = 0;
+  private cachedHandoffEdges: Array<{ from: string; to: string; kind: EventKind }> = [];
+  private visibleSlotByAgent = new Map<string, RingCardSlot>();
+  private frameFocus: { hasFocus: boolean; focusedAgent: string | null; focusedTaskId: number | undefined } = {
+    hasFocus: false,
+    focusedAgent: null,
+    focusedTaskId: undefined,
+  };
+  private hoveredNodeHit: InnerNodeHit | null = null;
+
+  // Spatial-grid repulsion, physics sleep trackers, claim queue & idle cadence
+  private readonly cardSpatialGrid = new SpatialGrid();
+  private readonly orbSpatialGrid = new SpatialGrid();
+  private readonly cardPhysicsSleep = new PhysicsSleepTracker(0.6, 0.35, 6);
+  private readonly innerPhysicsSleep = new PhysicsSleepTracker(0.8, 0.25, 8);
+  private readonly claimQueue = new ClaimAnimationQueue(3);
+  private readonly cadence = new FrameCadenceController(performance.now(), 10_000, 166, 1_000);
+  private lastCadenceMode: FrameCadenceMode = 'active';
+  private staticRenderRafId: number | null = null;
+  private lastRingScrollForPhysics = 0;
+  private lastEventSignature = '';
+
+  // Offscreen sprite caches to avoid per-frame rotated glyph rasterization & radial gradient churn
+  private bandCardHeaderCache = new Map<string, { canvas: HTMLCanvasElement; w: number; h: number }>();
+  private innerOrbSpriteCache = new Map<string, { canvas: HTMLCanvasElement; logicalSize: number }>();
 
   private activeSlots: ActiveBeamSlot[] = [];
   private totalActiveCandidateCount = 0;
@@ -420,6 +476,7 @@ export class HaloCoreCanvas {
 
   private width = 1280;
   private height = 720;
+  private backingHeight = 720;
   private dpr = 1;
   private bloomW = 540;
   private bloomH = 304;
@@ -495,7 +552,7 @@ export class HaloCoreCanvas {
     onSelectTask?: (taskId: number) => void,
   ) {
     this.canvas = canvas;
-    const context = canvas.getContext('2d', { alpha: true });
+    const context = canvas.getContext('2d', { alpha: false });
     if (!context) {
       throw new Error('2D canvas context unavailable');
     }
@@ -516,7 +573,7 @@ export class HaloCoreCanvas {
     };
 
     const tagPrefixes = ['o', 'n', 'x', '00'];
-    for (let i = 0; i < 360; i += 1) {
+    for (let i = 0; i < 180; i += 1) {
       const s1 = halton(i + 17, 2);
       const s2 = halton(i + 17, 3);
       const s3 = hashSeed(`ang-${i * 79 + 11}`);
@@ -553,7 +610,7 @@ export class HaloCoreCanvas {
         rose: i % 7 === 0,
       });
     }
-    for (let i = 0; i < 420; i += 1) {
+    for (let i = 0; i < 220; i += 1) {
       const s1 = halton(i + 31, 2);
       const s2 = halton(i + 31, 3);
       const s3 = hashSeed(`jsh-w-${i * 89 + 17}`);
@@ -574,13 +631,49 @@ export class HaloCoreCanvas {
       typeof window !== 'undefined' &&
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const now = performance.now();
+    this.cadence.setAnimationsEnabled(!this.reducedMotion && this.opts.animationsEnabled !== false, now);
+    this.cadence.setHidden(typeof document !== 'undefined' ? document.hidden : false, now);
 
     this.updateSize();
     this.currentCy = this.height * 0.345;
     this.bindEvents();
     (this.canvas as unknown as { __haloDebug?: () => unknown }).__haloDebug = () => this.getLayoutSnapshot();
-    this.renderFrame(performance.now(), 0);
-    if (!this.reducedMotion) {
+    this.rebuildDerivedCache();
+    this.renderFrame(now, 0);
+    if (this.isAnimationLoopActive()) {
+      this.startLoop();
+    }
+  }
+
+  private isAnimationLoopActive(): boolean {
+    return !this.destroyed && this.opts.animationsEnabled !== false && !(typeof document !== 'undefined' && document.hidden);
+  }
+
+  private stopLoop(): void {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+  }
+
+  private requestStaticRender(): void {
+    if (this.destroyed || this.rafId !== null || this.staticRenderRafId !== null) return;
+    this.staticRenderRafId = requestAnimationFrame((now) => {
+      this.staticRenderRafId = null;
+      if (this.destroyed) return;
+      this.renderFrame(now, 0);
+    });
+  }
+
+  private wakeFromEvent(now = performance.now()): void {
+    this.cadence.markActivity(now);
+    this.cardPhysicsSleep.wake();
+    this.innerPhysicsSleep.wake();
+    if (this.opts.animationsEnabled === false) {
+      this.requestStaticRender();
+    } else if (this.isAnimationLoopActive() && this.rafId === null) {
+      this.lastFrameMs = now;
       this.startLoop();
     }
   }
@@ -621,7 +714,20 @@ export class HaloCoreCanvas {
       targetAgent: string | null;
       accentRgb?: string;
       state: 'spawning' | 'pool' | 'absorbing';
+      isCluster?: boolean;
+      clusterCount?: number;
     }>;
+    perf: {
+      animationsEnabled: boolean;
+      cadenceMode: FrameCadenceMode;
+      activeBubbles: number;
+      clusterBubbles: number;
+      totalSourceItems: number;
+      claimActive: number;
+      claimPending: number;
+      cardPhysicsSettled: boolean;
+      innerPhysicsSettled: boolean;
+    };
   } {
     const ringAgentColors: Record<string, string> = {};
     for (const [k, v] of this.agentColorMap.entries()) {
@@ -702,7 +808,20 @@ export class HaloCoreCanvas {
         targetAgent: n.targetAgent,
         accentRgb: n.accentRgb,
         state: n.state,
+        isCluster: n.isCluster,
+        clusterCount: n.clusterCount,
       })),
+      perf: {
+        animationsEnabled: this.opts.animationsEnabled !== false,
+        cadenceMode: this.lastCadenceMode,
+        activeBubbles: this.cachedInnerActiveCount,
+        clusterBubbles: this.cachedInnerClusterCount,
+        totalSourceItems: this.cachedInnerTotalSource,
+        claimActive: this.claimQueue.activeCount,
+        claimPending: this.claimQueue.pendingCount,
+        cardPhysicsSettled: this.cardPhysicsSleep.isSettled(),
+        innerPhysicsSettled: this.innerPhysicsSleep.isSettled(),
+      },
     };
   }
 
@@ -752,16 +871,20 @@ export class HaloCoreCanvas {
   };
 
   private readonly handleVisibility = (): void => {
+    const now = performance.now();
+    this.cadence.setHidden(document.hidden, now);
     if (document.hidden) {
-      if (this.rafId !== null) {
-        cancelAnimationFrame(this.rafId);
-        this.rafId = null;
-      }
+      this.lastCadenceMode = 'background';
+      this.stopLoop();
       return;
     }
-    this.lastFrameMs = performance.now();
-    if (!this.reducedMotion && !this.destroyed && this.rafId === null) {
+    this.lastFrameMs = now;
+    this.cardPhysicsSleep.wake();
+    this.innerPhysicsSleep.wake();
+    if (this.isAnimationLoopActive() && this.rafId === null) {
       this.startLoop();
+    } else if (this.opts.animationsEnabled === false) {
+      this.requestStaticRender();
     }
   };
 
@@ -1029,13 +1152,14 @@ export class HaloCoreCanvas {
   }
 
   private triggerDeputyBurst(): void {
+    this.wakeFromEvent();
     this.lastEmitterPulse = 1.0;
     this.triggerOrchestratorCommand(DEPUTY_RGB);
-    // Find nearest pool orb and pull it into absorption
+    // Find nearest individual pool orb and pull it into absorption
     let bestKey: string | null = null;
     let bestX = -Infinity;
     for (const h of this.innerNodeHits) {
-      if (h.state === 'pool' && h.x > bestX) {
+      if (h.state === 'pool' && !h.isCluster && h.x > bestX) {
         bestX = h.x;
         bestKey = h.key;
       }
@@ -1063,6 +1187,7 @@ export class HaloCoreCanvas {
     this.gearPhase += dSlots * 0.025;
     this.manualScrollVel = Math.max(-14, Math.min(14, this.manualScrollVel + dSlots * 3.8));
     this.ringKineticBoost = Math.min(2.4, this.ringKineticBoost + Math.min(0.28, Math.abs(normDelta) * 0.002));
+    this.wakeFromEvent();
   };
 
   private readonly handlePointerDown = (ev: PointerEvent): void => {
@@ -1082,6 +1207,7 @@ export class HaloCoreCanvas {
     this.dragMoved = false;
     this.userCameraYieldTimer = 2.8;
     soundFx.unlock();
+    this.wakeFromEvent();
   };
 
   private readonly handlePointerMove = (ev: PointerEvent): void => {
@@ -1105,6 +1231,7 @@ export class HaloCoreCanvas {
     this.dragLastY = sy;
     this.dragLastMs = now;
     this.canvas.style.cursor = 'grabbing';
+    this.wakeFromEvent(now);
   };
 
   private readonly handlePointerUp = (ev: PointerEvent): void => {
@@ -1165,6 +1292,7 @@ export class HaloCoreCanvas {
     } else {
       this.canvas.style.cursor = 'crosshair';
     }
+    this.wakeFromEvent();
   };
 
   private readonly handleMouseLeave = (): void => {
@@ -1177,9 +1305,13 @@ export class HaloCoreCanvas {
     this.hoveredNodeKey = null;
     this.hoveredController = null;
     this.canvas.style.cursor = 'crosshair';
+    if (this.opts.animationsEnabled === false) {
+      this.requestStaticRender();
+    }
   };
 
   private readonly handleClick = (ev: MouseEvent): void => {
+    this.wakeFromEvent();
     if (this.dragMoved) {
       this.dragMoved = false;
       return;
@@ -1213,7 +1345,9 @@ export class HaloCoreCanvas {
     const nHit = this.hitTestInnerNode(sx, sy);
     if (nHit) {
       soundFx.playClick();
-      this.triggerOrbSqueeze(nHit.key);
+      if (!nHit.isCluster) {
+        this.triggerOrbSqueeze(nHit.key);
+      }
       if (nHit.taskId !== undefined && this.onSelectTask) {
         this.onSelectTask(nHit.taskId);
       }
@@ -1237,54 +1371,96 @@ export class HaloCoreCanvas {
     }
   };
 
-  private triggerOrbSqueeze(key: string): void {
+  private startOrbSqueezeNow(key: string): boolean {
     const body = this.innerNodeBodies.get(key);
-    if (!body || (body.squeezeState !== 'pool' && body.squeezeState !== 'spawning')) return;
+    if (!body || (body.squeezeState !== 'pool' && body.squeezeState !== 'spawning')) {
+      return false;
+    }
     const { cx, cy } = this.lastLayoutGeom;
     body.squeezeState = 'squeezing';
     body.squeezeT = 0;
     body.absorbStartX = body.x;
     body.absorbStartY = body.y;
-    const targetSlot = body.targetAgent
-      ? this.ringCardSlots.find((s) => s.item.agentName === body.targetAgent && Math.abs(s.angle) <= 0.55)
-      : undefined;
+    const targetSlot = body.targetAgent ? this.visibleSlotByAgent.get(body.targetAgent) : undefined;
     body.squeezeAngle = targetSlot
       ? targetSlot.angle
       : Math.max(-0.52, Math.min(0.52, Math.atan2(body.y - cy, body.x - cx)));
+    this.innerPhysicsSleep.wake();
+    return true;
+  }
+
+  private triggerOrbSqueeze(key: string): void {
+    if (key.startsWith('cluster-')) return;
+    if (this.opts.animationsEnabled === false) return;
+    const body = this.innerNodeBodies.get(key);
+    if (body && body.squeezeState === 'squeezing') return;
+    const canStartImmediately = this.claimQueue.enqueue(key);
+    if (canStartImmediately) {
+      if (!this.startOrbSqueezeNow(key)) {
+        // Orb body may not be spawned yet; keep it active so drawInnerCavity picks it up on next frame
+        // or if not in cache, rebuild cache so activeSqueezingKeys includes it.
+        this.cacheDirty = true;
+      }
+    }
+    this.wakeFromEvent();
+  }
+
+  private syncBackingHeight(): void {
+    const targetH = this.opts.cinemaMode ? this.height : Math.max(240, Math.round(this.height * 0.635) + 4);
+    const desiredPx = Math.round(targetH * this.dpr);
+    if (this.backingHeight === targetH && this.canvas.height === desiredPx) return;
+    this.backingHeight = targetH;
+    this.canvas.style.height = `${targetH}px`;
+    this.canvas.height = desiredPx;
+    this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
   }
 
   private updateSize(): void {
-    const rect = this.canvas.getBoundingClientRect();
-    this.width = Math.max(320, Math.round(rect.width || window.innerWidth));
-    this.height = Math.max(240, Math.round(rect.height || window.innerHeight));
+    this.width = Math.max(320, Math.round(window.innerWidth || this.canvas.clientWidth || 1280));
+    this.height = Math.max(240, Math.round(window.innerHeight || 720));
     this.dpr = Math.min(2, window.devicePixelRatio || 1);
     this.canvas.width = Math.round(this.width * this.dpr);
-    this.canvas.height = Math.round(this.height * this.dpr);
-    this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    this.backingHeight = 0;
+    this.syncBackingHeight();
 
     if (this.bloomCanvas) {
-      this.bloomW = Math.max(240, Math.round(this.width * 0.42));
-      this.bloomH = Math.max(160, Math.round(this.height * 0.42));
+      this.bloomW = Math.max(160, Math.round(this.width * 0.22));
+      this.bloomH = Math.max(100, Math.round(this.height * 0.22));
       this.bloomCanvas.width = this.bloomW;
       this.bloomCanvas.height = this.bloomH;
     }
 
-    if (this.reducedMotion) {
+    this.cardPhysicsSleep.wake();
+    this.innerPhysicsSleep.wake();
+    this.bandCardHeaderCache.clear();
+    this.innerOrbSpriteCache.clear();
+    if (this.opts.animationsEnabled === false) {
       this.renderFrame(performance.now(), 0);
     }
   }
 
   public setData(next: HaloData): void {
-    const sig = (next.tasks ?? []).map((t) => `${t.id}:${t.step}:${t.agent ?? ''}`).join('|');
+    const now = performance.now();
+    const tasks = next.tasks ?? [];
+    const sig = tasks.map((t) => `${t.id}:${t.step}:${t.agent ?? ''}`).join('|');
+    const latestEvt = next.recentEvents?.at(-1);
+    const evtSig = latestEvt ? `${latestEvt.n}:${latestEvt.ts}:${next.recentEvents?.length ?? 0}` : '';
+    const hasChanges =
+      (this.prevTaskSignature !== '' && sig !== this.prevTaskSignature) ||
+      (this.lastEventSignature !== '' && evtSig !== this.lastEventSignature);
+
     if (this.prevTaskSignature && sig !== this.prevTaskSignature) {
       // Any task transition energizes the ring automatically so the team looks alive!
       this.ringKineticBoost = Math.min(2.4, this.ringKineticBoost + 1.05);
       this.rimFlash = Math.min(1.1, this.rimFlash + 0.55);
-      const prevParts = new Map(this.prevTaskSignature.split('|').map((s) => {
-        const [id, step] = s.split(':');
-        return [id, step];
-      }));
-      for (const t of next.tasks ?? []) {
+      const prevParts = new Map(
+        this.prevTaskSignature.split('|').map((s) => {
+          const [id, step] = s.split(':');
+          return [id, step];
+        }),
+      );
+      for (let i = 0; i < tasks.length; i += 1) {
+        const t = tasks[i];
         if (prevParts.get(String(t.id)) !== t.step) {
           this.slotImpulses.set(`tk:${t.id}`, 1.0);
           if (t.agent) this.slotImpulses.set(`ag:${t.agent}`, 0.9);
@@ -1295,16 +1471,50 @@ export class HaloCoreCanvas {
       }
     }
     this.prevTaskSignature = sig;
+    this.lastEventSignature = evtSig;
     this.data = next;
-    if (this.reducedMotion) {
-      this.renderFrame(performance.now(), 0);
+    this.cacheDirty = true;
+    this.rebuildDerivedCache();
+    this.cardPhysicsSleep.wake();
+    this.innerPhysicsSleep.wake();
+
+    if (hasChanges) {
+      this.wakeFromEvent(now);
+    } else if (this.opts.animationsEnabled === false) {
+      this.requestStaticRender();
     }
   }
 
   public setVisualOptions(next: Partial<HaloVisualOptions>): void {
+    const now = performance.now();
+    const prevPreset = this.opts.preset;
+    const prevAnim = this.opts.animationsEnabled !== false;
+    const prevCinema = Boolean(this.opts.cinemaMode);
     this.opts = { ...this.opts, ...next };
-    if (this.reducedMotion) {
-      this.renderFrame(performance.now(), 0);
+    const nextAnim = this.opts.animationsEnabled !== false;
+
+    if (prevPreset !== this.opts.preset) {
+      this.cacheDirty = true;
+    }
+    if (prevCinema !== Boolean(this.opts.cinemaMode)) {
+      this.syncBackingHeight();
+    }
+
+    this.cadence.setAnimationsEnabled(nextAnim, now);
+    if (!nextAnim) {
+      this.lastCadenceMode = 'off';
+      this.stopLoop();
+      this.claimQueue.clear();
+      this.camPanX = 0;
+      this.camPanY = 0;
+      this.camScale = 1;
+      this.camBeatZoom = 0;
+      this.requestStaticRender();
+    } else if (!prevAnim && nextAnim) {
+      this.lastFrameMs = now;
+      this.wakeFromEvent(now);
+    } else {
+      this.cadence.markActivity(now);
     }
   }
 
@@ -1321,27 +1531,54 @@ export class HaloCoreCanvas {
       this.slotImpulses.set(`tk:${taskId}`, 1.0);
       this.triggerOrbSqueeze(`t-${taskId}`);
     }
+    this.wakeFromEvent();
+  }
+
+  private hasActiveVisualTransition(): boolean {
+    if (
+      this.claimQueue.activeCount > 0 ||
+      this.claimQueue.pendingCount > 0 ||
+      this.draggingRing ||
+      Math.abs(this.manualScrollVel) > 0.05 ||
+      this.ringKineticBoost > 0.05 ||
+      this.rimFlash > 0.05 ||
+      this.commandPulses.length > 0 ||
+      this.innerRipples.length > 0
+    ) {
+      return true;
+    }
+    for (const b of this.bubbleBodies.values()) {
+      if (b.exiting || !b.hasDocked || b.ejectT < 1) return true;
+    }
+    return false;
   }
 
   private startLoop(): void {
+    if (this.rafId !== null || this.destroyed) return;
     const step = (now: number): void => {
-      if (this.destroyed) return;
-      const rawDt = Math.max(0, Math.min(0.05, (now - this.lastFrameMs) / 1000));
-      this.lastFrameMs = now;
-      this.renderFrame(now, rawDt);
+      if (this.destroyed || this.opts.animationsEnabled === false) {
+        this.rafId = null;
+        return;
+      }
+      const decision = this.cadence.evaluate(now, this.hasActiveVisualTransition());
+      this.lastCadenceMode = decision.mode;
+      if (decision.render) {
+        this.lastFrameMs = now;
+        this.renderFrame(now, decision.dtSec);
+      }
       this.rafId = requestAnimationFrame(step);
     };
     this.rafId = requestAnimationFrame(step);
   }
 
   private updateKinematics(dt: number): { beat: number; surge: number; workingRatio: number; effDt: number } {
+    const animOn = this.opts.animationsEnabled !== false;
     const baseSpeed = Math.max(0.25, Math.min(2.4, this.opts.speed ?? 1));
     const dimSpeed = this.opts.dimmed ? 0.3 : 1.0;
-    const effDt = dt * baseSpeed * dimSpeed;
+    const effDt = animOn ? dt * baseSpeed * dimSpeed : 0;
 
-    // Real-time Team Busy Ratio controls ambient ring motion + bar activity
-    const workingCount = this.data.agents.filter((a) => a.status === 'working').length;
-    const workingRatio = this.data.agents.length === 0 ? 0 : workingCount / this.data.agents.length;
+    // Precomputed Team Busy Ratio (cached on setData, zero per-frame filter)
+    const workingRatio = this.cachedWorkingRatio;
 
     // Exponential decay of kinetic impulses (~2.6s tail for ring velocity, ~1.1s for rim flash)
     if (effDt > 0) {
@@ -1463,17 +1700,22 @@ export class HaloCoreCanvas {
     return { beat, surge, workingRatio, effDt };
   }
 
-  private resolveHierarchy(): {
-    orchestrator: PaneHealthRow | null;
-    deputy: PaneHealthRow | null;
-    workers: PaneHealthRow[];
-  } {
-    const orchName = this.data.orchestratorName || 'lead';
+  private rebuildDerivedCache(): void {
+    const lang = this.data.lang ?? 'en';
+    const tasks = this.data.tasks ?? [];
     const agents = this.data.agents ?? [];
+    const recentEvents = this.data.recentEvents ?? [];
+    const palette = PRESET_PALETTES[this.opts.preset] ?? PRESET_PALETTES.mono;
+
+    // 1. Hierarchy & working ratio
+    const orchName = this.data.orchestratorName || 'lead';
     let orchestrator: PaneHealthRow | null = null;
     let deputy: PaneHealthRow | null = null;
     const workers: PaneHealthRow[] = [];
-    for (const ag of agents) {
+    let workingCount = 0;
+    for (let i = 0; i < agents.length; i += 1) {
+      const ag = agents[i];
+      if (ag.status === 'working') workingCount += 1;
       if (!orchestrator && isOrchestratorAgent(ag, orchName)) {
         orchestrator = ag;
       } else if (!deputy && isDeputyAgent(ag, orchName)) {
@@ -1482,49 +1724,81 @@ export class HaloCoreCanvas {
         workers.push(ag);
       }
     }
-    return {
-      orchestrator,
-      deputy,
-      workers: workers.length > 0 ? workers : agents,
-    };
-  }
+    const resolvedWorkers = workers.length > 0 ? workers : agents;
+    this.cachedHierarchy = { orchestrator, deputy, workers: resolvedWorkers };
+    this.cachedWorkingRatio = agents.length === 0 ? 0 : workingCount / agents.length;
 
-  private buildRingItems(): RingSlotItem[] {
-    const lang = this.data.lang ?? 'en';
-    const tasks = this.data.tasks ?? [];
-    const { orchestrator, deputy, workers } = this.resolveHierarchy();
-    const recentEvents = this.data.recentEvents ?? [];
-    const nowSec = Date.now() / 1000;
-    const items: RingSlotItem[] = [];
-    this.agentColorMap.clear();
-    this.taskColorMap.clear();
-    this.agentColorMap.set(orchestrator?.name ?? (this.data.orchestratorName || 'lead'), ORCHESTRATOR_RGB);
-    if (deputy) {
-      this.agentColorMap.set(deputy.name, DEPUTY_RGB);
+    // 2. Index tasks by id and recentEvents by agent/task in a single O(T + E) pass
+    const taskById = new Map<number, Task>();
+    for (let i = 0; i < tasks.length; i += 1) {
+      taskById.set(tasks[i].id, tasks[i]);
     }
 
-    // Extract latest Agent -> Agent handoffs from active edges + recent events
+    const evtCountByAgent = new Map<string, number>();
+    const lastEvtByAgent = new Map<string, Event>();
+    const evtCountByTask = new Map<number, number>();
+    const lastEvtByTask = new Map<number, Event>();
     const latestOutgoing = new Map<string, { to: string; kind: EventKind; taskId?: number | string | null }>();
     const latestIncoming = new Map<string, { from: string; kind: EventKind; taskId?: number | string | null }>();
+
     for (const edge of this.data.activeEdges ?? []) {
       if (edge.from && edge.to && edge.from !== edge.to) {
         latestOutgoing.set(edge.from, { to: edge.to, kind: edge.kind, taskId: edge.taskId });
         latestIncoming.set(edge.to, { from: edge.from, kind: edge.kind, taskId: edge.taskId });
       }
     }
-    for (const ev of recentEvents) {
+    for (let i = 0; i < recentEvents.length; i += 1) {
+      const ev = recentEvents[i];
+      if (ev.who) {
+        evtCountByAgent.set(ev.who, (evtCountByAgent.get(ev.who) ?? 0) + 1);
+        lastEvtByAgent.set(ev.who, ev);
+      }
+      if (ev.task != null) {
+        evtCountByTask.set(ev.task, (evtCountByTask.get(ev.task) ?? 0) + 1);
+        lastEvtByTask.set(ev.task, ev);
+      }
       if (ev.who && ev.to && ev.who !== ev.to) {
         latestOutgoing.set(ev.who, { to: ev.to, kind: ev.kind, taskId: ev.task });
         latestIncoming.set(ev.to, { from: ev.who, kind: ev.kind, taskId: ev.task });
       }
     }
 
-    if (workers.length > 0) {
-      for (let agIdx = 0; agIdx < workers.length; agIdx += 1) {
-        const ag = workers[agIdx];
+    // Precompute handoff candidate edges (newest first, deduplicated)
+    const handoffSeen = new Set<string>();
+    const handoffs: Array<{ from: string; to: string; kind: EventKind }> = [];
+    for (let i = recentEvents.length - 1; i >= 0; i -= 1) {
+      const ev = recentEvents[i];
+      if (!ev.who || !ev.to || ev.who === ev.to) continue;
+      const pk = `${ev.who}->${ev.to}`;
+      if (handoffSeen.has(pk)) continue;
+      handoffSeen.add(pk);
+      handoffs.push({ from: ev.who, to: ev.to, kind: ev.kind });
+    }
+    for (const ed of this.data.activeEdges ?? []) {
+      if (!ed.from || !ed.to || ed.from === ed.to) continue;
+      const pk = `${ed.from}->${ed.to}`;
+      if (handoffSeen.has(pk)) continue;
+      handoffSeen.add(pk);
+      handoffs.push({ from: ed.from, to: ed.to, kind: ed.kind });
+    }
+    this.cachedHandoffEdges = handoffs;
+
+    // 3. Build ring items and color maps (outside render loop)
+    const items: RingSlotItem[] = [];
+    let activeCandidates = 0;
+    this.agentColorMap.clear();
+    this.taskColorMap.clear();
+    this.agentColorMap.set(orchestrator?.name ?? orchName, ORCHESTRATOR_RGB);
+    if (deputy) {
+      this.agentColorMap.set(deputy.name, DEPUTY_RGB);
+    }
+
+    if (resolvedWorkers.length > 0) {
+      for (let agIdx = 0; agIdx < resolvedWorkers.length; agIdx += 1) {
+        const ag = resolvedWorkers[agIdx];
         const accentRgb = resolveAgentAccentRgb(agIdx, ag.name);
         this.agentColorMap.set(ag.name, accentRgb);
-        const task = ag.currentTaskId != null ? tasks.find((t) => t.id === ag.currentTaskId) : undefined;
+        const task = ag.currentTaskId != null ? taskById.get(ag.currentTaskId) : undefined;
         if (task?.id != null) {
           this.taskColorMap.set(task.id, accentRgb);
         }
@@ -1572,8 +1846,12 @@ export class HaloCoreCanvas {
           ? '待命'
           : 'IDLE';
 
-        const matchingEvts = recentEvents.filter((e) => e.who === ag.name || (task && e.task === task.id));
-        const matchEvt = matchingEvts.at(-1);
+        const agEvt = lastEvtByAgent.get(ag.name);
+        const tkEvt = task ? lastEvtByTask.get(task.id) : undefined;
+        const matchEvt =
+          agEvt && tkEvt ? (agEvt.n >= tkEvt.n ? agEvt : tkEvt) : agEvt ?? tkEvt;
+        const evtCount =
+          (evtCountByAgent.get(ag.name) ?? 0) + (task ? evtCountByTask.get(task.id) ?? 0 : 0);
 
         const handoffMeta =
           useAbs && abs
@@ -1587,9 +1865,11 @@ export class HaloCoreCanvas {
             : ag.deliverable || uiAgentStatus(lang, ag.status);
 
         const isActive = ag.status === 'working' || ag.status === 'blocked' || task != null || useAbs;
+        if (isActive) activeCandidates += 1;
         const step =
           task?.step ??
           (ag.status === 'working' || useAbs ? 'working' : ag.status === 'blocked' ? 'blocked' : 'queued');
+        const hSeed = hashSeed(ag.name);
 
         items.push({
           key: `ag-${ag.name}`,
@@ -1601,7 +1881,8 @@ export class HaloCoreCanvas {
           meta: handoffMeta,
           step,
           tone,
-          seed: hashSeed(ag.name) * 10 + 1.7,
+          seed: hSeed * 10 + 1.7,
+          seedInt: Math.floor(hSeed * 1_000_000) + agIdx * 97 + 1,
           isActive,
           isWorking: ag.status === 'working' || useAbs,
           isBlocked: Boolean(isBlocked),
@@ -1616,59 +1897,269 @@ export class HaloCoreCanvas {
             useAbs && abs
               ? `${lang === 'zh' ? '已吸收气泡' : 'Absorbed bubble'} · ${abs.title}`
               : matchEvt?.text ?? (outEdge ? `→ @${outEdge.to}` : ag.deliverable ?? ag.role),
-          priorityWeight: task?.priority === 'P0' || (task?.history.length ?? 0) >= 4 ? 0 : task?.priority === 'P2' ? 2 : ag.status === 'working' || useAbs ? 1 : 2,
-          elapsedSec: task ? Math.max(5, nowSec - task.since) : Math.max(15, ((ag.quietMinutes ?? 0) + 1) * 45),
-          evtCount: matchingEvts.length,
+          priorityWeight:
+            task?.priority === 'P0' || (task?.history.length ?? 0) >= 4
+              ? 0
+              : task?.priority === 'P2'
+              ? 2
+              : ag.status === 'working' || useAbs
+              ? 1
+              : 2,
+          sinceSec: task ? task.since : null,
+          fallbackElapsedSec: Math.max(15, ((ag.quietMinutes ?? 0) + 1) * 45),
+          evtCount,
           accentRgb,
         });
       }
-      return items;
+    } else {
+      // Fallback when no team roster is registered yet
+      for (let tIdx = 0; tIdx < tasks.length; tIdx += 1) {
+        const t = tasks[tIdx];
+        const accentRgb = resolveAgentAccentRgb(tIdx, t.agent ?? t.title);
+        this.taskColorMap.set(t.id, accentRgb);
+        if (t.agent && !this.agentColorMap.has(t.agent)) {
+          this.agentColorMap.set(t.agent, accentRgb);
+        }
+        const tone: RingSlotItem['tone'] =
+          t.step === 'working' || t.step === 'dispatched'
+            ? 'mint'
+            : t.step === 'verify' || t.step === 'blocked'
+            ? 'rose'
+            : t.step === 'in_review' || t.step === 'reviewed' || t.step === 'delivered' || t.step === 'accepted'
+            ? 'lavender'
+            : t.step === 'done'
+            ? 'white'
+            : 'silver';
+        const matchEvt = lastEvtByTask.get(t.id);
+        const evtCount = evtCountByTask.get(t.id) ?? 0;
+        const isActive = t.step !== 'done' && t.step !== 'queued';
+        if (isActive) activeCandidates += 1;
+        items.push({
+          key: `tk-${t.id}`,
+          taskId: t.id,
+          agentName: t.agent ?? null,
+          idLabel: `#${t.id} · ${t.priority}`,
+          badge: uiStep(lang, t.step),
+          title: t.title,
+          meta: `${t.agent ? `@${t.agent}` : uiT(lang, 'unassigned')} · ${uiStep(lang, t.step)}`,
+          step: t.step,
+          tone,
+          seed: t.id * 1.37,
+          seedInt: t.id * 7919 + 13,
+          isActive,
+          isWorking: t.step === 'working',
+          isBlocked: t.step === 'blocked',
+          header: `#${t.id} · ${t.priority}`,
+          statusText: uiStep(lang, t.step),
+          tipText: matchEvt?.text ?? t.acceptanceCriteria ?? (t.milestoneId ?? 'PLAN'),
+          priorityWeight: t.priority === 'P0' ? 0 : t.priority === 'P2' ? 2 : 1,
+          sinceSec: t.since,
+          fallbackElapsedSec: 60,
+          evtCount,
+          accentRgb,
+        });
+      }
     }
 
-    // Fallback when no team roster is registered yet
-    for (let tIdx = 0; tIdx < tasks.length; tIdx += 1) {
-      const t = tasks[tIdx];
-      const accentRgb = resolveAgentAccentRgb(tIdx, t.agent ?? t.title);
-      this.taskColorMap.set(t.id, accentRgb);
-      if (t.agent && !this.agentColorMap.has(t.agent)) {
-        this.agentColorMap.set(t.agent, accentRgb);
-      }
-      const tone: RingSlotItem['tone'] =
-        t.step === 'working' || t.step === 'dispatched'
-          ? 'mint'
-          : t.step === 'verify' || t.step === 'blocked'
-          ? 'rose'
-          : t.step === 'in_review' || t.step === 'reviewed' || t.step === 'delivered' || t.step === 'accepted'
-          ? 'lavender'
-          : t.step === 'done'
-          ? 'white'
-          : 'silver';
-      const matchingEvts = recentEvents.filter((e) => e.task === t.id);
-      const matchEvt = matchingEvts.at(-1);
-      items.push({
-        key: `tk-${t.id}`,
-        taskId: t.id,
-        agentName: t.agent ?? null,
-        idLabel: `#${t.id} · ${t.priority}`,
-        badge: uiStep(lang, t.step),
-        title: t.title,
-        meta: `${t.agent ? `@${t.agent}` : uiT(lang, 'unassigned')} · ${uiStep(lang, t.step)}`,
-        step: t.step,
-        tone,
-        seed: t.id * 1.37,
-        isActive: t.step !== 'done' && t.step !== 'queued',
-        isWorking: t.step === 'working',
-        isBlocked: t.step === 'blocked',
-        header: `#${t.id} · ${t.priority}`,
-        statusText: uiStep(lang, t.step),
-        tipText: matchEvt?.text ?? t.acceptanceCriteria ?? (t.milestoneId ?? 'PLAN'),
-        priorityWeight: t.priority === 'P0' ? 0 : t.priority === 'P2' ? 2 : 1,
-        elapsedSec: Math.max(5, nowSec - t.since),
-        evtCount: matchingEvts.length,
-        accentRgb,
-      });
+    this.cachedRingItems = items;
+    this.totalActiveCandidateCount = activeCandidates;
+
+    // 4. Partition inner cavity bubbles: individual bubbles ONLY for working/verify/dispatched,
+    //    rest clustered by status with counts.
+    const partitioned = partitionInnerBubbles({
+      tasks,
+      planItems: this.data.planItems ?? [],
+      issues: this.data.issues ?? [],
+      workers: resolvedWorkers,
+      lang,
+      agentColorMap: this.agentColorMap,
+      taskColorMap: this.taskColorMap,
+      roseRgb: palette.roseRgb,
+      activeSqueezingKeys: this.claimQueue.getActiveKeys(),
+      stepLabel: (step) => uiStep(lang, step),
+    });
+    this.cachedInnerItems = partitioned.items;
+    this.cachedInnerActiveCount = partitioned.activeCount;
+    this.cachedInnerClusterCount = partitioned.clusterCount;
+    this.cachedInnerTotalSource = partitioned.totalSourceItems;
+
+    // Prune stale innerNodeBodies & claim queue entries so Maps never leak across data changes
+    const validKeys = new Set<string>();
+    const validIndividualKeys = new Set<string>();
+    for (let i = 0; i < partitioned.items.length; i += 1) {
+      const it = partitioned.items[i];
+      validKeys.add(it.key);
+      if (!it.isCluster) validIndividualKeys.add(it.key);
     }
-    return items;
+    for (const k of this.innerNodeBodies.keys()) {
+      if (!validKeys.has(k)) {
+        this.innerNodeBodies.delete(k);
+      }
+    }
+    const promoted = this.claimQueue.prune(validIndividualKeys);
+    for (let i = 0; i < promoted.length; i += 1) {
+      this.startOrbSqueezeNow(promoted[i]);
+    }
+
+    this.bandCardHeaderCache.clear();
+    this.innerOrbSpriteCache.clear();
+    this.cacheDirty = false;
+  }
+
+  private getOrCreateInnerOrbSprite(
+    h: InnerNodeHit,
+    fRgb: string,
+    palette: PresetPalette,
+    isHovered: boolean,
+  ): { canvas: HTMLCanvasElement; logicalSize: number } | null {
+    if (typeof document === 'undefined') return null;
+    const cacheKey = `${h.key}|${h.r}|${h.label}|${h.subTag}|${fRgb}|${isHovered ? 1 : 0}|${h.isCluster ? 1 : 0}|${this.opts.preset}|${this.dpr}`;
+    const existing = this.innerOrbSpriteCache.get(cacheKey);
+    if (existing) return existing;
+
+    // Cap cache size to prevent unbounded memory growth
+    if (this.innerOrbSpriteCache.size > 240) {
+      this.innerOrbSpriteCache.clear();
+    }
+
+    const auraR = Math.ceil(h.r * (isHovered ? 2.45 : h.isCluster ? 1.9 : 2.15));
+    const logicalSize = (auraR + 4) * 2;
+    const half = logicalSize * 0.5;
+    const off = document.createElement('canvas');
+    off.width = Math.max(8, Math.ceil(logicalSize * this.dpr));
+    off.height = Math.max(8, Math.ceil(logicalSize * this.dpr));
+    const octx = off.getContext('2d');
+    if (!octx) return null;
+
+    octx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    octx.translate(half, half);
+
+    // 1. Wide multi-stop bioluminescent fluorescent bloom aura
+    const auraGrad = octx.createRadialGradient(0, 0, h.r * 0.3, 0, 0, auraR);
+    auraGrad.addColorStop(0, `rgba(${fRgb}, ${isHovered ? 0.52 : h.isCluster ? 0.28 : 0.38})`);
+    auraGrad.addColorStop(0.45, `rgba(${fRgb}, ${isHovered ? 0.22 : h.isCluster ? 0.11 : 0.16})`);
+    auraGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    octx.fillStyle = auraGrad;
+    octx.beginPath();
+    octx.arc(0, 0, auraR, 0, Math.PI * 2);
+    octx.fill();
+
+    // 2. Luminous translucent fluorescent glass sphere body
+    const orbGrad = octx.createRadialGradient(-h.r * 0.28, -h.r * 0.28, h.r * 0.08, 0, 0, h.r);
+    orbGrad.addColorStop(0, `rgba(${palette.coreWhite}, ${isHovered ? 0.5 : h.isCluster ? 0.28 : 0.34})`);
+    orbGrad.addColorStop(0.48, `rgba(${fRgb}, ${isHovered ? 0.44 : h.isCluster ? 0.26 : 0.34})`);
+    orbGrad.addColorStop(0.88, 'rgba(10, 14, 22, 0.9)');
+    orbGrad.addColorStop(1, `rgba(${fRgb}, ${h.isCluster ? 0.72 : 0.82})`);
+
+    octx.fillStyle = orbGrad;
+    octx.beginPath();
+    octx.arc(0, 0, h.r, 0, Math.PI * 2);
+    octx.fill();
+
+    // Crisp glowing glass rim
+    octx.strokeStyle = isHovered ? `rgb(${palette.coreWhite})` : `rgba(${fRgb}, ${h.isCluster ? 0.85 : 0.95})`;
+    octx.lineWidth = isHovered ? 1.6 : 1.25;
+    octx.stroke();
+
+    // Specular crescent highlight on top-left
+    octx.strokeStyle = `rgba(${palette.coreWhite}, ${isHovered ? 0.92 : 0.65})`;
+    octx.lineWidth = 1.2;
+    octx.beginPath();
+    octx.arc(0, 0, Math.max(3, h.r - 2.6), -Math.PI * 0.85, -Math.PI * 0.38);
+    octx.stroke();
+
+    // Crisp ID/count & micro priority/status label inside the glowing sphere
+    if (h.r >= 13 || isHovered) {
+      octx.textAlign = 'center';
+      octx.textBaseline = 'middle';
+      const showSub = h.r >= 17;
+      octx.font = `700 ${h.isCluster ? '10.5px' : h.r >= 20 ? '9.5px' : '8.5px'} "JetBrains Mono", monospace`;
+      octx.fillStyle = '#ffffff';
+      octx.fillText(h.label, 0, showSub ? -3.8 : 0);
+      if (showSub) {
+        octx.font = `600 ${h.isCluster ? '7.2px' : '6.8px'} "JetBrains Mono", monospace`;
+        octx.fillStyle = `rgba(${fRgb}, 0.96)`;
+        octx.fillText(h.subTag, 0, 6.4);
+      }
+    }
+
+    const entry = { canvas: off, logicalSize };
+    this.innerOrbSpriteCache.set(cacheKey, entry);
+    return entry;
+  }
+
+  private getOrCreateBandHeaderSprite(
+    item: RingSlotItem,
+    contentW: number,
+    contentH: number,
+  ): { canvas: HTMLCanvasElement; w: number; h: number } | null {
+    if (typeof document === 'undefined') return null;
+    const cw = Math.max(40, Math.round(contentW));
+    const ch = Math.max(46, Math.round(contentH));
+    const cacheKey = `${item.key}|${item.badge}|${item.title}|${item.meta}|${item.accentRgb}|${cw}x${ch}|${this.dpr}`;
+    const existing = this.bandCardHeaderCache.get(cacheKey);
+    if (existing) return existing;
+
+    if (this.bandCardHeaderCache.size > 160) {
+      this.bandCardHeaderCache.clear();
+    }
+
+    const padX = 5;
+    const padY = 4;
+    const w = cw + padX * 2;
+    const h = ch + padY * 2;
+    const off = document.createElement('canvas');
+    off.width = Math.max(8, Math.ceil(w * this.dpr));
+    off.height = Math.max(8, Math.ceil(h * this.dpr));
+    const octx = off.getContext('2d');
+    if (!octx) return null;
+
+    octx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    const rgb = item.accentRgb;
+    const x0 = padX;
+    const yTop = padY;
+
+    // 4 crisp 3px L-bracket instrument corner fiducials
+    octx.strokeStyle = `rgba(${rgb}, 0.55)`;
+    octx.lineWidth = 0.85;
+    octx.beginPath();
+    octx.moveTo(x0 - 3, yTop + 2);
+    octx.lineTo(x0 - 3, yTop - 1);
+    octx.lineTo(x0, yTop - 1);
+    octx.moveTo(x0 + cw, yTop - 1);
+    octx.lineTo(x0 + cw + 3, yTop - 1);
+    octx.lineTo(x0 + cw + 3, yTop + 2);
+    octx.moveTo(x0 - 3, yTop + ch - 2);
+    octx.lineTo(x0 - 3, yTop + ch + 1);
+    octx.lineTo(x0, yTop + ch + 1);
+    octx.moveTo(x0 + cw, yTop + ch + 1);
+    octx.lineTo(x0 + cw + 3, yTop + ch + 1);
+    octx.lineTo(x0 + cw + 3, yTop + ch - 2);
+    octx.stroke();
+
+    octx.font = '600 8px "JetBrains Mono", monospace';
+    octx.textBaseline = 'top';
+    octx.textAlign = 'left';
+    octx.fillStyle = 'rgba(156, 156, 172, 0.92)';
+    const badgeW = octx.measureText(item.badge).width + 8;
+    octx.fillText(fitText(octx, item.idLabel, Math.max(30, cw - badgeW)), x0, yTop);
+
+    octx.textAlign = 'right';
+    octx.fillStyle = `rgb(${rgb})`;
+    octx.fillText(item.badge, x0 + cw, yTop);
+
+    octx.textAlign = 'left';
+    octx.font = '600 10.5px "JetBrains Mono", "Inter", sans-serif';
+    octx.fillStyle = '#f4f4f6';
+    octx.fillText(fitText(octx, item.title, cw), x0, yTop + 14);
+
+    octx.font = '500 8.5px "JetBrains Mono", "Inter", sans-serif';
+    octx.fillStyle = `rgba(${rgb}, 0.88)`;
+    octx.fillText(fitText(octx, item.meta, cw), x0, yTop + 29);
+
+    const entry = { canvas: off, w, h };
+    this.bandCardHeaderCache.set(cacheKey, entry);
+    return entry;
   }
 
   private computeRingAndActiveSlots(
@@ -1682,8 +2173,12 @@ export class HaloCoreCanvas {
     heroBottom: number,
     dt: number,
   ): void {
-    const items = this.buildRingItems();
+    if (this.cacheDirty) {
+      this.rebuildDerivedCache();
+    }
+    const items = this.cachedRingItems;
     const { midR, slotSpan } = this.getBandCardMetrics(innerR, outerR);
+    const nowSec = Date.now() / 1000;
 
     const startA = -0.78;
     const endA = 0.78;
@@ -1692,6 +2187,9 @@ export class HaloCoreCanvas {
     const totalSlots = Math.ceil((endA - startA) / slotSpan) + 3;
 
     const ringSlots: RingCardSlot[] = [];
+    this.visibleSlotByAgent.clear();
+    const activeRingSlots: RingCardSlot[] = [];
+
     if (items.length > 0) {
       for (let s = -3; s <= totalSlots; s += 1) {
         const a = startA + (s + scrollFrac) * slotSpan;
@@ -1701,7 +2199,7 @@ export class HaloCoreCanvas {
         const cycle = Math.floor(slotId / items.length);
         const item = items[itemIdx];
         const stableKey = `${item.key}@${cycle}`;
-        ringSlots.push({
+        const slot: RingCardSlot = {
           slotId,
           item,
           angle: a,
@@ -1711,17 +2209,20 @@ export class HaloCoreCanvas {
           sy: cy + Math.sin(a) * midR,
           cycle,
           stableKey,
-        });
+        };
+        ringSlots.push(slot);
+        if (item.agentName && Math.abs(a) <= 0.56) {
+          const existing = this.visibleSlotByAgent.get(item.agentName);
+          if (!existing || Math.abs(a) < Math.abs(existing.angle)) {
+            this.visibleSlotByAgent.set(item.agentName, slot);
+          }
+        }
+        if ((item.isActive || items.length <= 4) && slot.ay >= heroTop - 42 && slot.ay <= heroBottom + 42) {
+          activeRingSlots.push(slot);
+        }
       }
     }
     this.ringCardSlots = ringSlots;
-
-    const activeRingSlots = ringSlots.filter(
-      (rs) =>
-        (rs.item.isActive || items.length <= 4) &&
-        rs.ay >= heroTop - 42 &&
-        rs.ay <= heroBottom + 42,
-    );
 
     const ringRightX = cx + outerR + 9.5;
     const rightSpace = Math.max(240, w - ringRightX - 18);
@@ -1735,8 +2236,6 @@ export class HaloCoreCanvas {
     const cardH = activeCount <= 3 ? 74 : activeCount === 4 ? 66 : 58;
     const gutterX = Math.round(ringRightX + 32);
     const minCardX = gutterX + 12;
-
-    this.totalActiveCandidateCount = items.filter((it) => it.isActive).length;
 
     const activeKeys = new Set<string>();
     const activeBodies: CardBubbleBody[] = [];
@@ -1758,12 +2257,13 @@ export class HaloCoreCanvas {
       const tkImpulse = item.taskId != null ? this.slotImpulses.get(`tk:${item.taskId}`) ?? 0 : 0;
       const impulse = Math.min(1.2, Math.max(agImpulse, tkImpulse));
 
+      const elapsedSec = item.sinceSec != null ? Math.max(5, nowSec - item.sinceSec) : item.fallbackElapsedSec;
       const targetLen =
         item.step === 'done'
           ? 0.04
           : Math.min(
               0.46,
-              Math.max(0.14, 0.15 + 0.11 * Math.log10(1 + item.elapsedSec / 12) + Math.min(0.08, item.evtCount * 0.014)),
+              Math.max(0.14, 0.15 + 0.11 * Math.log10(1 + elapsedSec / 12) + Math.min(0.08, item.evtCount * 0.014)),
             ) +
             impulse * 0.13;
       const targetAlpha = item.isWorking ? 0.94 : 0.66;
@@ -1772,7 +2272,7 @@ export class HaloCoreCanvas {
       const prevBeam = this.beamLerpMap.get(bodyKey) ?? {
         len: targetLen * 0.82,
         alpha: targetAlpha,
-        shardClock: hashSeed(bodyKey) * 10,
+        shardClock: fastIntHash01(item.seedInt, rs.cycle, 11) * 10,
       };
       const lerpFactor = dt === 0 ? 1 : Math.min(1, dt * 3.8);
       const curLenFrac = prevBeam.len + (targetLen - prevBeam.len) * lerpFactor;
@@ -1790,10 +2290,11 @@ export class HaloCoreCanvas {
       const targetY = rs.ay - cardH * 0.5;
       const slotGutterX = Math.max(rs.ax + 28, gutterX);
 
-      const seed = hashSeed(bodyKey);
       let body = this.bubbleBodies.get(bodyKey);
       if (!body) {
-        const popFromRing = this.initialSpawnDone;
+        const seed = fastIntHash01(item.seedInt, rs.cycle, 23);
+        const popFromRing = this.initialSpawnDone && this.opts.animationsEnabled !== false;
+        this.cardPhysicsSleep.wake();
         body = {
           key: bodyKey,
           x: popFromRing ? slotGutterX + 6 : targetX,
@@ -1856,39 +2357,41 @@ export class HaloCoreCanvas {
         body.ax = rs.ax;
         body.ay = rs.ay;
         body.gutterX = slotGutterX;
-        body.meta = {
-          key: bodyKey,
-          agentName: item.agentName,
-          taskId: item.taskId,
-          header: item.header,
-          statusText: item.statusText,
-          title: item.title,
-          tipText: item.tipText,
-          tone: item.tone === 'silver' ? 'white' : item.tone,
-          isWorking: item.isWorking,
-          isBlocked: item.isBlocked,
-          scanlineCount,
-          halfAngle,
-          anchorAngle: rs.angle,
-          curLenFrac,
-          curAlpha,
-          shardSpeed,
-          impulse,
-          ax: rs.ax,
-          ay: rs.ay,
-          gutterX: slotGutterX,
-          accentRgb: item.accentRgb,
-          archSign: ((rs.slotId % 2) + 2) % 2 === 0 ? 1 : -1,
-        };
+        body.meta.agentName = item.agentName;
+        body.meta.taskId = item.taskId;
+        body.meta.header = item.header;
+        body.meta.statusText = item.statusText;
+        body.meta.title = item.title;
+        body.meta.tipText = item.tipText;
+        body.meta.tone = item.tone === 'silver' ? 'white' : item.tone;
+        body.meta.isWorking = item.isWorking;
+        body.meta.isBlocked = item.isBlocked;
+        body.meta.scanlineCount = scanlineCount;
+        body.meta.halfAngle = halfAngle;
+        body.meta.anchorAngle = rs.angle;
+        body.meta.curLenFrac = curLenFrac;
+        body.meta.curAlpha = curAlpha;
+        body.meta.shardSpeed = shardSpeed;
+        body.meta.impulse = impulse;
+        body.meta.ax = rs.ax;
+        body.meta.ay = rs.ay;
+        body.meta.gutterX = slotGutterX;
+        body.meta.accentRgb = item.accentRgb;
+        body.meta.archSign = ((rs.slotId % 2) + 2) % 2 === 0 ? 1 : -1;
       }
       activeBodies.push(body);
     }
 
     // Release ("吸出") cards that left the ring window
+    let hasExiting = false;
     for (const [k, b] of this.bubbleBodies.entries()) {
       if (!activeKeys.has(k)) {
         b.exiting = true;
+        hasExiting = true;
       }
+    }
+    if (hasExiting) {
+      this.cardPhysicsSleep.wake();
     }
 
     this.stepBubblePhysics(activeBodies, dt, heroTop, heroBottom);
@@ -1925,122 +2428,105 @@ export class HaloCoreCanvas {
     heroTop: number,
     heroBottom: number,
   ): void {
+    const scrollMoved = Math.abs(this.ringScrollOffset - this.lastRingScrollForPhysics) > 1e-4;
+    this.lastRingScrollForPhysics = this.ringScrollOffset;
+    const isScrolling = Math.abs(this.manualScrollVel) > 0.15 || this.draggingRing || scrollMoved;
+    const animOn = this.opts.animationsEnabled !== false;
+    const pointerNearCards = this.pointerActive && activeBodies.length > 0 && this.pointerPxX > activeBodies[0].minX - 80;
+    let hasTransient = false;
+    for (let i = 0; i < activeBodies.length; i += 1) {
+      const b = activeBodies[i];
+      if (!b.hasDocked || b.ejectT < 1 || b.dockFlash > 0.01) {
+        hasTransient = true;
+        break;
+      }
+    }
+
+    // Wake physics if scrolling, pointer near cards, or any card is ejecting/docking
+    if (isScrolling || pointerNearCards || hasTransient) {
+      this.cardPhysicsSleep.wake();
+    }
+
     const safeDt = dt === 0 ? 0.016 : Math.min(0.05, dt);
-    const subSteps = 2;
-    const hDt = safeDt / subSteps;
-    const isScrolling = Math.abs(this.manualScrollVel) > 0.15 || this.draggingRing;
+    if (!this.cardPhysicsSleep.isSettled() && activeBodies.length > 0) {
+      const subSteps = 2;
+      const hDt = safeDt / subSteps;
+      let maxSpeed = 0;
+      let maxTargetErr = 0;
 
-    for (let step = 0; step < subSteps; step += 1) {
-      for (const b of activeBodies) {
-        const dxTarget = b.targetX - b.x;
-        const dyTarget = b.targetY - b.y;
-        const kX = b.hasDocked ? 24 : 28;
-        const kY = isScrolling ? 62 : 36;
+      for (let step = 0; step < subSteps; step += 1) {
+        for (let i = 0; i < activeBodies.length; i += 1) {
+          const b = activeBodies[i];
+          const dxTarget = b.targetX - b.x;
+          const dyTarget = b.targetY - b.y;
+          const kX = b.hasDocked ? 24 : 28;
+          const kY = isScrolling ? 62 : 36;
 
-        let fx = dxTarget * kX;
-        let fy = dyTarget * kY;
+          let fx = dxTarget * kX;
+          let fy = dyTarget * kY;
 
-        // Underwater gentle buoyant float
-        fx += Math.sin(this.simTime * 1.15 + b.phase) * 14;
-        fy += Math.cos(this.simTime * 0.92 + b.phase * 1.3) * 8;
-
-        // Cursor water-wake displacement on non-hovered cards
-        const isHovered = this.hoveredFloatingKey === b.key;
-        if (this.pointerActive && !isHovered && this.pointerPxX > b.minX - 60) {
-          const cxCard = b.x + b.w * 0.5;
-          const cyCard = b.y + b.h * 0.5;
-          const mdx = cxCard - this.pointerPxX;
-          const mdy = cyCard - this.pointerPxY;
-          const md = Math.hypot(mdx, mdy);
-          const wakeR = 165;
-          if (md > 1 && md < wakeR) {
-            const push = (1 - md / wakeR) * 300;
-            fx += (mdx / md) * push;
-            fy += (mdy / md) * push;
+          // Underwater gentle buoyant float (active only when animations enabled)
+          if (animOn && this.lastCadenceMode === 'active') {
+            fx += Math.sin(this.simTime * 1.15 + b.phase) * 14;
+            fy += Math.cos(this.simTime * 0.92 + b.phase * 1.3) * 8;
           }
+
+          // Cursor water-wake displacement on non-hovered cards
+          const isHovered = this.hoveredFloatingKey === b.key;
+          if (this.pointerActive && !isHovered && this.pointerPxX > b.minX - 60) {
+            const cxCard = b.x + b.w * 0.5;
+            const cyCard = b.y + b.h * 0.5;
+            const mdx = cxCard - this.pointerPxX;
+            const mdy = cyCard - this.pointerPxY;
+            const md = Math.hypot(mdx, mdy);
+            const wakeR = 165;
+            if (md > 1 && md < wakeR) {
+              const push = (1 - md / wakeR) * 300;
+              fx += (mdx / md) * push;
+              fy += (mdy / md) * push;
+            }
+          }
+
+          b.vx += fx * hDt;
+          b.vy += fy * hDt;
         }
 
-        b.vx += fx * hDt;
-        b.vy += fy * hDt;
-      }
+        // Spatial-grid bucketed soft underwater bubble repulsion (O(n) instead of O(n^2))
+        applyCardRepulsionGrid(activeBodies, hDt, this.cardSpatialGrid, 22, 16);
 
-      // Pairwise soft underwater bubble repulsion
-      for (let i = 0; i < activeBodies.length; i += 1) {
-        const a = activeBodies[i];
-        const acx = a.x + a.w * 0.5;
-        const acy = a.y + a.h * 0.5;
-        for (let j = i + 1; j < activeBodies.length; j += 1) {
-          const b = activeBodies[j];
-          const bcx = b.x + b.w * 0.5;
-          const bcy = b.y + b.h * 0.5;
-          const minDX = (a.w + b.w) * 0.5 + 22;
-          const minDY = (a.h + b.h) * 0.5 + 16;
-          const dx = acx - bcx;
-          const dy = acy - bcy;
-          const ovX = minDX - Math.abs(dx);
-          const ovY = minDY - Math.abs(dy);
-          if (ovX > 0 && ovY > 0) {
-            const sgnX = dx >= 0 ? 1 : -1;
-            const sgnY = a.ay <= b.ay ? -1 : 1;
-            const repX = sgnX * ovX * 9.0;
-            const repY = sgnY * ovY * 14.0;
-            a.vx += repX * hDt;
-            b.vx -= repX * hDt;
-            a.vy += repY * hDt;
-            b.vy -= repY * hDt;
-          }
+        const damp = Math.exp(-hDt * 7.4);
+        for (let i = 0; i < activeBodies.length; i += 1) {
+          const b = activeBodies[i];
+          b.vx *= damp;
+          b.vy *= damp;
+          b.x += b.vx * hDt;
+          b.y += b.vy * hDt;
         }
       }
 
-      const damp = Math.exp(-hDt * 7.4);
-      for (const b of activeBodies) {
-        b.vx *= damp;
-        b.vy *= damp;
-        b.x += b.vx * hDt;
-        b.y += b.vy * hDt;
-      }
-    }
-
-    // Strict monotonic order-preserving planar solver:
-    // 1) Sort top-to-bottom strictly by ring anchor ay so tether order NEVER inverts.
-    // 2) Clamp settled cards strictly right of the card-free tether gutter [ax, gutterX].
-    // 3) Pack every card into an exclusive disjoint horizontal band (minGapY = 14) so S-curves NEVER cross cards or lines.
-    activeBodies.sort((a, b) => a.ay - b.ay);
-
-    // 2) Clamp active cards strictly right of the card-free tether gutter [ax, gutterX] so S-curves stay 100% planar.
-    // 3) Pack every card into an exclusive disjoint horizontal band (minGapY = 14) so S-curves NEVER cross cards or lines.
-    activeBodies.sort((a, b) => a.ay - b.ay);
-
-    for (const b of activeBodies) {
-      const floorX = b.ejectT < 1 ? b.gutterX + 6 : b.minX;
-      b.x = Math.max(floorX, Math.min(b.maxX, b.x));
-      // Keep top-edge cards clear of the top-right BGM/SFX/Views/Console corner bar
-      if (b.y < heroTop + 42 && this.width - 430 - b.w > b.minX) {
-        b.x = Math.max(floorX, Math.min(b.x, this.width - 430 - b.w));
-      }
-    }
-
-    const minGapY = 14;
-    if (activeBodies.length > 1) {
+      // Check monotonic order by ay; only sort if out-of-order (avoids per-frame sort allocation)
+      let needsSort = false;
       for (let i = 1; i < activeBodies.length; i += 1) {
-        const prev = activeBodies[i - 1];
-        const cur = activeBodies[i];
-        const floorY = prev.y + prev.h + minGapY;
-        if (cur.y < floorY) {
-          cur.y = floorY;
+        if (activeBodies[i - 1].ay > activeBodies[i].ay) {
+          needsSort = true;
+          break;
+        }
+      }
+      if (needsSort) {
+        activeBodies.sort((a, b) => a.ay - b.ay);
+      }
+
+      for (let i = 0; i < activeBodies.length; i += 1) {
+        const b = activeBodies[i];
+        const floorX = b.ejectT < 1 ? b.gutterX + 6 : b.minX;
+        b.x = Math.max(floorX, Math.min(b.maxX, b.x));
+        if (b.y < heroTop + 42 && this.width - 430 - b.w > b.minX) {
+          b.x = Math.max(floorX, Math.min(b.x, this.width - 430 - b.w));
         }
       }
 
-      // Gently re-center total pack offset around anchor targets while preserving strict disjoint bands
-      let totalShift = 0;
-      for (const b of activeBodies) {
-        totalShift += b.y - b.targetY;
-      }
-      const meanShift = totalShift / activeBodies.length;
-      if (Math.abs(meanShift) > 1) {
-        for (const b of activeBodies) {
-          b.y -= meanShift * 0.55;
-        }
+      const minGapY = 14;
+      if (activeBodies.length > 1) {
         for (let i = 1; i < activeBodies.length; i += 1) {
           const prev = activeBodies[i - 1];
           const cur = activeBodies[i];
@@ -2049,7 +2535,39 @@ export class HaloCoreCanvas {
             cur.y = floorY;
           }
         }
+
+        let totalShift = 0;
+        for (let i = 0; i < activeBodies.length; i += 1) {
+          totalShift += activeBodies[i].y - activeBodies[i].targetY;
+        }
+        const meanShift = totalShift / activeBodies.length;
+        if (Math.abs(meanShift) > 1) {
+          for (let i = 0; i < activeBodies.length; i += 1) {
+            activeBodies[i].y -= meanShift * 0.55;
+          }
+          for (let i = 1; i < activeBodies.length; i += 1) {
+            const prev = activeBodies[i - 1];
+            const cur = activeBodies[i];
+            const floorY = prev.y + prev.h + minGapY;
+            if (cur.y < floorY) {
+              cur.y = floorY;
+            }
+          }
+        }
       }
+
+      for (let i = 0; i < activeBodies.length; i += 1) {
+        const b = activeBodies[i];
+        const spd = Math.hypot(b.vx, b.vy);
+        if (spd > maxSpeed) maxSpeed = spd;
+        const err = Math.hypot(b.targetX - b.x, b.targetY - b.y);
+        if (err > maxTargetErr) maxTargetErr = err;
+      }
+      this.cardPhysicsSleep.observe(
+        maxSpeed,
+        maxTargetErr,
+        isScrolling || pointerNearCards || hasTransient || (animOn && this.lastCadenceMode === 'active'),
+      );
     }
 
     // Magnetic docking / outward ejection state, dock ripple pulse & edge fade
@@ -2110,6 +2628,8 @@ export class HaloCoreCanvas {
       statusLabel: info.statusLabel,
       at: this.simTime,
     });
+    this.cacheDirty = true;
+    this.cardPhysicsSleep.wake();
     const prefix = `fc-ag-${agentName}@`;
     for (const [k, body] of this.bubbleBodies.entries()) {
       if (!k.startsWith(prefix)) continue;
@@ -2129,36 +2649,43 @@ export class HaloCoreCanvas {
     }
   }
 
-  private isSlotSpotlighted(slot: ActiveBeamSlot): { hasFocus: boolean; matched: boolean } {
+  private updateFrameFocus(): void {
     let focusedAgent: string | null = null;
     let focusedTaskId: number | undefined;
 
     if (this.hoveredFloatingKey) {
-      const fHit = this.floatingCardHits.find((h) => h.key === this.hoveredFloatingKey);
-      if (fHit) {
-        focusedAgent = fHit.agentName;
-        focusedTaskId = fHit.taskId;
+      for (let i = 0; i < this.floatingCardHits.length; i += 1) {
+        if (this.floatingCardHits[i].key === this.hoveredFloatingKey) {
+          focusedAgent = this.floatingCardHits[i].agentName;
+          focusedTaskId = this.floatingCardHits[i].taskId;
+          break;
+        }
       }
     } else if (this.hoveredBandKey) {
-      const bHit = this.bandCardHits.find((h) => h.key === this.hoveredBandKey);
-      if (bHit) {
-        focusedAgent = bHit.agentName ?? null;
-        focusedTaskId = bHit.taskId;
+      for (let i = 0; i < this.bandCardHits.length; i += 1) {
+        if (this.bandCardHits[i].key === this.hoveredBandKey) {
+          focusedAgent = this.bandCardHits[i].agentName ?? null;
+          focusedTaskId = this.bandCardHits[i].taskId;
+          break;
+        }
       }
-    } else if (this.hoveredNodeKey) {
-      const nHit = this.innerNodeHits.find((h) => h.key === this.hoveredNodeKey);
-      if (nHit) focusedTaskId = nHit.taskId;
+    } else if (this.hoveredNodeHit) {
+      focusedTaskId = this.hoveredNodeHit.taskId;
     } else if (this.data.selectedAgent) {
       focusedAgent = this.data.selectedAgent;
     }
 
-    const hasFocus = focusedAgent !== null || focusedTaskId !== undefined;
-    if (!hasFocus) return { hasFocus: false, matched: false };
+    this.frameFocus.hasFocus = focusedAgent !== null || focusedTaskId !== undefined;
+    this.frameFocus.focusedAgent = focusedAgent;
+    this.frameFocus.focusedTaskId = focusedTaskId;
+  }
 
+  private isSlotSpotlighted(slot: ActiveBeamSlot): { hasFocus: boolean; matched: boolean } {
+    if (!this.frameFocus.hasFocus) return { hasFocus: false, matched: false };
     const matched =
-      (focusedTaskId !== undefined && slot.taskId === focusedTaskId) ||
-      (focusedAgent !== null && slot.agentName === focusedAgent);
-    return { hasFocus, matched };
+      (this.frameFocus.focusedTaskId !== undefined && slot.taskId === this.frameFocus.focusedTaskId) ||
+      (this.frameFocus.focusedAgent !== null && slot.agentName === this.frameFocus.focusedAgent);
+    return { hasFocus: true, matched };
   }
 
   private renderFrame(_nowMs: number, dt: number): void {
@@ -2171,7 +2698,8 @@ export class HaloCoreCanvas {
 
     const { beat, surge, workingRatio, effDt } = this.updateKinematics(dt);
 
-    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#050507';
+    ctx.fillRect(0, 0, w, this.backingHeight);
 
     const outerR = Math.max(w * 0.78, h * 0.86);
     const bandThick = Math.max(228, Math.min(340, Math.round(w * 0.232)));
@@ -2201,6 +2729,7 @@ export class HaloCoreCanvas {
 
     // Compute synchronized ring slots + active tether bubbles BEFORE drawing layers
     this.computeRingAndActiveSlots(cx, cy, innerR, outerR, bandThick, w, heroTop, heroBottom, effDt);
+    this.updateFrameFocus();
 
     // =====================================================
     // LAYER 1: Inner Circle Cavity — Spider-Web + ALL To-Do Task Nodes (1.0x unified camera space)
@@ -2364,150 +2893,19 @@ export class HaloCoreCanvas {
     ctx.fill();
 
     const safeDt = dt === 0 ? 0.016 : Math.min(0.08, dt);
+    const animOn = this.opts.animationsEnabled !== false;
     this.drawDeputyPatrolBackdrop(ctx, cx, cy, innerR, heroTop, heroBottom, palette, glowMul, dimMul);
     const { orchR, depX, depY, depW, depH, emitX, emitY } = this.lastLayoutControllerGeom;
 
-    const { workers } = this.resolveHierarchy();
-    const tasks = this.data.tasks ?? [];
-    const workerByLower = new Map<string, string>();
-    for (const wItem of workers) {
-      workerByLower.set(wItem.name.toLowerCase(), wItem.name);
+    if (this.cacheDirty) {
+      this.rebuildDerivedCache();
     }
-    const taskByPlanId = new Map<string, Task>();
-    for (const t of tasks) {
-      if (t.planItemId) taskByPlanId.set(t.planItemId, t);
-    }
-    const resolveNodeOwner = (
-      explicitOwner: string | null | undefined,
-      title: string,
-      linkedPlanId?: string | null,
-    ): string | null => {
-      if (explicitOwner) {
-        const hit = workerByLower.get(explicitOwner.toLowerCase());
-        if (hit) return hit;
-      }
-      if (linkedPlanId) {
-        const linkedTask = taskByPlanId.get(linkedPlanId);
-        if (linkedTask?.agent) {
-          const hit = workerByLower.get(linkedTask.agent.toLowerCase());
-          if (hit) return hit;
-        }
-      }
-      const tagRe = /\[([a-zA-Z0-9_-]+)\]|@([a-zA-Z0-9_-]+)/g;
-      let match: RegExpExecArray | null;
-      while ((match = tagRe.exec(title)) !== null) {
-        const candidate = (match[1] ?? match[2] ?? '').toLowerCase();
-        const hit = workerByLower.get(candidate);
-        if (hit) return hit;
-      }
-      return null;
-    };
-
-    const linkedPlanIds = new Set(tasks.map((t) => t.planItemId).filter(Boolean));
-    const extraPlanItems = (this.data.planItems ?? []).filter((p) => !linkedPlanIds.has(p.id));
-    const openIssues = (this.data.issues ?? []).filter((iss) => !iss.closed);
     const lang = this.data.lang ?? 'en';
-    const neutralRgb = '156, 166, 184';
-
-    type RawNode = {
-      key: string;
-      label: string;
-      subTag: string;
-      title: string;
-      statusLabel: string;
-      tone: InnerNodeHit['tone'];
-      accentRgb?: string;
-      targetAgent: string | null;
-      priorityRank: number; // 0 = P0, 1 = P1, 2 = P2
-      waiting: boolean;
-      taskId?: number;
-      milestoneId?: string | null;
-      active: boolean;
-    };
-
-    const nodes: RawNode[] = [];
-    for (const t of tasks) {
-      const tone: InnerNodeHit['tone'] =
-        t.step === 'working' || t.step === 'dispatched'
-          ? 'mint'
-          : t.step === 'verify' || t.step === 'blocked'
-          ? 'rose'
-          : t.step === 'in_review' || t.step === 'reviewed' || t.step === 'delivered' || t.step === 'accepted'
-          ? 'lavender'
-          : t.step === 'done'
-          ? 'white'
-          : 'silver';
-      const targetAgent = resolveNodeOwner(t.agent, t.title, t.planItemId);
-      const priRank = t.priority === 'P0' ? 0 : t.priority === 'P1' ? 1 : 2;
-      const accentRgb =
-        (targetAgent && this.agentColorMap.get(targetAgent)) ||
-        this.taskColorMap.get(t.id) ||
-        (tone === 'silver' ? neutralRgb : fluorescentRgb(tone));
-      nodes.push({
-        key: `t-${t.id}`,
-        label: `#${t.id}`,
-        subTag: t.step === 'queued' ? (lang === 'zh' ? '待办' : 'QUEUE') : t.priority,
-        title: t.title,
-        statusLabel: `${uiStep(lang, t.step)} · ${targetAgent ? `@${targetAgent}` : t.priority}`,
-        tone,
-        accentRgb,
-        targetAgent,
-        priorityRank: priRank,
-        waiting: t.step === 'queued' || t.step === 'blocked' || t.step === 'verify' || t.step === 'working',
-        taskId: t.id,
-        milestoneId: t.milestoneId,
-        active: t.step === 'working' || t.step === 'verify' || t.step === 'in_review',
-      });
-    }
-    for (const p of extraPlanItems) {
-      const tone: InnerNodeHit['tone'] =
-        p.status === 'done' ? 'white' : p.status === 'in_progress' ? 'mint' : 'lavender';
-      const targetAgent = resolveNodeOwner(null, p.title, p.id);
-      const priRank = p.priority === 'P0' ? 0 : p.priority === 'P1' ? 1 : 2;
-      const accentRgb =
-        (targetAgent && this.agentColorMap.get(targetAgent)) ||
-        (tone === 'lavender' ? neutralRgb : fluorescentRgb(tone));
-      nodes.push({
-        key: `p-${p.id}`,
-        label: p.id.toUpperCase(),
-        subTag: p.priority,
-        title: p.title,
-        statusLabel: `${p.status} · ${targetAgent ? `@${targetAgent}` : p.priority}`,
-        tone,
-        accentRgb,
-        targetAgent,
-        priorityRank: priRank,
-        waiting: p.status !== 'done',
-        milestoneId: p.milestone,
-        active: p.status === 'in_progress',
-      });
-    }
-    for (const iss of openIssues.slice(0, 6)) {
-      const isUrgent = iss.severity === 'blocker' || iss.severity === 'high';
-      const idStr = String(iss.id);
-      const targetAgent = resolveNodeOwner(iss.owner, iss.title);
-      const tone: InnerNodeHit['tone'] = isUrgent ? 'rose' : 'silver';
-      const accentRgb =
-        (targetAgent && this.agentColorMap.get(targetAgent)) ||
-        (isUrgent ? palette.roseRgb : neutralRgb);
-      nodes.push({
-        key: `iss-${iss.id}`,
-        label: idStr.startsWith('ISS') ? idStr : `I-${idStr}`,
-        subTag: isUrgent ? 'HIGH' : 'ISS',
-        title: iss.title,
-        statusLabel: `${iss.severity.toUpperCase()} · ${targetAgent ? `@${targetAgent}` : 'OPEN'}`,
-        tone,
-        accentRgb,
-        targetAgent,
-        priorityRank: isUrgent ? 0 : 1,
-        waiting: true,
-        active: false,
-      });
-    }
-
+    const nodes = this.cachedInnerItems;
     const total = nodes.length;
     const nextHits: InnerNodeHit[] = [];
     const pressures: Array<{ angle: number; strength: number; tone: InnerNodeHit['tone']; accentRgb?: string }> = [];
+    this.hoveredNodeHit = null;
 
     // Advance and purge rim shockwave ripples
     for (let rIdx = this.innerRipples.length - 1; rIdx >= 0; rIdx -= 1) {
@@ -2522,19 +2920,24 @@ export class HaloCoreCanvas {
       const maxY = heroBottom - 30;
       const maxSpanA = Math.min(0.38, Math.max(0.18, ((maxY - minY) * 0.44) / Math.max(200, innerR)));
 
-      const baseScale = total <= 14 ? 1.0 : total <= 26 ? 0.8 : 0.62;
-      const anySqueezing = Array.from(this.innerNodeBodies.values()).some((b) => b.squeezeState === 'squeezing');
-      if (!anySqueezing && !this.opts.dimmed && this.simTime - this.lastAutoSqueezeTime >= 3.4) {
+      const baseScale = total <= 14 ? 1.0 : total <= 28 ? 0.86 : 0.72;
+      if (
+        animOn &&
+        this.lastCadenceMode === 'active' &&
+        this.claimQueue.activeCount === 0 &&
+        this.claimQueue.pendingCount === 0 &&
+        !this.opts.dimmed &&
+        this.simTime - this.lastAutoSqueezeTime >= 3.4
+      ) {
         let bestKey: string | null = null;
         let bestScore = -Infinity;
-        for (const nd of nodes) {
-          if (!nd.waiting || !nd.targetAgent) continue;
+        for (let i = 0; i < total; i += 1) {
+          const nd = nodes[i];
+          if (nd.isCluster || !nd.waiting || !nd.targetAgent) continue;
           const b = this.innerNodeBodies.get(nd.key);
           if (!b || b.squeezeState !== 'pool') continue;
-          const visibleSlot = this.ringCardSlots.find(
-            (s) => s.item.agentName === nd.targetAgent && Math.abs(s.angle) <= 0.48,
-          );
-          if (!visibleSlot) continue;
+          const visibleSlot = this.visibleSlotByAgent.get(nd.targetAgent);
+          if (!visibleSlot || Math.abs(visibleSlot.angle) > 0.48) continue;
           const score = b.x + 240;
           if (score > bestScore) {
             bestScore = score;
@@ -2547,37 +2950,56 @@ export class HaloCoreCanvas {
         }
       }
 
-      const poolEntries: Array<{ nd: RawNode; body: InnerNodeBody; orbR: number }> = [];
+      const pointerInCavity =
+        this.pointerActive && this.screenToWorld(this.pointerPxX, this.pointerPxY, 1.0).x < cx + innerR;
+      const innerPtr = pointerInCavity ? this.screenToWorld(this.pointerPxX, this.pointerPxY, 1.0) : null;
+      const ringMoving =
+        Math.abs(this.manualScrollVel) > 0.05 ||
+        this.draggingRing ||
+        this.ringKineticBoost > 0.05;
+
+      if (pointerInCavity || ringMoving || this.claimQueue.activeCount > 0) {
+        this.innerPhysicsSleep.wake();
+      }
+
+      const poolEntries: Array<{ nd: InnerBubbleItem; body: InnerNodeBody; orbR: number }> = [];
+      const poolBodies: InnerNodeBody[] = [];
+      const completedSqueezes: string[] = [];
+      let hasTransientOrb = false;
+      let maxOrbSpeed = 0;
 
       for (let i = 0; i < total; i += 1) {
         const nd = nodes[i];
-        const priR = nd.priorityRank === 0 ? 22 : nd.priorityRank === 1 ? 18 : 15;
-        const orbR = Math.max(10, Math.round(priR * baseScale));
-        const seedA = hashSeed(`oa-${nd.key}`);
-        const seedR = hashSeed(`or-${nd.key}`);
-        const visibleTargetSlot = nd.targetAgent
-          ? this.ringCardSlots.find((s) => s.item.agentName === nd.targetAgent && Math.abs(s.angle) <= 0.56)
-          : undefined;
+        const clusterBonus =
+          nd.isCluster && nd.clusterCount ? Math.min(8, Math.round(Math.log10(Math.max(1, nd.clusterCount)) * 3.2)) : 0;
+        const priR = nd.isCluster ? 19 + clusterBonus : nd.priorityRank === 0 ? 22 : nd.priorityRank === 1 ? 18 : 15;
+        const orbR = Math.max(11, Math.round(priR * (nd.isCluster ? Math.max(0.88, baseScale) : baseScale)));
+        const seedA = fastIntHash01(i + 1, nd.isCluster ? 997 : 131, nd.taskId ?? nd.clusterCount ?? i);
+        const seedR = fastIntHash01(i + 7, nd.isCluster ? 613 : 257, nd.taskId ?? nd.clusterCount ?? i);
+        const visibleTargetSlot = nd.targetAgent ? this.visibleSlotByAgent.get(nd.targetAgent) : undefined;
         const baseSlotAngle = -maxSpanA + ((i + 0.5) / total) * (maxSpanA * 2) + (seedA - 0.5) * 0.08;
         const restAngle = visibleTargetSlot
           ? Math.max(-maxSpanA, Math.min(maxSpanA, visibleTargetSlot.angle + (seedA - 0.5) * 0.16))
           : baseSlotAngle;
-        const restWallOffset = 14 + orbR + (nd.priorityRank * 22 + seedR * 36) * baseScale;
+        // Position status clusters slightly further inward so individual active bubbles sit closest to the ring wall
+        const clusterInwardPad = nd.isCluster ? 56 : 0;
+        const restWallOffset = 14 + orbR + clusterInwardPad + (nd.priorityRank * 20 + seedR * 32) * baseScale;
         const targetR = Math.max(Math.abs(cx) + orchR + orbR + 24, innerR - restWallOffset);
 
         let body = this.innerNodeBodies.get(nd.key);
         if (!body) {
           const spawnY = Math.max(minY + orbR, Math.min(maxY - orbR, cy + Math.sin(restAngle) * targetR));
           const initialPoolX = Math.max(emitX + orbR + 18, cx + Math.cos(restAngle) * targetR);
+          const shouldSpawnAnim = this.initialSpawnDone && animOn && !nd.isCluster;
           body = {
-            x: this.initialSpawnDone ? emitX + 4 : initialPoolX,
-            y: this.initialSpawnDone ? emitY + (seedA - 0.5) * 16 : spawnY,
-            vx: 190 + seedA * 80,
-            vy: Math.sin(restAngle) * 140,
+            x: shouldSpawnAnim ? emitX + 4 : initialPoolX,
+            y: shouldSpawnAnim ? emitY + (seedA - 0.5) * 16 : spawnY,
+            vx: shouldSpawnAnim ? 190 + seedA * 80 : 0,
+            vy: shouldSpawnAnim ? Math.sin(restAngle) * 140 : 0,
             r: orbR,
             phase: seedA * Math.PI * 2,
-            squeezeState: this.initialSpawnDone ? 'spawning' : 'pool',
-            spawnT: this.initialSpawnDone ? 0 : 1,
+            squeezeState: shouldSpawnAnim ? 'spawning' : 'pool',
+            spawnT: shouldSpawnAnim ? 0 : 1,
             squeezeT: 0,
             squeezeAngle: restAngle,
             targetAgent: nd.targetAgent,
@@ -2586,14 +3008,21 @@ export class HaloCoreCanvas {
             cooldownT: 0,
           };
           this.innerNodeBodies.set(nd.key, body);
-          if (this.initialSpawnDone) {
+          this.innerPhysicsSleep.wake();
+          if (shouldSpawnAnim) {
             this.lastEmitterPulse = Math.max(this.lastEmitterPulse, 0.85);
           }
         }
         body.r = orbR;
         body.targetAgent = nd.targetAgent;
 
+        // If this orb was promoted in claimQueue while spawning/just created, begin its squeeze now
+        if (!nd.isCluster && body.squeezeState !== 'squeezing' && this.claimQueue.isActive(nd.key)) {
+          this.startOrbSqueezeNow(nd.key);
+        }
+
         if (body.squeezeState === 'spawning') {
+          hasTransientOrb = true;
           body.spawnT = Math.min(1, body.spawnT + safeDt / 0.42);
           body.x += body.vx * safeDt;
           body.y += body.vy * safeDt;
@@ -2601,7 +3030,7 @@ export class HaloCoreCanvas {
           if (body.spawnT >= 1) {
             body.squeezeState = 'pool';
           }
-          nextHits.push({
+          const hit: InnerNodeHit = {
             key: nd.key,
             x: body.x,
             y: body.y,
@@ -2617,11 +3046,16 @@ export class HaloCoreCanvas {
             taskId: nd.taskId,
             milestoneId: nd.milestoneId,
             squeezing: false,
-          });
+            isCluster: nd.isCluster,
+            clusterCount: nd.clusterCount,
+          };
+          nextHits.push(hit);
+          if (this.hoveredNodeKey === hit.key) this.hoveredNodeHit = hit;
           continue;
         }
 
         if (body.squeezeState === 'squeezing') {
+          hasTransientOrb = true;
           const prevT = body.squeezeT;
           body.squeezeT = Math.min(1, body.squeezeT + safeDt / 0.92);
           const targetAng = visibleTargetSlot ? visibleTargetSlot.angle : body.squeezeAngle;
@@ -2684,9 +3118,10 @@ export class HaloCoreCanvas {
             body.vx = 200 + seedA * 90;
             body.vy = Math.sin(restAngle) * 150;
             this.lastEmitterPulse = Math.max(this.lastEmitterPulse, 0.9);
+            completedSqueezes.push(nd.key);
           }
 
-          nextHits.push({
+          const hit: InnerNodeHit = {
             key: nd.key,
             x: body.x,
             y: body.y,
@@ -2702,39 +3137,44 @@ export class HaloCoreCanvas {
             taskId: nd.taskId,
             milestoneId: nd.milestoneId,
             squeezing: true,
-          });
+            isCluster: false,
+          };
+          nextHits.push(hit);
+          if (this.hoveredNodeKey === hit.key) this.hoveredNodeHit = hit;
           pressures.push({ angle: targetAng, strength: 1.0, tone: nd.tone, accentRgb: nd.accentRgb });
           continue;
         }
 
-        // Pool orb: continuous outward radial pressure pushing against the inner rim wall toward matching worker sector
-        const curDx = body.x - cx;
-        const curDy = body.y - cy;
-        const curR = Math.max(10, Math.hypot(curDx, curDy));
-        const curAng = Math.atan2(curDy, curDx);
-        const ux = curDx / curR;
-        const uy = curDy / curR;
+        // Pool orb physics: skip force integration when settled & quiet
+        if (!this.innerPhysicsSleep.isSettled()) {
+          const curDx = body.x - cx;
+          const curDy = body.y - cy;
+          const curR = Math.max(10, Math.hypot(curDx, curDy));
+          const curAng = Math.atan2(curDy, curDx);
+          const ux = curDx / curR;
+          const uy = curDy / curR;
 
-        const maxWallR = innerR - orbR - 22;
-        const pressureStrength = nd.waiting ? 34 : 20;
-        const targetPullR = Math.min(maxWallR, targetR + 22);
-        const radialErr = targetPullR - curR;
-        let fx = ux * (radialErr * 8.5 + pressureStrength);
-        let fy = uy * (radialErr * 8.5 + pressureStrength);
+          const maxWallR = innerR - orbR - 22;
+          const pressureStrength = nd.waiting ? 34 : 18;
+          const targetPullR = Math.min(maxWallR, targetR + 22);
+          const radialErr = targetPullR - curR;
+          let fx = ux * (radialErr * 8.5 + pressureStrength);
+          let fy = uy * (radialErr * 8.5 + pressureStrength);
 
-        const scrollWaveA = Math.sin(this.ringScrollOffset * 0.45 + body.phase) * 0.05;
-        const targetAng = Math.max(-maxSpanA, Math.min(maxSpanA, restAngle + scrollWaveA));
-        const angErr = targetAng - curAng;
-        const tx = -uy;
-        const ty = ux;
-        const tangForce = angErr * curR * 6.5;
-        fx += tx * tangForce + Math.sin(this.simTime * 1.4 + body.phase) * 26;
-        fy += ty * tangForce + Math.cos(this.simTime * 1.15 + body.phase * 1.3) * 22;
+          const scrollWaveA = animOn ? Math.sin(this.ringScrollOffset * 0.45 + body.phase) * 0.05 : 0;
+          const targetAng = Math.max(-maxSpanA, Math.min(maxSpanA, restAngle + scrollWaveA));
+          const angErr = targetAng - curAng;
+          const tx = -uy;
+          const ty = ux;
+          const tangForce = angErr * curR * 6.5;
+          fx += tx * tangForce;
+          fy += ty * tangForce;
+          if (animOn && this.lastCadenceMode === 'active') {
+            fx += Math.sin(this.simTime * 1.4 + body.phase) * 22;
+            fy += Math.cos(this.simTime * 1.15 + body.phase * 1.3) * 18;
+          }
 
-        // Cursor water-stirring inside the inner cavity (mapped into unified 1.0x camera space)
-        if (this.pointerActive && this.hoveredNodeKey !== nd.key) {
-          const innerPtr = this.screenToWorld(this.pointerPxX, this.pointerPxY, 1.0);
-          if (innerPtr.x < cx + innerR) {
+          if (innerPtr && this.hoveredNodeKey !== nd.key) {
             const mdx = body.x - innerPtr.x;
             const mdy = body.y - innerPtr.y;
             const md = Math.hypot(mdx, mdy);
@@ -2744,85 +3184,85 @@ export class HaloCoreCanvas {
               fy += (mdy / md) * pForce;
             }
           }
-        }
 
-        body.vx = (body.vx + fx * safeDt) * Math.exp(-safeDt * 5.8);
-        body.vy = (body.vy + fy * safeDt) * Math.exp(-safeDt * 5.8);
-        body.x += body.vx * safeDt;
-        body.y += body.vy * safeDt;
+          const orbDamp = Math.exp(-safeDt * 5.8);
+          body.vx = (body.vx + fx * safeDt) * orbDamp;
+          body.vy = (body.vy + fy * safeDt) * orbDamp;
+          body.x += body.vx * safeDt;
+          body.y += body.vy * safeDt;
+          const spd = Math.hypot(body.vx, body.vy);
+          if (spd > maxOrbSpeed) maxOrbSpeed = spd;
+        }
         poolEntries.push({ nd, body, orbR });
+        poolBodies.push(body);
       }
 
-      // 6-pass elastic collision clamping against Orchestrator semicircle, Deputy pod, sibling orbs & inner wall
-      const clampOrb = (body: InnerNodeBody, orbR: number) => {
-        body.x = Math.max(orbR + 14, body.x);
-        body.y = Math.max(minY + orbR, Math.min(maxY - orbR, body.y));
-
-        // 1) Exclude far-left Orchestrator semicircle (0, cy, orchR)
-        const dOrch = Math.hypot(body.x, body.y - cy);
-        const minOrchD = orchR + orbR + 14;
-        if (dOrch < minOrchD) {
-          const ox = dOrch > 0.01 ? body.x / dOrch : 1;
-          const oy = dOrch > 0.01 ? (body.y - cy) / dOrch : 0;
-          body.x = Math.max(orbR + 14, ox * minOrchD);
-          body.y = Math.max(minY + orbR, Math.min(maxY - orbR, cy + oy * minOrchD));
+      // Promote queued claim animations as active ones complete
+      for (let cIdx = 0; cIdx < completedSqueezes.length; cIdx += 1) {
+        const promoted = this.claimQueue.complete(completedSqueezes[cIdx]);
+        for (let pIdx = 0; pIdx < promoted.length; pIdx += 1) {
+          this.startOrbSqueezeNow(promoted[pIdx]);
         }
+      }
 
-        // 2) Exclude Deputy emitter pod AABB so pool bubbles queue cleanly rightward/above/below
-        const ex = depW * 0.5 + orbR + 12;
-        const ey = depH * 0.5 + orbR + 12;
-        const dxDep = body.x - depX;
-        const dyDep = body.y - depY;
-        if (Math.abs(dxDep) < ex && Math.abs(dyDep) < ey) {
-          const penX = ex - Math.abs(dxDep);
-          const penY = ey - Math.abs(dyDep);
-          if (penX < penY || dxDep >= 0) {
-            body.x = dxDep >= 0 ? depX + ex : Math.max(orchR + orbR + 14, depX - ex);
-          } else {
-            body.y = Math.max(minY + orbR, Math.min(maxY - orbR, dyDep >= 0 ? depY + ey : depY - ey));
+      // Spatial-grid elastic collision clamping (O(n) instead of 6-pass O(n^2)), skipped when settled
+      if (!this.innerPhysicsSleep.isSettled() && poolBodies.length > 0) {
+        const clampOrb = (body: InnerNodeBody): void => {
+          const orbR = body.r;
+          body.x = Math.max(orbR + 14, body.x);
+          body.y = Math.max(minY + orbR, Math.min(maxY - orbR, body.y));
+
+          // 1) Exclude far-left Orchestrator semicircle (0, cy, orchR)
+          const dOrch = Math.hypot(body.x, body.y - cy);
+          const minOrchD = orchR + orbR + 14;
+          if (dOrch < minOrchD) {
+            const ox = dOrch > 0.01 ? body.x / dOrch : 1;
+            const oy = dOrch > 0.01 ? (body.y - cy) / dOrch : 0;
+            body.x = Math.max(orbR + 14, ox * minOrchD);
+            body.y = Math.max(minY + orbR, Math.min(maxY - orbR, cy + oy * minOrchD));
           }
-        }
 
-        // 3) Inner wall boundary
-        const dx = body.x - cx;
-        const dy = body.y - cy;
-        const d = Math.max(1, Math.hypot(dx, dy));
-        const maxAllowedR = innerR - orbR - 22;
-        if (d > maxAllowedR) {
-          body.x = cx + (dx / d) * maxAllowedR;
-          body.y = cy + (dy / d) * maxAllowedR;
-          const radialV = body.vx * (dx / d) + body.vy * (dy / d);
-          if (radialV > 0) {
-            body.vx -= (dx / d) * radialV * 1.25;
-            body.vy -= (dy / d) * radialV * 1.25;
-          }
-        }
-      };
-
-      for (let iter = 0; iter < 6; iter += 1) {
-        for (let i = 0; i < poolEntries.length; i += 1) {
-          const a = poolEntries[i];
-          for (let j = i + 1; j < poolEntries.length; j += 1) {
-            const b = poolEntries[j];
-            const minSep = a.orbR + b.orbR + 6;
-            const dx = a.body.x - b.body.x;
-            const dy = a.body.y - b.body.y;
-            const d = Math.hypot(dx, dy);
-            if (d < minSep) {
-              const ux = d > 0.01 ? dx / d : 0;
-              const uy = d > 0.01 ? dy / d : i % 2 === 0 ? 1 : -1;
-              const overlap = minSep - d;
-              a.body.x += ux * overlap * 0.5;
-              a.body.y += uy * overlap * 0.5;
-              b.body.x -= ux * overlap * 0.5;
-              b.body.y -= uy * overlap * 0.5;
+          // 2) Exclude Deputy emitter pod AABB so pool bubbles queue cleanly rightward/above/below
+          const ex = depW * 0.5 + orbR + 12;
+          const ey = depH * 0.5 + orbR + 12;
+          const dxDep = body.x - depX;
+          const dyDep = body.y - depY;
+          if (Math.abs(dxDep) < ex && Math.abs(dyDep) < ey) {
+            const penX = ex - Math.abs(dxDep);
+            const penY = ey - Math.abs(dyDep);
+            if (penX < penY || dxDep >= 0) {
+              body.x = dxDep >= 0 ? depX + ex : Math.max(orchR + orbR + 14, depX - ex);
+            } else {
+              body.y = Math.max(minY + orbR, Math.min(maxY - orbR, dyDep >= 0 ? depY + ey : depY - ey));
             }
           }
-          clampOrb(a.body, a.orbR);
-        }
+
+          // 3) Inner wall boundary
+          const dx = body.x - cx;
+          const dy = body.y - cy;
+          const d = Math.max(1, Math.hypot(dx, dy));
+          const maxAllowedR = innerR - orbR - 22;
+          if (d > maxAllowedR) {
+            body.x = cx + (dx / d) * maxAllowedR;
+            body.y = cy + (dy / d) * maxAllowedR;
+            const radialV = body.vx * (dx / d) + body.vy * (dy / d);
+            if (radialV > 0) {
+              body.vx -= (dx / d) * radialV * 1.25;
+              body.vy -= (dy / d) * radialV * 1.25;
+            }
+          }
+        };
+
+        const { maxDisplacement } = resolveOrbCollisionsGrid(poolBodies, this.orbSpatialGrid, clampOrb, 3, 6);
+        this.innerPhysicsSleep.observe(
+          maxOrbSpeed,
+          maxDisplacement,
+          hasTransientOrb || pointerInCavity || ringMoving || (animOn && this.lastCadenceMode === 'active'),
+        );
       }
 
-      for (const { nd, body, orbR } of poolEntries) {
+      for (let i = 0; i < poolEntries.length; i += 1) {
+        const { nd, body, orbR } = poolEntries[i];
         const ang = Math.atan2(body.y - cy, body.x - cx);
         const distToWall = Math.max(0, innerR - orbR - Math.hypot(body.x - cx, body.y - cy));
         if (distToWall < 55) {
@@ -2833,7 +3273,7 @@ export class HaloCoreCanvas {
             accentRgb: nd.accentRgb,
           });
         }
-        nextHits.push({
+        const hit: InnerNodeHit = {
           key: nd.key,
           x: body.x,
           y: body.y,
@@ -2849,10 +3289,14 @@ export class HaloCoreCanvas {
           taskId: nd.taskId,
           milestoneId: nd.milestoneId,
           squeezing: false,
-        });
+          isCluster: nd.isCluster,
+          clusterCount: nd.clusterCount,
+        };
+        nextHits.push(hit);
+        if (this.hoveredNodeKey === hit.key) this.hoveredNodeHit = hit;
       }
 
-      // Render soft-fluorescent glowing glass task bubbles
+      // Render soft-fluorescent glowing glass task bubbles + status cluster orbs (using cached offscreen sprites)
       for (let i = 0; i < nextHits.length; i += 1) {
         const h = nextHits[i];
         const body = this.innerNodeBodies.get(h.key);
@@ -2876,78 +3320,35 @@ export class HaloCoreCanvas {
           alpha = dimMul * Math.max(0.05, 1 - Math.max(0, (body.squeezeT - 0.58) / 0.42));
         }
 
-        const glowPulse =
-          (isHovered ? 1.42 : h.squeezing ? 1.5 : 0.85 + 0.18 * Math.sin(this.simTime * 2.1 + (body?.phase ?? i))) *
-          Math.max(0.45, Math.min(1.85, glowMul));
-
         ctx.save();
         ctx.globalAlpha = alpha;
         ctx.translate(h.x, h.y);
         if (drawAng !== 0) ctx.rotate(drawAng);
-        ctx.scale(sx, sy);
+        if (sx !== 1 || sy !== 1) ctx.scale(sx, sy);
 
-        // 1. Wide multi-stop bioluminescent fluorescent bloom aura
-        ctx.save();
-        ctx.globalCompositeOperation = 'lighter';
-        const auraR = h.r * (isHovered ? 2.65 : h.squeezing ? 2.8 : 2.25);
-        const auraGrad = ctx.createRadialGradient(0, 0, h.r * 0.3, 0, 0, auraR);
-        auraGrad.addColorStop(0, `rgba(${fRgb}, ${Math.min(0.85, 0.36 * glowPulse)})`);
-        auraGrad.addColorStop(0.45, `rgba(${fRgb}, ${Math.min(0.45, 0.15 * glowPulse)})`);
-        auraGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-        ctx.fillStyle = auraGrad;
-        ctx.beginPath();
-        ctx.arc(0, 0, auraR, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
+        const sprite = this.getOrCreateInnerOrbSprite(h, fRgb, palette, isHovered);
+        if (sprite) {
+          const half = sprite.logicalSize * 0.5;
+          ctx.drawImage(sprite.canvas, -half, -half, sprite.logicalSize, sprite.logicalSize);
+        }
 
-        // Outer ambient pulse ring on active / hovered /urgent orbs
-        if (isHovered || h.squeezing || h.tone === 'mint' || h.tone === 'rose') {
+        // Cluster concentric dashed outer ring OR active ambient pulse ring
+        if (h.isCluster) {
+          const ringR = h.r + (isHovered ? 5.5 : 3.5);
+          ctx.setLineDash([3.5, 3]);
+          ctx.strokeStyle = `rgba(${fRgb}, ${Math.min(0.92, (isHovered ? 0.85 : 0.5) * Math.max(0.5, glowMul) * dimMul)})`;
+          ctx.lineWidth = isHovered ? 1.35 : 0.95;
+          ctx.beginPath();
+          ctx.arc(0, 0, ringR, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        } else if (isHovered || h.squeezing || h.tone === 'mint' || h.tone === 'rose') {
           const haloR = h.r + (isHovered ? 6.5 : 3.2 + beat * 1.8);
           ctx.strokeStyle = `rgba(${fRgb}, ${Math.min(0.95, (isHovered ? 0.95 : 0.45) * Math.max(0.5, glowMul) * dimMul)})`;
           ctx.lineWidth = isHovered ? 1.45 : 0.95;
           ctx.beginPath();
           ctx.arc(0, 0, haloR, 0, Math.PI * 2);
           ctx.stroke();
-        }
-
-        // 2. Luminous translucent fluorescent glass sphere body
-        const orbGrad = ctx.createRadialGradient(-h.r * 0.28, -h.r * 0.28, h.r * 0.08, 0, 0, h.r);
-        orbGrad.addColorStop(0, `rgba(${palette.coreWhite}, ${isHovered ? 0.5 : 0.34})`);
-        orbGrad.addColorStop(0.48, `rgba(${fRgb}, ${isHovered ? 0.44 : 0.34})`);
-        orbGrad.addColorStop(0.88, 'rgba(10, 14, 22, 0.86)');
-        orbGrad.addColorStop(1, `rgba(${fRgb}, 0.82)`);
-
-        ctx.fillStyle = orbGrad;
-        ctx.beginPath();
-        ctx.arc(0, 0, h.r, 0, Math.PI * 2);
-        ctx.fill();
-
-        // Crisp glowing glass rim
-        ctx.strokeStyle = isHovered ? `rgb(${palette.coreWhite})` : `rgba(${fRgb}, 0.95)`;
-        ctx.lineWidth = isHovered ? 1.6 : 1.25;
-        ctx.stroke();
-
-        // Specular crescent highlight on top-left
-        ctx.strokeStyle = `rgba(${palette.coreWhite}, ${isHovered ? 0.92 : 0.65})`;
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.arc(0, 0, Math.max(3, h.r - 2.6), -Math.PI * 0.85, -Math.PI * 0.38);
-        ctx.stroke();
-
-        // Crisp ID & micro priority/status label inside the glowing sphere
-        if (h.r >= 13 || isHovered) {
-          ctx.rotate(-drawAng);
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          const showSub = h.r >= 17;
-          ctx.font = `700 ${h.r >= 20 ? '9.5px' : '8.5px'} "JetBrains Mono", monospace`;
-          ctx.fillStyle = '#ffffff';
-          ctx.fillText(h.label, 0, showSub ? -3.5 : 0);
-          if (showSub) {
-            ctx.font = '600 6.8px "JetBrains Mono", monospace';
-            ctx.fillStyle = `rgba(${fRgb}, 0.96)`;
-            ctx.fillText(h.subTag, 0, 6.2);
-          }
         }
 
         ctx.restore();
@@ -2965,7 +3366,11 @@ export class HaloCoreCanvas {
       ctx.fillStyle = 'rgba(156, 156, 172, 0.78)';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'bottom';
-      ctx.fillText(`TODO BUBBLES · ${total} · ${uiT(lang, 'scrollRingHint')}`, 14, heroBottom - 8);
+      const summaryLabel =
+        lang === 'zh'
+          ? `活跃气泡 ${this.cachedInnerActiveCount} · 状态团 ${this.cachedInnerClusterCount} (共 ${this.cachedInnerTotalSource} 项) · ${uiT(lang, 'scrollRingHint')}`
+          : `ACTIVE ${this.cachedInnerActiveCount} · CLUSTERS ${this.cachedInnerClusterCount} (${this.cachedInnerTotalSource} ITEMS) · ${uiT(lang, 'scrollRingHint')}`;
+      ctx.fillText(summaryLabel, 14, heroBottom - 8);
     }
 
     ctx.restore();
@@ -3187,15 +3592,8 @@ export class HaloCoreCanvas {
       ctx.fillRect(sx - 0.8, sy - 0.8, 1.6, 1.6);
     }
 
-    // 3. Restrained, ultra-thin radar energy waves masked cleanly outside Orchestrator semicircle
+    // 3. Restrained, ultra-thin radar energy waves (Orchestrator foreground halo covers left semicircle cleanly)
     ctx.save();
-    ctx.beginPath();
-    ctx.rect(-140, heroTop, Math.max(340, cx + innerR + 140), cavH);
-    ctx.arc(0, cy, orchR + 8, -Math.PI * 0.5, Math.PI * 0.5, false);
-    ctx.lineTo(-140, cy + orchR + 8);
-    ctx.lineTo(-140, cy - orchR - 8);
-    ctx.closePath();
-    ctx.clip('evenodd');
     ctx.globalCompositeOperation = 'lighter';
 
     const wavePrimaryRgb = isTinted ? palette.primaryRgb : '220, 234, 242';
@@ -3269,11 +3667,11 @@ export class HaloCoreCanvas {
     const depRimRgb = isTinted ? palette.secondaryRgb : DEPUTY_RGB;
     const glowVis = Math.max(0.45, Math.min(1.8, glowMul));
     const lang = this.data.lang ?? 'en';
-    const { orchestrator, deputy, workers } = this.resolveHierarchy();
+    const { orchestrator, deputy, workers } = this.cachedHierarchy;
     const { orchR, depX, depY, depW, depH, emitX, emitY } = this.lastLayoutControllerGeom;
 
     // Periodic ambient Orchestrator -> Deputy command pulse every ~3.8s
-    if (!this.opts.dimmed && this.simTime - this.lastCommandPulseTime >= 3.8) {
+    if (this.opts.animationsEnabled !== false && this.lastCadenceMode === 'active' && !this.opts.dimmed && this.simTime - this.lastCommandPulseTime >= 3.8) {
       this.triggerOrchestratorCommand(orchRimRgb);
     }
 
@@ -3568,18 +3966,49 @@ export class HaloCoreCanvas {
 
       const rgb = item.accentRgb;
 
-      // 1. Rounded curved annular sector fill + clipped interior content
+      // 1. Rounded curved annular sector fill + clipped interior content (build sector path once per card via Path2D)
+      const sectorPath = typeof Path2D !== 'undefined' ? new Path2D() : null;
+      if (sectorPath) {
+        const tlX = cx + Math.cos(aStartIn) * rIn;
+        const tlY = cy + Math.sin(aStartIn) * rIn;
+        const trX = cx + Math.cos(aStartOut) * rOut;
+        const trY = cy + Math.sin(aStartOut) * rOut;
+        const brX = cx + Math.cos(aEndOut) * rOut;
+        const brY = cy + Math.sin(aEndOut) * rOut;
+        const blX = cx + Math.cos(aEndIn) * rIn;
+        const blY = cy + Math.sin(aEndIn) * rIn;
+        const cr = Math.max(1, Math.min(5, (rOut - rIn) * 0.22, rIn * Math.max(0.01, aEndIn - aStartIn) * 0.22));
+        const dIn = cr / Math.max(40, rIn);
+        const dOut = cr / Math.max(40, rOut);
+        const tLen = Math.hypot(trX - tlX, trY - tlY) || 1;
+        const ux1 = (trX - tlX) / tLen;
+        const uy1 = (trY - tlY) / tLen;
+        const bLen = Math.hypot(blX - brX, blY - brY) || 1;
+        const ux2 = (blX - brX) / bLen;
+        const uy2 = (blY - brY) / bLen;
+        sectorPath.moveTo(tlX + ux1 * cr, tlY + uy1 * cr);
+        sectorPath.lineTo(trX - ux1 * cr, trY - uy1 * cr);
+        sectorPath.quadraticCurveTo(trX, trY, cx + Math.cos(aStartOut + dOut) * rOut, cy + Math.sin(aStartOut + dOut) * rOut);
+        sectorPath.arc(cx, cy, rOut, aStartOut + dOut, aEndOut - dOut, false);
+        sectorPath.quadraticCurveTo(brX, brY, brX + ux2 * cr, brY + uy2 * cr);
+        sectorPath.lineTo(blX - ux2 * cr, blY - uy2 * cr);
+        sectorPath.quadraticCurveTo(blX, blY, cx + Math.cos(aEndIn - dIn) * rIn, cy + Math.sin(aEndIn - dIn) * rIn);
+        sectorPath.arc(cx, cy, rIn, aEndIn - dIn, aStartIn + dIn, true);
+        sectorPath.quadraticCurveTo(tlX, tlY, tlX + ux1 * cr, tlY + uy1 * cr);
+        sectorPath.closePath();
+      }
+
       ctx.save();
       ctx.globalAlpha = dimMul > 0.3 ? 1 : 0.35;
-      this.traceRoundedSectorPath(ctx, cx, cy, rIn, rOut, aStartIn, aEndIn, aStartOut, aEndOut, 5);
       ctx.fillStyle = isHovered ? 'rgba(18, 20, 30, 0.98)' : 'rgba(8, 9, 15, 0.94)';
-      ctx.fill();
+      if (sectorPath) {
+        ctx.fill(sectorPath);
+      } else {
+        this.traceRoundedSectorPath(ctx, cx, cy, rIn, rOut, aStartIn, aEndIn, aStartOut, aEndOut, 5);
+        ctx.fill();
+      }
 
-      ctx.save();
-      this.traceRoundedSectorPath(ctx, cx, cy, rIn, rOut, aStartIn, aEndIn, aStartOut, aEndOut, 5);
-      ctx.clip();
-
-      // Subtle restrained interior wash
+      // Fill interior wash directly with sectorPath (avoids expensive per-card curved ctx.clip mask!)
       const washGrad = ctx.createLinearGradient(
         cx + Math.cos(aStartIn) * rIn,
         cy + Math.sin(aStartIn) * rIn,
@@ -3589,7 +4018,12 @@ export class HaloCoreCanvas {
       washGrad.addColorStop(0, `rgba(${rgb}, ${isHovered ? 0.12 : 0.05})`);
       washGrad.addColorStop(1, 'rgba(6, 7, 12, 0)');
       ctx.fillStyle = washGrad;
-      ctx.fillRect(cx - rOut - 20, cy - rOut - 20, (rOut + 20) * 2, (rOut + 20) * 2);
+      if (sectorPath) {
+        ctx.fill(sectorPath);
+      } else {
+        this.traceRoundedSectorPath(ctx, cx, cy, rIn, rOut, aStartIn, aEndIn, aStartOut, aEndOut, 5);
+        ctx.fill();
+      }
 
       // Slim precision colored seam accent along upper radial edge
       ctx.strokeStyle = `rgb(${rgb})`;
@@ -3600,6 +4034,7 @@ export class HaloCoreCanvas {
       ctx.stroke();
 
       // Local content box fitted inside inner-arc chord so no text touches slanted/curved edges
+      ctx.save();
       ctx.translate(slot.sx, slot.sy);
       ctx.rotate(a);
 
@@ -3609,42 +4044,11 @@ export class HaloCoreCanvas {
       const yTop = -innerChordH * 0.5 + 7;
       const contentH = innerChordH - 13;
 
-      // 4 crisp 3px L-bracket instrument corner fiducials
-      ctx.strokeStyle = `rgba(${rgb}, 0.55)`;
-      ctx.lineWidth = 0.85;
-      ctx.beginPath();
-      ctx.moveTo(x0 - 3, yTop + 2);
-      ctx.lineTo(x0 - 3, yTop - 1);
-      ctx.lineTo(x0, yTop - 1);
-      ctx.moveTo(x0 + contentW, yTop - 1);
-      ctx.lineTo(x0 + contentW + 3, yTop - 1);
-      ctx.lineTo(x0 + contentW + 3, yTop + 2);
-      ctx.moveTo(x0 - 3, yTop + contentH - 2);
-      ctx.lineTo(x0 - 3, yTop + contentH + 1);
-      ctx.lineTo(x0, yTop + contentH + 1);
-      ctx.moveTo(x0 + contentW, yTop + contentH + 1);
-      ctx.lineTo(x0 + contentW + 3, yTop + contentH + 1);
-      ctx.lineTo(x0 + contentW + 3, yTop + contentH - 2);
-      ctx.stroke();
-
-      ctx.font = '600 8px "JetBrains Mono", monospace';
-      ctx.textBaseline = 'top';
-      ctx.textAlign = 'left';
-      ctx.fillStyle = 'rgba(156, 156, 172, 0.92)';
-      ctx.fillText(item.idLabel, x0, yTop);
-
-      ctx.textAlign = 'right';
-      ctx.fillStyle = `rgb(${rgb})`;
-      ctx.fillText(item.badge, x0 + contentW, yTop);
-
-      ctx.textAlign = 'left';
-      ctx.font = '600 10.5px "JetBrains Mono", "Inter", sans-serif';
-      ctx.fillStyle = '#f4f4f6';
-      ctx.fillText(fitText(ctx, item.title, contentW), x0, yTop + 14);
-
-      ctx.font = '500 8.5px "JetBrains Mono", "Inter", sans-serif';
-      ctx.fillStyle = `rgba(${rgb}, 0.88)`;
-      ctx.fillText(fitText(ctx, item.meta, contentW), x0, yTop + 29);
+      // Blit pre-rendered card header/text + fiducials sprite (eliminates per-frame rotated CJK glyph shaping!)
+      const headerSprite = this.getOrCreateBandHeaderSprite(item, contentW, contentH);
+      if (headerSprite) {
+        ctx.drawImage(headerSprite.canvas, x0 - 5, yTop - 4, headerSprite.w, headerSprite.h);
+      }
 
       const chartX = x0;
       const chartY = yTop + 42;
@@ -3679,7 +4083,7 @@ export class HaloCoreCanvas {
         const stepX = rightW / cols;
         const tick = Math.floor(this.simTime * 5.0);
         for (let c = 0; c < cols; c += 1) {
-          const v = 0.18 + 0.82 * hashSeed(`wb-${item.key}-${c}-${(tick + c) % 11}`);
+          const v = 0.18 + 0.82 * fastIntHash01(item.seedInt, c, (tick + c) % 11);
           const bh = Math.max(2, (chartH - 5) * v);
           const bx = rightX + c * stepX;
           const by = chartY + chartH - 2.5 - bh;
@@ -3700,7 +4104,7 @@ export class HaloCoreCanvas {
         const cellH = (chartH - 4) / 6;
         for (let r = 0; r < 6; r += 1) {
           for (let c = 0; c < 16; c += 1) {
-            const v = hashSeed(`hm-${item.key}-${r}-${c}-${(tick + c + r) % 9}`);
+            const v = fastIntHash01(item.seedInt + r * 31, c, (tick + c + r) % 9);
             ctx.fillStyle =
               v > 0.84
                 ? `rgba(${palette.roseRgb}, 0.92)`
@@ -3727,7 +4131,7 @@ export class HaloCoreCanvas {
         const peaks: Array<{ x: number; y: number }> = [];
         for (let p = 0; p < pts; p += 1) {
           const px = rightX + (p / (pts - 1)) * rightW;
-          const val = 0.18 + 0.68 * hashSeed(`osc-${item.key}-${p}-${(tick + p) % 13}`);
+          const val = 0.18 + 0.68 * fastIntHash01(item.seedInt + 73, p, (tick + p) % 13);
           const py = chartY + chartH - 2.5 - val * (chartH - 5);
           if (p === 0) ctx.moveTo(px, py);
           else ctx.lineTo(px, py);
@@ -3749,7 +4153,7 @@ export class HaloCoreCanvas {
           const ly = chartY + 3 + r * ((chartH - 5) / 5.4);
           let curX = chartX + 3;
           for (let seg = 0; seg < 4; seg += 1) {
-            const sLen = 4 + hashSeed(`df-${item.key}-${r}-${seg}`) * (leftW * 0.24);
+            const sLen = 4 + fastIntHash01(item.seedInt + 149, r, seg) * (leftW * 0.24);
             if (curX + sLen > chartX + leftW - 2) break;
             ctx.fillStyle = seg === 0 ? `rgba(${rgb}, 0.84)` : seg === 2 ? 'rgba(232, 236, 244, 0.55)' : 'rgba(162, 168, 184, 0.32)';
             ctx.fillRect(curX, ly, sLen, 1.5);
@@ -3761,8 +4165,8 @@ export class HaloCoreCanvas {
         const barStep = rightW / cols;
         const tick = Math.floor(this.simTime * 6.0);
         for (let b = 0; b < cols; b += 1) {
-          const baseH = hashSeed(`rb-${item.key}-${b}`);
-          const pulse = hashSeed(`rj-${item.key}-${b}-${(tick + b * 2) % 11}`);
+          const baseH = fastIntHash01(item.seedInt + 211, b, 1);
+          const pulse = fastIntHash01(item.seedInt + 307, b, (tick + b * 2) % 11);
           const val = 0.14 + 0.56 * baseH + 0.3 * pulse;
           const bh = Math.max(2, (chartH - 5) * val);
           const bx = rightX + b * barStep;
@@ -3803,17 +4207,38 @@ export class HaloCoreCanvas {
         const scanCol = Math.floor(this.simTime * 3.5 + item.seed * 12) % cols;
         const cellW = (chartW - 6) / cols;
         const cellH = (chartH - 6) / rows;
+        // Batched into 3 fill() calls instead of 72 individual fillRect + fillStyle state switches
+        ctx.fillStyle = 'rgba(156, 156, 172, 0.16)';
+        ctx.beginPath();
         for (let c = 0; c < cols; c += 1) {
+          if (c === scanCol) continue;
+          const rx = chartX + 3 + c * cellW;
           for (let r = 0; r < rows; r += 1) {
-            const isScan = c === scanCol;
-            ctx.fillStyle = isScan
-              ? `rgba(${rgb}, 0.88)`
-              : (c + r) % 3 === 0
-              ? 'rgba(244, 244, 248, 0.42)'
-              : 'rgba(156, 156, 172, 0.16)';
-            ctx.fillRect(chartX + 3 + c * cellW, chartY + 3 + r * cellH, 2.2, 2.2);
+            if ((c + r) % 3 === 0) continue;
+            ctx.rect(rx, chartY + 3 + r * cellH, 2.2, 2.2);
           }
         }
+        ctx.fill();
+
+        ctx.fillStyle = 'rgba(244, 244, 248, 0.42)';
+        ctx.beginPath();
+        for (let c = 0; c < cols; c += 1) {
+          if (c === scanCol) continue;
+          const rx = chartX + 3 + c * cellW;
+          for (let r = 0; r < rows; r += 1) {
+            if ((c + r) % 3 !== 0) continue;
+            ctx.rect(rx, chartY + 3 + r * cellH, 2.2, 2.2);
+          }
+        }
+        ctx.fill();
+
+        ctx.fillStyle = `rgba(${rgb}, 0.88)`;
+        ctx.beginPath();
+        const sx = chartX + 3 + scanCol * cellW;
+        for (let r = 0; r < rows; r += 1) {
+          ctx.rect(sx, chartY + 3 + r * cellH, 2.2, 2.2);
+        }
+        ctx.fill();
       }
 
       ctx.restore();
@@ -3821,53 +4246,46 @@ export class HaloCoreCanvas {
       // 2. Refined precision instrument sector outline + restrained glow
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
-      this.traceRoundedSectorPath(ctx, cx, cy, rIn, rOut, aStartIn, aEndIn, aStartOut, aEndOut, 5);
       ctx.strokeStyle = `rgba(${rgb}, ${Math.min(0.65, (isHovered ? 0.36 : item.isActive ? 0.16 : 0.08) * Math.max(0.5, glowMul))})`;
       ctx.lineWidth = isHovered ? 2.6 : 1.5;
-      ctx.stroke();
+      if (sectorPath) {
+        ctx.stroke(sectorPath);
+      } else {
+        this.traceRoundedSectorPath(ctx, cx, cy, rIn, rOut, aStartIn, aEndIn, aStartOut, aEndOut, 5);
+        ctx.stroke();
+      }
       ctx.restore();
 
-      this.traceRoundedSectorPath(ctx, cx, cy, rIn, rOut, aStartIn, aEndIn, aStartOut, aEndOut, 5);
       ctx.strokeStyle = isHovered ? `rgb(${palette.coreWhite})` : `rgba(${rgb}, ${item.isActive ? 0.74 : 0.44})`;
       ctx.lineWidth = isHovered ? 1.4 : 0.95;
-      ctx.stroke();
+      if (sectorPath) {
+        ctx.stroke(sectorPath);
+      } else {
+        this.traceRoundedSectorPath(ctx, cx, cy, rIn, rOut, aStartIn, aEndIn, aStartOut, aEndOut, 5);
+        ctx.stroke();
+      }
 
       ctx.restore();
     }
     ctx.restore(); // release sector clip so handoff arcs render cleanly in [innerR, rIn] track
 
     // Draw glowing Agent-to-Agent handoff flow arcs strictly inside the [innerR, rIn] inner track
+    // Uses precomputed cachedHandoffEdges (zero per-frame event scanning/dedup)
     const visibleByAgent = new Map<string, RingCardSlot>();
-    for (const slot of this.ringCardSlots) {
+    for (let i = 0; i < this.ringCardSlots.length; i += 1) {
+      const slot = this.ringCardSlots[i];
       if (slot.angle < startA || slot.angle > endA || !slot.item.agentName) continue;
       if (!visibleByAgent.has(slot.item.agentName)) {
         visibleByAgent.set(slot.item.agentName, slot);
       }
     }
 
-    const drawnHandoffs = new Set<string>();
     const flowEdges: Array<{ from: string; to: string; kind: EventKind }> = [];
-    for (let eIdx = (this.data.recentEvents?.length ?? 0) - 1; eIdx >= 0; eIdx -= 1) {
-      const ev = this.data.recentEvents![eIdx];
-      if (!ev.who || !ev.to || ev.who === ev.to) continue;
-      const pairKey = `${ev.who}->${ev.to}`;
-      if (drawnHandoffs.has(pairKey)) continue;
-      if (visibleByAgent.has(ev.who) && visibleByAgent.has(ev.to)) {
-        drawnHandoffs.add(pairKey);
-        flowEdges.push({ from: ev.who, to: ev.to, kind: ev.kind });
+    for (let i = 0; i < this.cachedHandoffEdges.length; i += 1) {
+      const ed = this.cachedHandoffEdges[i];
+      if (visibleByAgent.has(ed.from) && visibleByAgent.has(ed.to)) {
+        flowEdges.push(ed);
         if (flowEdges.length >= 3) break;
-      }
-    }
-    if (flowEdges.length === 0) {
-      for (const ed of this.data.activeEdges ?? []) {
-        if (!ed.from || !ed.to || ed.from === ed.to) continue;
-        const pairKey = `${ed.from}->${ed.to}`;
-        if (drawnHandoffs.has(pairKey)) continue;
-        if (visibleByAgent.has(ed.from) && visibleByAgent.has(ed.to)) {
-          drawnHandoffs.add(pairKey);
-          flowEdges.push({ from: ed.from, to: ed.to, kind: ed.kind });
-          if (flowEdges.length >= 3) break;
-        }
       }
     }
 
@@ -3971,11 +4389,16 @@ export class HaloCoreCanvas {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // 2. Inner precision vernier gear-scale ticks ([innerR - 15, innerR])
+    // 2. Inner precision vernier gear-scale ticks ([innerR - 15, innerR]) — batched by bucket, zero string allocs
     const inStep = 0.0031;
     const inPhase = this.gearPhase % inStep;
     const tickIn = Math.floor(this.simTime * 6.0);
-    ctx.lineWidth = 1.2;
+    const glowScale = Math.min(1.25, Math.max(0.55, glowMul)) * dimMul;
+    const inMajorSegs: number[] = [];
+    const inMinorLoSegs: number[] = [];
+    const inMinorHiSegs: number[] = [];
+    const inAccentByRgb = new Map<string, number[]>();
+
     for (let a = startA + inPhase; a <= endA; a += inStep) {
       const idx = Math.round(a / inStep);
       const isMajor = ((idx % 5) + 5) % 5 === 0;
@@ -4004,21 +4427,50 @@ export class HaloCoreCanvas {
         }
       }
 
-      const h1 = hashSeed(`rim-i-${idx}`);
-      const h2 = hashSeed(`rim-it-${idx}-${(tickIn + idx) % 13}`);
+      const h1 = fastIntHash01(idx, 101, 1);
+      const h2 = fastIntHash01(idx, (tickIn + idx) % 13, 2);
       const spec = Math.min(1, 0.22 + 0.48 * h1 + 0.24 * h2 + workingRatio * 0.14 + beat * 0.08 + pressureBoost * 0.35);
       const barLen = isMajor ? 12.8 : 5.2 + spec * 7.2;
-      const useAccent = pressureRgb && pressureBoost > 0.24;
-      const rgb = useAccent ? pressureRgb! : isMajor ? majorTickRgb : minorTickRgb;
-      const alpha = (isMajor ? 0.88 : 0.42 + spec * 0.38) * Math.min(1.25, Math.max(0.55, glowMul)) * dimMul;
-
       const cos = Math.cos(a);
       const sin = Math.sin(a);
-      ctx.strokeStyle = `rgba(${rgb}, ${Math.min(0.98, alpha)})`;
+      const x0 = cx + cos * innerR;
+      const y0 = cy + sin * innerR;
+      const x1 = cx + cos * (innerR - barLen);
+      const y1 = cy + sin * (innerR - barLen);
+
+      if (pressureRgb && pressureBoost > 0.24) {
+        let bucket = inAccentByRgb.get(pressureRgb);
+        if (!bucket) {
+          bucket = [];
+          inAccentByRgb.set(pressureRgb, bucket);
+        }
+        bucket.push(x0, y0, x1, y1);
+      } else if (isMajor) {
+        inMajorSegs.push(x0, y0, x1, y1);
+      } else if (spec >= 0.56) {
+        inMinorHiSegs.push(x0, y0, x1, y1);
+      } else {
+        inMinorLoSegs.push(x0, y0, x1, y1);
+      }
+    }
+
+    const strokeBatchedSegs = (segs: number[], style: string): void => {
+      if (segs.length === 0) return;
+      ctx.strokeStyle = style;
       ctx.beginPath();
-      ctx.moveTo(cx + cos * innerR, cy + sin * innerR);
-      ctx.lineTo(cx + cos * (innerR - barLen), cy + sin * (innerR - barLen));
+      for (let i = 0; i < segs.length; i += 4) {
+        ctx.moveTo(segs[i], segs[i + 1]);
+        ctx.lineTo(segs[i + 2], segs[i + 3]);
+      }
       ctx.stroke();
+    };
+
+    ctx.lineWidth = 1.2;
+    strokeBatchedSegs(inMinorLoSegs, `rgba(${minorTickRgb}, ${Math.min(0.98, 0.52 * glowScale).toFixed(3)})`);
+    strokeBatchedSegs(inMinorHiSegs, `rgba(${minorTickRgb}, ${Math.min(0.98, 0.76 * glowScale).toFixed(3)})`);
+    strokeBatchedSegs(inMajorSegs, `rgba(${majorTickRgb}, ${Math.min(0.98, 0.88 * glowScale).toFixed(3)})`);
+    for (const [rgb, segs] of inAccentByRgb.entries()) {
+      strokeBatchedSegs(segs, `rgba(${rgb}, ${Math.min(0.98, 0.86 * glowScale).toFixed(3)})`);
     }
 
     // Inner wall squeeze shockwave rings
@@ -4035,11 +4487,15 @@ export class HaloCoreCanvas {
       ctx.stroke();
     }
 
-    // 3. Outer precision vernier gear-scale ticks ([outerR, outerR + 15])
+    // 3. Outer precision vernier gear-scale ticks ([outerR, outerR + 15]) — batched by bucket, zero string allocs
     const outStep = 0.0028;
     const outPhase = (-this.gearPhase * 0.85) % outStep;
     const tickOut = Math.floor(this.simTime * 6.5);
-    ctx.lineWidth = 1.2;
+    const outMajorSegs: number[] = [];
+    const outMinorLoSegs: number[] = [];
+    const outMinorHiSegs: number[] = [];
+    const outAccentByRgb = new Map<string, number[]>();
+
     for (let a = startA + outPhase; a <= endA; a += outStep) {
       const idx = Math.round(a / outStep);
       const isMajor = ((idx % 5) + 5) % 5 === 0;
@@ -4058,21 +4514,40 @@ export class HaloCoreCanvas {
         }
       }
 
-      const h1 = hashSeed(`rim-o-${idx}`);
-      const h2 = hashSeed(`rim-ot-${idx}-${(tickOut + idx) % 15}`);
+      const h1 = fastIntHash01(idx, 211, 3);
+      const h2 = fastIntHash01(idx, (tickOut + idx) % 15, 4);
       const spec = Math.min(1, 0.24 + 0.44 * h1 + 0.22 * h2 + slotBoost * 0.42 + surge * 0.14);
       const barLen = isMajor ? 13.0 : 5.4 + spec * 7.2;
-      const useAccent = nearestSlotRgb && slotBoost > 0.28;
-      const rgb = useAccent ? nearestSlotRgb! : isMajor ? majorTickRgb : minorTickRgb;
-      const alpha = (isMajor ? 0.92 : 0.44 + spec * 0.4 + this.rimFlash * 0.2) * Math.min(1.25, Math.max(0.55, glowMul)) * dimMul;
-
       const cos = Math.cos(a);
       const sin = Math.sin(a);
-      ctx.strokeStyle = `rgba(${rgb}, ${Math.min(0.98, alpha)})`;
-      ctx.beginPath();
-      ctx.moveTo(cx + cos * outerR, cy + sin * outerR);
-      ctx.lineTo(cx + cos * (outerR + barLen), cy + sin * (outerR + barLen));
-      ctx.stroke();
+      const x0 = cx + cos * outerR;
+      const y0 = cy + sin * outerR;
+      const x1 = cx + cos * (outerR + barLen);
+      const y1 = cy + sin * (outerR + barLen);
+
+      if (nearestSlotRgb && slotBoost > 0.28) {
+        let bucket = outAccentByRgb.get(nearestSlotRgb);
+        if (!bucket) {
+          bucket = [];
+          outAccentByRgb.set(nearestSlotRgb, bucket);
+        }
+        bucket.push(x0, y0, x1, y1);
+      } else if (isMajor) {
+        outMajorSegs.push(x0, y0, x1, y1);
+      } else if (spec >= 0.58) {
+        outMinorHiSegs.push(x0, y0, x1, y1);
+      } else {
+        outMinorLoSegs.push(x0, y0, x1, y1);
+      }
+    }
+
+    ctx.lineWidth = 1.2;
+    const flashAdd = this.rimFlash * 0.2;
+    strokeBatchedSegs(outMinorLoSegs, `rgba(${minorTickRgb}, ${Math.min(0.98, (0.54 + flashAdd) * glowScale).toFixed(3)})`);
+    strokeBatchedSegs(outMinorHiSegs, `rgba(${minorTickRgb}, ${Math.min(0.98, (0.78 + flashAdd) * glowScale).toFixed(3)})`);
+    strokeBatchedSegs(outMajorSegs, `rgba(${majorTickRgb}, ${Math.min(0.98, 0.92 * glowScale).toFixed(3)})`);
+    for (const [rgb, segs] of outAccentByRgb.entries()) {
+      strokeBatchedSegs(segs, `rgba(${rgb}, ${Math.min(0.98, (0.88 + flashAdd) * glowScale).toFixed(3)})`);
     }
 
     // 4. Crisp machined dual bezel bounding rails
@@ -4137,7 +4612,7 @@ export class HaloCoreCanvas {
     };
 
     // Layer A: Radial optical curtain in 2 batched zero-gradient passes (preserves dark contrast valleys)
-    const curtainStep = 0.0044;
+    const curtainStep = 0.0085;
     for (let bucket = 0; bucket < 2; bucket += 1) {
       ctx.beginPath();
       for (let a = startA; a <= endA; a += curtainStep) {
@@ -4585,7 +5060,7 @@ export class HaloCoreCanvas {
     palette: PresetPalette,
   ): void {
     if (!this.hoveredNodeKey) return;
-    const hit = this.innerNodeHits.find((n) => n.key === this.hoveredNodeKey);
+    const hit = this.hoveredNodeHit;
     if (!hit) return;
 
     const rgb = hit.accentRgb ?? toneRgb(hit.tone, palette);
@@ -4649,10 +5124,19 @@ export class HaloCoreCanvas {
 
     const rimOut = outerR + 15.5;
 
+    // Wide soft outer halo + crisp inner glow on low-res buffer (bilinear upscale replaces CPU Gaussian filter)
+    bctx.strokeStyle = isTinted
+      ? `rgba(${palette.primaryRgb}, ${Math.min(0.45, 0.24 + beat * 0.08 + this.rimFlash * 0.18)})`
+      : `rgba(220, 230, 255, ${Math.min(0.42, 0.2 + beat * 0.08 + this.rimFlash * 0.18)})`;
+    bctx.lineWidth = 22 + this.rimFlash * 8;
+    bctx.beginPath();
+    bctx.arc(cx, cy, rimOut, -0.62, 0.62);
+    bctx.stroke();
+
     bctx.strokeStyle = isTinted
       ? `rgba(${palette.primaryRgb}, ${Math.min(1, 0.58 + beat * 0.18 + this.rimFlash * 0.42)})`
       : `rgba(244, 246, 255, ${Math.min(1, 0.52 + beat * 0.16 + this.rimFlash * 0.42)})`;
-    bctx.lineWidth = 3.6 + this.rimFlash * 1.6;
+    bctx.lineWidth = 5.5 + this.rimFlash * 2.2;
     bctx.beginPath();
     bctx.arc(cx, cy, rimOut, -0.62, 0.62);
     bctx.stroke();
@@ -4690,32 +5174,26 @@ export class HaloCoreCanvas {
 
     bctx.restore();
 
+    // Composite low-res bloom onto hero region only (bilinear upscale gives smooth volumetric halo with 0 filter stall)
+    const srcY = Math.max(0, Math.floor(heroTop * sy));
+    const srcH = Math.max(1, Math.min(bh - srcY, Math.ceil((heroBottom - heroTop) * sy)));
     mainCtx.save();
     mainCtx.globalCompositeOperation = 'lighter';
-
-    mainCtx.filter = 'blur(5px)';
-    mainCtx.globalAlpha = Math.min(0.95, 0.42 * glowMul * dimMul);
-    mainCtx.drawImage(this.bloomCanvas, 0, 0, w, h);
-
-    mainCtx.filter = 'blur(16px)';
-    mainCtx.globalAlpha = Math.min(0.85, 0.3 * glowMul * dimMul);
-    mainCtx.drawImage(this.bloomCanvas, 0, 0, w, h);
-
-    mainCtx.filter = 'blur(32px)';
-    mainCtx.globalAlpha = Math.min(0.65, 0.16 * glowMul * dimMul);
-    mainCtx.drawImage(this.bloomCanvas, 0, 0, w, h);
-
-    mainCtx.filter = 'none';
+    mainCtx.globalAlpha = Math.min(0.95, 0.64 * glowMul * dimMul);
+    mainCtx.drawImage(this.bloomCanvas, 0, srcY, bw, srcH, 0, heroTop, w, heroBottom - heroTop);
     mainCtx.globalAlpha = 1;
     mainCtx.restore();
   }
 
   public destroy(): void {
     this.destroyed = true;
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
+    this.stopLoop();
+    if (this.staticRenderRafId !== null) {
+      cancelAnimationFrame(this.staticRenderRafId);
+      this.staticRenderRafId = null;
     }
+    this.bandCardHeaderCache.clear();
+    this.innerOrbSpriteCache.clear();
     this.resizeObserver?.disconnect();
     window.removeEventListener('resize', this.handleWindowResize);
     document.removeEventListener('visibilitychange', this.handleVisibility);

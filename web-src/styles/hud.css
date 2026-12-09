@@ -113,9 +113,17 @@ textarea {
   opacity: 0;
 }
 
-.halo-scanlines.is-off::after {
+.halo-scanlines.is-off::after,
+.animations-off .halo-scanlines::after {
   animation: none;
   opacity: 0;
+}
+
+.animations-off *,
+.animations-off *::before,
+.animations-off *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
 }
 
 .halo-vignette {

@@ -24,6 +24,21 @@ import { extractTaskOwnerTag, resolveTaskOwner } from './lib/taskLinkage.js';
 
 const LANG_STORAGE_KEY = 'tmpa-lang';
 const FX_STORAGE_KEY = 'tmpa-fx';
+const ANIM_STORAGE_KEY = 'tmpa-animations';
+
+function readStoredAnimationsEnabled(): boolean {
+  try {
+    const raw = window.localStorage.getItem(ANIM_STORAGE_KEY);
+    if (raw === '0' || raw === 'false' || raw === 'off') return false;
+    if (raw === '1' || raw === 'true' || raw === 'on') return true;
+  } catch {
+    // Ignore storage errors in private browsing modes.
+  }
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return false;
+  }
+  return true;
+}
 
 const DEFAULT_FX: TopBarFxConfig = {
   preset: 'mono',
@@ -104,6 +119,7 @@ export function App() {
   const [railsCollapsed, setRailsCollapsed] = useState(false);
   const [sfxEnabled, setSfxEnabled] = useState(() => soundFx.isEnabled());
   const [bgmEnabled, setBgmEnabled] = useState(() => soundFx.isBgmEnabled());
+  const [animationsEnabled, setAnimationsEnabled] = useState<boolean>(() => readStoredAnimationsEnabled());
   const [gitBranch, setGitBranch] = useState<string>('main');
   const [toast, setToast] = useState<string | null>(null);
   const [fx, setFx] = useState<TopBarFxConfig>(() => readStoredFx());
@@ -116,6 +132,14 @@ export function App() {
       // Ignore storage errors in private browsing modes.
     }
   }, [fx]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(ANIM_STORAGE_KEY, animationsEnabled ? '1' : '0');
+    } catch {
+      // Ignore storage errors in private browsing modes.
+    }
+  }, [animationsEnabled]);
 
   useEffect(() => {
     document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
@@ -356,9 +380,10 @@ export function App() {
       preset: fx.preset,
       glow: fx.glow,
       speed: fx.speed,
-      cameraDrift: fx.cameraDrift,
+      cameraDrift: fx.cameraDrift && animationsEnabled,
       dimmed: tab !== 'hub' || subView !== 'halo',
       cinemaMode: !hudVisible || railsCollapsed,
+      animationsEnabled,
     });
 
     halo.setData({
@@ -373,7 +398,7 @@ export function App() {
       issues: displayData.issues,
       recentEvents: displayData.events.slice(-24),
     });
-  }, [displayData, replaySnapshot, selectedAgent, fx, tab, subView, lang, hudVisible, railsCollapsed]);
+  }, [displayData, replaySnapshot, selectedAgent, fx, tab, subView, lang, hudVisible, railsCollapsed, animationsEnabled]);
 
   // Trigger live energy comets & ripples on new events
   useEffect(() => {
@@ -696,9 +721,9 @@ export function App() {
     : [];
 
   return (
-    <div class={`halo-stage-root ${hudVisible ? '' : 'hud-hidden'} ${fullscreen ? 'tv-mode' : ''}`}>
+    <div class={`halo-stage-root ${hudVisible ? '' : 'hud-hidden'} ${fullscreen ? 'tv-mode' : ''} ${animationsEnabled ? '' : 'animations-off'}`}>
       <canvas ref={canvasRef} class="halo-canvas-viewport" />
-      <div class={`halo-scanlines ${fx.scanlines ? '' : 'is-off'}`} />
+      <div class={`halo-scanlines ${fx.scanlines && animationsEnabled ? '' : 'is-off'}`} />
       <div class="halo-vignette" />
 
       {!displayData || !activePipeline ? (
@@ -767,6 +792,11 @@ export function App() {
               onToggleBgm={() => {
                 const next = soundFx.toggleBgm();
                 setBgmEnabled(next);
+                soundFx.playClick();
+              }}
+              animationsEnabled={animationsEnabled}
+              onToggleAnimations={() => {
+                setAnimationsEnabled((prev) => !prev);
                 soundFx.playClick();
               }}
               tab={tab}
