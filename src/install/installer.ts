@@ -16,7 +16,7 @@ import { t } from '../core/i18n.js';
 import { AGENT_KINDS, executableExists } from '../runtime/agents.js';
 import type { AgentKind, Language } from '../types.js';
 
-export type InstallTargetKind = AgentKind | 'antigravity' | 'workbuddy' | 'tmpa-grill';
+export type InstallTargetKind = AgentKind | 'workbuddy' | 'tmpa-grill';
 type InstallStatus = 'installed' | 'updated' | 'skipped-foreign' | 'unsupported' | 'not-found';
 type UninstallStatus = 'removed' | 'skipped-foreign' | 'unsupported' | 'not-found';
 
@@ -39,7 +39,9 @@ export interface McpInstallResult {
   detail?: string;
 }
 
-const ALL_TARGETS: readonly InstallTargetKind[] = [...AGENT_KINDS, 'antigravity', 'workbuddy', 'tmpa-grill'];
+const ALL_TARGETS: readonly InstallTargetKind[] = Array.from(
+  new Set<InstallTargetKind>([...AGENT_KINDS.filter((k) => k !== 'agy'), 'antigravity', 'workbuddy', 'tmpa-grill']),
+);
 
 export function entryFileForTarget(kind: InstallTargetKind, home: string): string | null {
   switch (kind) {
@@ -48,6 +50,7 @@ export function entryFileForTarget(kind: InstallTargetKind, home: string): strin
     case 'codex':
       return join(home, '.agents', 'skills', 'tmpa', 'SKILL.md');
     case 'antigravity':
+    case 'agy':
       return join(home, '.agents', 'skills', 'tmpa-orchestrator', 'SKILL.md');
     case 'tmpa-grill':
       return join(home, '.agents', 'skills', 'tmpa-grill', 'SKILL.md');
@@ -157,7 +160,7 @@ function renderEntryContent(kind: InstallTargetKind, lang: Language, env: NodeJS
   const nameLine =
     kind === 'codex'
       ? 'name: tmpa\n'
-      : kind === 'antigravity'
+      : kind === 'antigravity' || kind === 'agy'
       ? 'name: tmpa-orchestrator\n'
       : kind === 'workbuddy'
       ? 'name: tmpa\n'
@@ -166,7 +169,7 @@ function renderEntryContent(kind: InstallTargetKind, lang: Language, env: NodeJS
 }
 
 function isTargetAvailable(kind: InstallTargetKind, env: NodeJS.ProcessEnv, home: string): boolean {
-  if (kind === 'antigravity' || kind === 'tmpa-grill') return true;
+  if (kind === 'antigravity' || kind === 'agy' || kind === 'tmpa-grill') return true;
   if (kind === 'workbuddy') return executableExists('workbuddy', env) || existsSync(join(home, '.workbuddy'));
   if (kind === 'deepseek') return executableExists('deepseek', env) || executableExists('dsh', env);
   return executableExists(kind, env);

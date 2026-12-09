@@ -9,6 +9,8 @@ export const AGENT_KINDS = Object.freeze([
   'gemini',
   'pi',
   'opencode',
+  'antigravity',
+  'agy',
 ] as const);
 
 interface AgentSpec {
@@ -47,6 +49,16 @@ const SPECS: Record<AgentKind, AgentSpec> = {
     binaries: ['opencode'],
     modelFlag: '--model',
     autoArgs: ['--auto'],
+  },
+  antigravity: {
+    binaries: ['agy', 'antigravity'],
+    modelFlag: '--model',
+    autoArgs: null,
+  },
+  agy: {
+    binaries: ['agy', 'antigravity'],
+    modelFlag: '--model',
+    autoArgs: null,
   },
 };
 
@@ -195,6 +207,8 @@ export function buildHeadlessInvocation(
     case 'gemini':
     case 'deepseek':
     case 'pi':
+    case 'antigravity':
+    case 'agy':
       args = [...launchArgs, '-p', prompt];
       break;
   }

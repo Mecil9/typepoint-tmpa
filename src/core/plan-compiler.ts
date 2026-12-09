@@ -1,5 +1,11 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
+import {
+  readProjectConfig,
+  resolveConfiguredDiagramSources,
+  resolveWorkflowGatePaths,
+  type ProjectConfig,
+} from './config.js';
 import { HubRepository, RepositoryError } from '../db/repository.js';
 import { syncPlanToRepoDocs } from '../io/sync.js';
 import type {
@@ -46,21 +52,57 @@ function findMatchingDoc(dir: string, predicate: (name: string) => boolean): str
   return null;
 }
 
-export function inspectWorkflowGates(root: string, state: ProjectState): WorkflowGatesReport {
+function findConfiguredGateHit(
+  paths: readonly string[],
+  dirPredicate: (name: string) => boolean,
+): string | null {
+  for (const p of paths) {
+    if (!existsSync(p)) continue;
+    try {
+      const st = statSync(p);
+      if (st.isFile() && hasNonEmptyFile(p)) return p;
+      if (st.isDirectory()) {
+        const hit = findMatchingDoc(p, dirPredicate);
+        if (hit) return hit;
+      }
+    } catch {
+      // Ignore unreadable configured gate path
+    }
+  }
+  return null;
+}
+
+function formatGatePath(root: string, filePath: string): string {
+  const rel = relative(root, filePath);
+  return rel && !rel.startsWith('..') ? rel : filePath;
+}
+
+export function inspectWorkflowGates(
+  root: string,
+  state: ProjectState,
+  config?: ProjectConfig | null,
+): WorkflowGatesReport {
+  const cfg = config ?? readProjectConfig(root);
+  const { prdPaths, archPaths } = resolveWorkflowGatePaths(root, cfg);
+  const { sources: diagramSources } = resolveConfiguredDiagramSources(root, cfg);
   const docsDir = join(root, 'docs');
   const diagramsDir = join(root, 'diagrams');
 
   const prdHit =
+    findConfiguredGateHit(prdPaths, (name) => name.toLowerCase().endsWith('.md')) ??
     findMatchingDoc(docsDir, (name) => /^(?:prd|requirements?).*\.md$/i.test(name)) ??
     findMatchingDoc(root, (name) => /^(?:prd|requirements?).*\.md$/i.test(name));
 
-  const archMdHit =
+  const configuredDiagramDirs = diagramSources
+    .filter((s) => s.category === 'diagram' && s.exists)
+    .map((s) => s.path);
+  const archHit =
+    findConfiguredGateHit(archPaths, (name) => /\.(?:md|html)$/i.test(name)) ??
     findMatchingDoc(docsDir, (name) => /^architecture.*\.md$/i.test(name)) ??
-    findMatchingDoc(root, (name) => /^architecture.*\.md$/i.test(name));
-  const archHtmlHit =
+    findMatchingDoc(root, (name) => /^architecture.*\.md$/i.test(name)) ??
+    findConfiguredGateHit(configuredDiagramDirs, (name) => name.toLowerCase().endsWith('.html')) ??
     findMatchingDoc(diagramsDir, (name) => name.toLowerCase().endsWith('.html')) ??
     findMatchingDoc(docsDir, (name) => name.toLowerCase().endsWith('.html'));
-  const archHit = archMdHit ?? archHtmlHit;
 
   const hasMilestones = state.plan.milestones.length > 0;
   const hasItems = state.plan.items.length > 0;
@@ -95,12 +137,12 @@ export function inspectWorkflowGates(root: string, state: ProjectState): Workflo
     {
       key: 'prd_ready',
       done: Boolean(prdHit),
-      detail: prdHit ? prdHit.slice(root.length + 1) : 'Missing docs/PRD.md (or docs/REQUIREMENTS.md)',
+      detail: prdHit ? formatGatePath(root, prdHit) : 'Missing docs/PRD.md (or workflowGates.prdPaths)',
     },
     {
       key: 'arch_ready',
       done: Boolean(archHit),
-      detail: archHit ? archHit.slice(root.length + 1) : 'Missing docs/ARCHITECTURE.md or diagram HTML',
+      detail: archHit ? formatGatePath(root, archHit) : 'Missing docs/ARCHITECTURE.md or workflowGates.archPaths',
     },
     {
       key: 'features_ready',
@@ -182,7 +224,10 @@ function sameNumberSet(a: readonly number[], b: readonly number[]): boolean {
 }
 
 function stripLeadingAgentTag(title: string): string {
-  return title.replace(/^(?:\[[a-zA-Z0-9_-]+\]|@[a-zA-Z0-9_-]+)\s*/g, '').trim() || title.trim();
+  return (
+    title.replace(/^(?:\[[a-zA-Z0-9\u4e00-\u9fff\u3400-\u4dbf_-]+\]|@[a-zA-Z0-9\u4e00-\u9fff\u3400-\u4dbf_-]+)\s*/g, '').trim() ||
+    title.trim()
+  );
 }
 
 function extractInlineAgentTag(title: string, agents: readonly Agent[]): string | null {
@@ -190,7 +235,7 @@ function extractInlineAgentTag(title: string, agents: readonly Agent[]): string 
   for (const ag of agents) {
     if (!ag.review) byLower.set(ag.name.toLowerCase(), ag.name);
   }
-  const re = /\[([a-zA-Z0-9_-]+)\]|@([a-zA-Z0-9_-]+)/g;
+  const re = /\[([a-zA-Z0-9\u4e00-\u9fff\u3400-\u4dbf_-]+)\]|@([a-zA-Z0-9\u4e00-\u9fff\u3400-\u4dbf_-]+)/g;
   let match: RegExpExecArray | null;
   while ((match = re.exec(title)) !== null) {
     const candidate = (match[1] ?? match[2] ?? '').toLowerCase();
@@ -264,11 +309,51 @@ export function compilePlanToTasks(
   }
 
   const devAgents = state.team.agents.filter((a) => !a.review);
-  const reviewAgent = state.team.agents.find((a) => a.review === true) ?? null;
+  const reviewAgents = state.team.agents.filter((a) => a.review === true);
   const designAgent =
-    devAgents.find((a) => /ui|ux|design|arch/i.test(`${a.name} ${a.role}`)) ?? devAgents[0] ?? null;
-  const testAgent =
-    devAgents.find((a) => /qa|test|verify/i.test(`${a.name} ${a.role}`)) ?? devAgents[0] ?? reviewAgent ?? null;
+    devAgents.find((a) => /ui|ux|design|arch|设计|架构/i.test(`${a.name} ${a.role}`)) ?? devAgents[0] ?? null;
+  const qaAgents = devAgents.filter((a) => /qa|test|verify|测试|验收/i.test(`${a.name} ${a.role}`));
+  // D4: Round-robin pool across testers & reviewers so milestone test tasks are never all piled onto one reviewer.
+  const testPool: Agent[] = [];
+  const seenTestNames = new Set<string>();
+  const pushTestCandidate = (a: Agent) => {
+    if (!seenTestNames.has(a.name)) {
+      seenTestNames.add(a.name);
+      testPool.push(a);
+    }
+  };
+  for (const a of qaAgents) pushTestCandidate(a);
+  for (const a of reviewAgents) pushTestCandidate(a);
+  if (testPool.length === 0) {
+    for (const a of devAgents) pushTestCandidate(a);
+  }
+  const testLoadCount = new Map<string, number>(testPool.map((a) => [a.name, 0]));
+  for (const existingTask of state.tasks.tasks) {
+    if (existingTask.externalId?.endsWith(':test')) {
+      const assignedName =
+        existingTask.agent ??
+        state.team.agents.find((a) => existingTask.title.includes(`[${a.name}]`))?.name ??
+        null;
+      if (assignedName && testLoadCount.has(assignedName)) {
+        testLoadCount.set(assignedName, (testLoadCount.get(assignedName) ?? 0) + 1);
+      }
+    }
+  }
+  const pickNextTestAgent = (): Agent | null => {
+    if (testPool.length === 0) return null;
+    let best = testPool[0];
+    let bestLoad = testLoadCount.get(best.name) ?? 0;
+    for (let i = 1; i < testPool.length; i += 1) {
+      const c = testPool[i];
+      const load = testLoadCount.get(c.name) ?? 0;
+      if (load < bestLoad) {
+        best = c;
+        bestLoad = load;
+      }
+    }
+    testLoadCount.set(best.name, bestLoad + 1);
+    return best;
+  };
   const validAgentByLower = new Map<string, string>(
     state.team.agents.map((a) => [a.name.toLowerCase(), a.name]),
   );
@@ -448,11 +533,13 @@ export function compilePlanToTasks(
       }
 
       // 2. Development (+ Independent Review Gate) Task
-      const reviewNote = reviewAgent
-        ? lang === 'zh'
-          ? `完成后提交 @${reviewAgent.name} 独立审查 pass 再进入人类验收。`
-          : `Requires independent review pass by @${reviewAgent.name} before accept.`
-        : '';
+      const reviewerListLabel = reviewAgents.map((a) => `@${a.name}`).join(' / ');
+      const reviewNote =
+        reviewAgents.length > 0
+          ? lang === 'zh'
+            ? `完成后提交 ${reviewerListLabel} 独立审查 pass 再进入人类验收。`
+            : `Requires independent review pass by ${reviewerListLabel} before accept.`
+          : '';
       const compiledCriteria = [item.acceptanceCriteria?.trim(), reviewNote].filter(Boolean).join('\n') || null;
       const expectedDeps = Array.from(
         new Set([...featureDeps, ...(designTaskId !== null ? [designTaskId] : [])]),
@@ -463,7 +550,7 @@ export function compilePlanToTasks(
         const filteredDeps = expectedDeps.filter((id) => id !== existingDevId && (dryRun || id < state.tasks.next || existingById.has(id) || created.some((c) => c.id === id)));
         const hasCompiledPrefix =
           existingDevTask?.externalId === devExtId ||
-          /^(?:\[[a-zA-Z0-9_-]+\]\s*)?\[(?:开发|Dev)\]\s*/i.test(existingDevTask?.title ?? '');
+          /^(?:\[[a-zA-Z0-9\u4e00-\u9fff\u3400-\u4dbf_-]+\]\s*)?\[(?:开发|Dev)\]\s*/i.test(existingDevTask?.title ?? '');
         const expectedDevTitle = hasCompiledPrefix
           ? lang === 'zh'
             ? `${devOwner ? `[${devOwner}] ` : ''}[开发] ${cleanTitle}`
@@ -542,12 +629,17 @@ export function compilePlanToTasks(
           if (!dryRun) {
             repo.updateQueuedTask(existingTest.id, { dependsOn: expectedTestDeps });
           }
+          const existingTestOwner =
+            existingTest.agent ??
+            state.team.agents.find((a) => existingTest.title.includes(`[${a.name}]`))?.name ??
+            testPool[0]?.name ??
+            null;
           updated.push({
             id: existingTest.id,
             phase: 'test',
             planItemId: null,
             milestoneId: ms.id,
-            owner: testAgent?.name ?? null,
+            owner: existingTestOwner,
             title: existingTest.title,
             priority: existingTest.priority,
             dependsOn: expectedTestDeps,
@@ -561,10 +653,11 @@ export function compilePlanToTasks(
           });
         }
       } else {
+        const chosenTestAgent = pickNextTestAgent();
         const testTitle =
           lang === 'zh'
-            ? `${testAgent ? `[${testAgent.name}] ` : ''}[测试] 里程碑 ${ms.title} 集成测试与联调验收`
-            : `${testAgent ? `[${testAgent.name}] ` : ''}[Test] Milestone ${ms.title} Integration & QA Gate`;
+            ? `${chosenTestAgent ? `[${chosenTestAgent.name}] ` : ''}[测试] 里程碑 ${ms.title} 集成测试与联调验收`
+            : `${chosenTestAgent ? `[${chosenTestAgent.name}] ` : ''}[Test] Milestone ${ms.title} Integration & QA Gate`;
         const testCriteria =
           lang === 'zh'
             ? `验证里程碑 ${ms.title} 下全部功能单测/端到端测试通过且独立审查全绿后，提交人类聚焦验收。`
@@ -573,7 +666,7 @@ export function compilePlanToTasks(
           phase: 'test',
           planItemId: null,
           milestoneId: ms.id,
-          owner: testAgent?.name ?? null,
+          owner: chosenTestAgent?.name ?? null,
           title: testTitle,
           priority: 'P0',
           dependsOn: milestoneDevIds,

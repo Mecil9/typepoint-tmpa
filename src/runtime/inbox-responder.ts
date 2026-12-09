@@ -14,6 +14,8 @@ const RESPONDER_PRIORITY: readonly AgentKind[] = [
   'claude',
   'codex',
   'gemini',
+  'antigravity',
+  'agy',
   'pi',
   'opencode',
   'deepseek',

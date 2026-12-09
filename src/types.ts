@@ -2,7 +2,7 @@ export type Language = 'en' | 'zh';
 export type VerifyMode = 'none' | 'human';
 export type Priority = 'P0' | 'P1' | 'P2' | 'P3';
 export type PlanItemKind = 'feature' | 'issue' | 'debt' | 'task';
-export type AgentKind = 'claude' | 'codex' | 'deepseek' | 'gemini' | 'pi' | 'opencode';
+export type AgentKind = 'claude' | 'codex' | 'deepseek' | 'gemini' | 'pi' | 'opencode' | 'antigravity' | 'agy';
 export type RuntimeKind = 'headless' | 'herdr' | 'tmux' | 'mcp' | 'orca';
 export type AgentStatus = 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
 

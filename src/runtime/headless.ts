@@ -133,7 +133,7 @@ export class HeadlessAdapter implements RuntimeAdapter {
   private readonly idleWaiters: Array<() => void> = [];
 
   constructor(options: HeadlessAdapterOptions = {}) {
-    this.maxConcurrentWorkers = Math.max(1, Math.trunc(options.maxConcurrentWorkers ?? 3));
+    this.maxConcurrentWorkers = Math.max(1, Math.min(32, Math.trunc(options.maxConcurrentWorkers ?? 3)));
     this.defaultRepo = options.repo ?? null;
     this.maxLogLines = Math.max(20, Math.trunc(options.maxLogLines ?? 200));
     this.onSlotChange = options.onSlotChange;
@@ -153,7 +153,7 @@ export class HeadlessAdapter implements RuntimeAdapter {
 
   setMaxConcurrentWorkers(limit: number): void {
     if (Number.isFinite(limit) && limit >= 1) {
-      this.maxConcurrentWorkers = Math.min(16, Math.trunc(limit));
+      this.maxConcurrentWorkers = Math.min(32, Math.trunc(limit));
       this.drainQueue();
     }
   }

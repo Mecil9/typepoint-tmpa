@@ -99,9 +99,20 @@ export interface InitProjectOptions {
   gitignore?: boolean;
 }
 
-function normalizeMaxConcurrentWorkers(value: number | undefined, fallback = 3): number {
+export const MAX_CONCURRENT_WORKERS = 32;
+
+export function normalizeMaxConcurrentWorkers(value: number | undefined, fallback = 3): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
-  return Math.max(1, Math.min(16, Math.trunc(value)));
+  return Math.max(1, Math.min(MAX_CONCURRENT_WORKERS, Math.trunc(value)));
+}
+
+/**
+ * D2: Member names may use ASCII letters/digits/underscore/hyphen or CJK Chinese characters (1..32 chars).
+ */
+export const AGENT_NAME_RE = /^[a-zA-Z\u4e00-\u9fff\u3400-\u4dbf][a-zA-Z0-9\u4e00-\u9fff\u3400-\u4dbf_-]{0,31}$/;
+
+export function isValidAgentName(name: string): boolean {
+  return AGENT_NAME_RE.test(name);
 }
 
 export interface ImportSummary {
@@ -651,7 +662,7 @@ export class HubRepository {
         }
       > = {};
       for (const a of all) {
-        if (!/^[a-z][a-z0-9_-]{0,31}$/.test(a.name)) {
+        if (!isValidAgentName(a.name)) {
           throw new RepositoryError('invalid_team', `Invalid agent name: ${a.name}`);
         }
         if (names.has(a.name)) {

@@ -20,6 +20,11 @@ export interface ProjectSourcesConfig {
   testCardDirs?: PathSourceEntry[];
 }
 
+export interface WorkflowGatesConfig {
+  prdPaths?: string[];
+  archPaths?: string[];
+}
+
 export interface ProjectConfig {
   goal?: string;
   autoDispatch?: boolean;
@@ -29,6 +34,8 @@ export interface ProjectConfig {
   prototypeDirs?: PathSourceEntry[];
   kbRoots?: PathSourceEntry[];
   testCardDirs?: PathSourceEntry[];
+  workflowGates?: WorkflowGatesConfig;
+  gatePaths?: WorkflowGatesConfig;
   sources?: ProjectSourcesConfig;
   [key: string]: unknown;
 }
@@ -321,6 +328,37 @@ export function writeProjectConfig(root: string, patch: Partial<ProjectConfig>):
   mkdirSync(dirname(filePath), { recursive: true });
   writeFileSync(filePath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
   return next;
+}
+
+/**
+ * D5: Resolve configurable PRD and architecture gate file/directory paths from ProjectConfig.
+ */
+export function resolveWorkflowGatePaths(
+  projectRoot: string,
+  config?: ProjectConfig | null,
+): { prdPaths: string[]; archPaths: string[]; configured: boolean } {
+  const cfg = config ?? readProjectConfig(projectRoot);
+  const raw = cfg.workflowGates ?? cfg.gatePaths;
+  const resolveList = (list: unknown): string[] => {
+    if (!Array.isArray(list)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of list) {
+      if (typeof item !== 'string' || !item.trim()) continue;
+      const abs = isAbsolute(item.trim()) ? resolve(item.trim()) : resolve(projectRoot, item.trim());
+      if (seen.has(abs)) continue;
+      seen.add(abs);
+      out.push(abs);
+    }
+    return out;
+  };
+  const prdPaths = resolveList(raw?.prdPaths);
+  const archPaths = resolveList(raw?.archPaths);
+  return {
+    prdPaths,
+    archPaths,
+    configured: prdPaths.length > 0 || archPaths.length > 0,
+  };
 }
 
 /**

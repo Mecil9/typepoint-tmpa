@@ -49,7 +49,7 @@ export interface DeputyWatcherOptions {
 
 const ACTIVE_EXEC_STEPS = new Set<Task['step']>(['dispatched', 'working', 'in_review']);
 
-const TARGET_AGENT_TAG_RE = /(?:\[([a-zA-Z0-9_-]+)\]|(?:^|\s)@([a-zA-Z0-9_-]+))/g;
+const TARGET_AGENT_TAG_RE = /(?:\[([a-zA-Z0-9\u4e00-\u9fff\u3400-\u4dbf_-]+)\]|(?:^|\s)@([a-zA-Z0-9\u4e00-\u9fff\u3400-\u4dbf_-]+))/g;
 
 export function extractTargetAgentFromTitle(title: string, agents: readonly Agent[]): string | null {
   if (!title || agents.length === 0) return null;
