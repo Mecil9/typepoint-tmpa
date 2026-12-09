@@ -6,6 +6,7 @@ import type {
   PaneHealthRow,
   PlanItem,
   Task,
+  TeamState,
 } from '../types.js';
 
 export interface ShortSessionId {
@@ -455,13 +456,70 @@ export interface DispatchClaimOptions {
   excludeMembers?: ReadonlySet<string>;
 }
 
-const LEADING_EVENT_TAG_RE = /^(?:\[(?:通知|裁定|派单|事件|dispatch|note)\]\s*)+/i;
+const LEADING_EVENT_TAG_RE = /^(?:\[(?:通知|裁定|派单|事件|dispatch|note|ruling)\]\s*)+/i;
 const ARROW_DISPATCH_RE = /^【[^】→]+→\s*([a-zA-Z0-9_\u4e00-\u9fa5-]+)/;
 const RULING_PREFIX_RE = /^裁定\s+([a-zA-Z0-9_\u4e00-\u9fa5-]+)/;
 const NOTICE_PREFIX_RE = /^通知\s+([a-zA-Z0-9_\u4e00-\u9fa5-]+)/;
 const ACCEPT_TODO_RE = /^([a-zA-Z0-9_\u4e00-\u9fa5-]+)\s+接\s+(\d+)\s*[：:]/;
-const REF_CODE_RE = /\b[A-Z]{2,6}-\d+\b/g;
+const REF_CODE_CHAIN_RE = /\b([A-Z]{2,6})-(\d+)((?:\s*[\/／、,，~～]\s*\d+)*)/g;
 const TASK_NUM_RE = /(?:#(\d+)|todo:(\d+)|(?:^|\s)接\s+(\d+)\s*[：:])/gi;
+
+function extractRefCodesWithRanges(text: string): string[] {
+  const out = new Set<string>();
+  REF_CODE_CHAIN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = REF_CODE_CHAIN_RE.exec(text)) !== null) {
+    const prefix = m[1];
+    const firstDigits = m[2];
+    const tail = m[3] ?? '';
+    const padWidth = firstDigits.length;
+    out.add(`${prefix}-${firstDigits}`);
+    if (!tail) continue;
+
+    let prevNum = Number(firstDigits);
+    const segRe = /([\/／、,，~～])\s*(\d+)/g;
+    let sm: RegExpExecArray | null;
+    while ((sm = segRe.exec(tail)) !== null) {
+      const sep = sm[1];
+      const nextDigits = sm[2];
+      const nextNum = Number(nextDigits);
+      if (!Number.isFinite(nextNum) || nextNum < 0) continue;
+      if ((sep === '~' || sep === '～') && Number.isFinite(prevNum) && nextNum >= prevNum && nextNum - prevNum <= 20) {
+        for (let n = prevNum; n <= nextNum; n += 1) {
+          out.add(`${prefix}-${String(n).padStart(padWidth, '0')}`);
+        }
+      } else {
+        out.add(`${prefix}-${nextDigits.padStart(padWidth, '0')}`);
+      }
+      prevNum = nextNum;
+    }
+  }
+  return [...out];
+}
+
+/**
+ * Identify controller/deputy member names that act as message relays rather than task workers
+ * when inferring task assignees from general notice/ruling events.
+ */
+export function resolveControllerMemberNames(team: Pick<TeamState, 'orchestrator' | 'agents'>): Set<string> {
+  const out = new Set<string>();
+  if (team.orchestrator?.name) {
+    out.add(team.orchestrator.name.toLowerCase());
+  }
+  for (const agent of team.agents) {
+    const lowName = agent.name.trim().toLowerCase();
+    const role = (agent.role ?? '').trim();
+    if (
+      lowName === 'deputy' ||
+      lowName === 'lead' ||
+      lowName === 'controller' ||
+      /\b(deputy|orchestrator|controller)\b|辅控|总控/i.test(role)
+    ) {
+      out.add(lowName);
+    }
+  }
+  return out;
+}
 
 function resolveCanonicalMember(
   raw: string | null | undefined,
@@ -480,19 +538,20 @@ function resolveCanonicalMember(
 }
 
 /**
- * D25: Parse a dispatch or note event to identify which member claimed/was assigned which task(s).
- * Supports structured `kind='dispatch'` events as well as message-bus prefixes such as:
+ * D25: Parse a dispatch, note, or ruling event to identify which member claimed/was assigned which task(s).
+ * Supports structured `to` on `dispatch` / `note` / `ruling` events as well as message-bus prefixes:
  *   - `【<sender>→<member>】...`
  *   - `裁定 <member>：...`
  *   - `通知 <member>：...`
  *   - `<member> 接 <id>：...`
+ * Also expands abbreviated code lists and ranges (e.g. `MODE-032／033／034` or `MODE-032～035`).
  */
 export function parseEventDispatchClaim(
   event: Pick<Event, 'kind' | 'who' | 'to' | 'task' | 'text'>,
   validMembers: readonly string[],
   options: DispatchClaimOptions = {},
 ): DispatchClaimMatch | null {
-  if (event.kind !== 'dispatch' && event.kind !== 'note') return null;
+  if (event.kind !== 'dispatch' && event.kind !== 'note' && event.kind !== 'ruling') return null;
 
   const memberByLower = new Map<string, string>();
   for (const m of validMembers) {
@@ -511,10 +570,18 @@ export function parseEventDispatchClaim(
   let assignee: string | null = null;
   let pattern: DispatchClaimMatch['pattern'] | null = null;
 
-  // 1. Structured dispatch (`kind='dispatch'` with explicit `to`)
-  if (event.kind === 'dispatch' && event.to) {
-    assignee = resolveCanonicalMember(event.to, memberByLower, options.aliases, excludeLower);
-    if (assignee) pattern = 'structured_dispatch';
+  // 1. Explicit `to` field on dispatch / note / ruling events (when targeting a worker, not an excluded controller)
+  if (event.to) {
+    const target = resolveCanonicalMember(event.to, memberByLower, options.aliases, excludeLower);
+    if (target) {
+      assignee = target;
+      pattern =
+        event.kind === 'dispatch'
+          ? 'structured_dispatch'
+          : event.kind === 'ruling' || RULING_PREFIX_RE.test(body)
+            ? 'ruling_prefix'
+            : 'notice_prefix';
+    }
   }
 
   // 2. `<member> 接 <todo>：`
@@ -548,7 +615,7 @@ export function parseEventDispatchClaim(
     }
   }
 
-  // 5. `通知 <member>：...` (note: skips pure CCs to excluded controller/deputy unless inner arrow targets a worker)
+  // 5. `通知 <member>：...` (skips pure CCs to excluded controller/deputy unless inner arrow targets a worker)
   if (!assignee) {
     const mNotice = NOTICE_PREFIX_RE.exec(body);
     if (mNotice) {
@@ -583,19 +650,14 @@ export function parseEventDispatchClaim(
     }
   }
 
-  const refCodes = new Set<string>();
-  REF_CODE_RE.lastIndex = 0;
-  let codeMatch: RegExpExecArray | null;
-  while ((codeMatch = REF_CODE_RE.exec(body)) !== null) {
-    refCodes.add(codeMatch[0]);
-  }
+  const refCodes = extractRefCodesWithRanges(body);
 
-  if (taskIds.size === 0 && refCodes.size === 0) return null;
+  if (taskIds.size === 0 && refCodes.length === 0) return null;
   return {
     assignee,
     pattern,
     taskIds: [...taskIds],
-    refCodes: [...refCodes],
+    refCodes,
   };
 }
 
@@ -673,4 +735,34 @@ export function inferTaskClaimsFromEvents(
   }
 
   return claims;
+}
+
+/**
+ * D25: Non-mutating read-time enrichment of tasks using inferred dispatch/note/ruling claims from events.
+ * Fills `agent` for unassigned tasks (or replaces an excluded controller/deputy relay when a real worker claim exists).
+ */
+export function enrichTasksWithEventClaims(
+  tasks: readonly Task[],
+  events: readonly Pick<Event, 'n' | 'ts' | 'kind' | 'who' | 'to' | 'task' | 'text'>[],
+  team: Pick<TeamState, 'orchestrator' | 'agents'>,
+): Task[] {
+  const memberNames = [
+    ...(team.orchestrator ? [team.orchestrator.name] : []),
+    ...team.agents.map((a) => a.name),
+  ];
+  if (memberNames.length === 0 || events.length === 0 || tasks.length === 0) {
+    return [...tasks];
+  }
+  const excludeMembers = resolveControllerMemberNames(team);
+  const inferred = inferTaskClaimsFromEvents(tasks, events, memberNames, { excludeMembers });
+  if (inferred.size === 0) return [...tasks];
+
+  return tasks.map((task) => {
+    const claim = inferred.get(task.id);
+    if (!claim) return task;
+    if (!task.agent || excludeMembers.has(task.agent.toLowerCase())) {
+      return { ...task, agent: claim.assignee };
+    }
+    return task;
+  });
 }

@@ -9,7 +9,7 @@ import {
   type ProjectConfig,
 } from '../core/config.js';
 import { normalizeEvent } from '../core/events.js';
-import { inferTaskClaimsFromEvents } from '../core/homeMetrics.js';
+import { inferTaskClaimsFromEvents, resolveControllerMemberNames } from '../core/homeMetrics.js';
 import { t, type MessageKey } from '../core/i18n.js';
 import { dbPath, ensureGitignoreEntry, stateDir } from '../core/paths.js';
 import { addTaskToState, applyTaskEvent, validatePlanDag } from '../core/tasks.js';
@@ -1580,8 +1580,9 @@ export class HubRepository {
   }
 
   /**
-   * D10: Read the latest `limit` events (ordered chronologically ascending) along with
-   * true total count and latest event sequence number, so large histories never stall at #1000.
+   * D10: Read the latest `limit` events ordered by real event timestamp (`ts DESC, n DESC`,
+   * then returned chronologically ascending) so backfilled/historical imports never bury
+   * newer live events at the top of the Event Bus.
    */
   readLatestEvents(limit = 500): EventBatch & { total: number; latestN: number } {
     const safeLimit = Math.max(1, Math.trunc(limit));
@@ -1593,8 +1594,8 @@ export class HubRepository {
     const rows = this.db
       .prepare(
         `SELECT n, ts, who, kind, text, task, to_actor, file FROM (
-           SELECT n, ts, who, kind, text, task, to_actor, file FROM events ORDER BY n DESC LIMIT ?
-         ) ORDER BY n ASC`,
+           SELECT n, ts, who, kind, text, task, to_actor, file FROM events ORDER BY ts DESC, n DESC LIMIT ?
+         ) ORDER BY ts ASC, n ASC`,
       )
       .all(safeLimit) as Array<Record<string, unknown>>;
     const items: Event[] = rows.map((r) => ({
@@ -1607,8 +1608,27 @@ export class HubRepository {
       to: r.to_actor == null ? null : String(r.to_actor),
       file: r.file == null ? null : String(r.file),
     }));
-    const next = items.length > 0 ? items.at(-1)!.n : latestN;
+    const next = items.length > 0 ? Math.max(latestN, items.at(-1)!.n) : latestN;
     return { items, next, total, latestN };
+  }
+
+  /**
+   * Remove duplicate events sharing the same (ts, who, kind, 290-char text prefix),
+   * keeping the earliest `n` row for each unique event.
+   */
+  deduplicateEvents(): { removed: number; remaining: number } {
+    return this.transaction(() => {
+      const info = this.db
+        .prepare(
+          `DELETE FROM events
+           WHERE n NOT IN (
+             SELECT MIN(n) FROM events GROUP BY ts, who, kind, SUBSTR(text, 1, 290)
+           )`,
+        )
+        .run();
+      const cntRow = this.db.prepare(`SELECT COUNT(*) AS cnt FROM events`).get() as { cnt?: number } | undefined;
+      return { removed: Number(info.changes ?? 0), remaining: Number(cntRow?.cnt ?? 0) };
+    });
   }
 
   getActiveController(): 'lead' | 'deputy' {
@@ -2468,15 +2488,33 @@ export class HubRepository {
         }
       }
 
-      for (const evIn of bundle.events ?? []) {
-        summary.eventsAdded += 1;
-        if (!dryRun) {
-          this.appendEventRow(normalizeEvent(evIn));
+      if ((bundle.events?.length ?? 0) > 0) {
+        // Idempotent event deduplication: compare normalized (ts, who, kind, text) AND 290-char prefix
+        // so re-syncs never duplicate long/truncated rows from older imports.
+        const existingEventKeys = new Set<string>();
+        const existingRows = this.db
+          .prepare(`SELECT ts, who, kind, text FROM events`)
+          .all() as Array<{ ts: number; who: string; kind: string; text: string }>;
+        for (const r of existingRows) {
+          const tsKey = Math.round(Number(r.ts) * 10) / 10;
+          const prefix = String(r.text ?? '').slice(0, 290);
+          existingEventKeys.add(`${tsKey}|${r.who}|${r.kind}|${prefix}`);
+        }
+
+        for (const evIn of bundle.events ?? []) {
+          const normalized = normalizeEvent(evIn);
+          const key = `${normalized.ts}|${normalized.who}|${normalized.kind}|${normalized.text.slice(0, 290)}`;
+          if (existingEventKeys.has(key)) continue;
+          existingEventKeys.add(key);
+          summary.eventsAdded += 1;
+          if (!dryRun) {
+            this.appendEventRow(normalized);
+          }
         }
       }
 
-      // D25: Automatically infer task assignees from dispatch / note events during import/sync
-      // for tasks that did not carry an explicit assignee.
+      // D25: Automatically infer task assignees from dispatch / note / ruling events during import/sync
+      // for tasks that did not carry an explicit worker assignee (excluding controller/deputy relays).
       if (!dryRun && (bundle.events?.length ?? 0) > 0) {
         const team = this.getTeam();
         const memberNames = [
@@ -2484,18 +2522,17 @@ export class HubRepository {
           ...team.agents.map((a) => a.name),
         ];
         if (memberNames.length > 0) {
-          const excludeMembers = new Set<string>();
-          if (team.orchestrator) excludeMembers.add(team.orchestrator.name);
+          const excludeMembers = resolveControllerMemberNames(team);
           const curTasks = this.getTasks();
-          const recentEvents = this.readLatestEvents(2000).items;
+          const recentEvents = this.readLatestEvents(3000).items;
           const inferred = inferTaskClaimsFromEvents(curTasks.tasks, recentEvents, memberNames, {
             excludeMembers,
           });
           let changed = false;
           for (const task of curTasks.tasks) {
-            if (task.agent) continue;
             const claim = inferred.get(task.id);
-            if (claim) {
+            if (!claim) continue;
+            if (!task.agent || excludeMembers.has(task.agent.toLowerCase())) {
               task.agent = claim.assignee;
               changed = true;
             }

@@ -464,6 +464,7 @@ const EVENT_ZH: Record<string, string> = {
   done: '完成',
   you: '等你确认',
   note: '备注',
+  ruling: '裁定',
   chat: '对话',
 };
 

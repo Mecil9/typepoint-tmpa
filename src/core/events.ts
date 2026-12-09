@@ -14,6 +14,7 @@ const KINDS = new Set<EventKind>([
   'done',
   'you',
   'note',
+  'ruling',
   'chat',
 ]);
 
@@ -45,17 +46,17 @@ export function normalizeEvent(rec: unknown): EventRecord {
   if (task !== null && (typeof task !== 'number' || !Number.isSafeInteger(task) || task <= 0)) {
     throw new BadEvent('task must be a positive safe integer or null');
   }
-  const to = input.kind === 'dispatch' ? input.to : null;
-  if (input.kind === 'dispatch' && (typeof to !== 'string' || !to.trim())) {
+  const rawTo = typeof input.to === 'string' && input.to.trim() ? input.to.trim() : null;
+  if (input.kind === 'dispatch' && !rawTo) {
     throw new BadEvent('dispatch requires a non-empty target');
   }
   return {
     ts: Math.round(ts * 10) / 10,
     who: boundedText(input.who ?? 'user', 32, 'who') || 'user',
     kind: input.kind as EventKind,
-    text: boundedText(input.text ?? '', 300, 'text'),
+    text: boundedText(input.text ?? '', 1000, 'text'),
     task: task as number | null,
-    to: to === null || to === undefined ? null : boundedText(to, 32, 'to'),
+    to: rawTo === null ? null : boundedText(rawTo, 32, 'to'),
     file: input.file == null ? null : boundedText(input.file, 200, 'file'),
   };
 }

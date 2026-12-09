@@ -19,6 +19,7 @@ import {
   derivePipeline,
 } from '../core/derive.js';
 import { BadEvent } from '../core/events.js';
+import { enrichTasksWithEventClaims } from '../core/homeMetrics.js';
 import { detectGrillIntent } from '../core/grill.js';
 import { attachmentsDir } from '../core/paths.js';
 import { inspectWorkflowGates } from '../core/plan-compiler.js';
@@ -365,6 +366,9 @@ export async function startTmpaServer(
     const state = repo.getProjectState({ includeReports: false });
     const reportsMeta = repo.getReportStats();
     const events = repo.readLatestEvents(500);
+    const eventsForClaims = events.total > 500 ? repo.readLatestEvents(3000).items : events.items;
+    const enrichedTasks = enrichTasksWithEventClaims(state.tasks.tasks, eventsForClaims, state.team);
+    const tasksState = { ...state.tasks, tasks: enrichedTasks };
     const sources: FreshnessSource[] = [
       { key: 'sqlite', label: 'SQLite', updatedAt: lastDbPollAt },
     ];
@@ -373,15 +377,16 @@ export async function startTmpaServer(
     }
     return {
       ...state,
+      tasks: tasksState,
       reports: [],
       reportsMeta,
       events: events.items,
       nextEvent: events.next,
       totalEvents: events.total,
       latestEventN: events.latestN,
-      pipeline: derivePipeline(state.tasks.tasks, state.verifyQueue),
-      paneHealth: derivePaneHealth(state.team, state.tasks.tasks, events.items, state.panes, nowSec),
-      matrix: deriveFeatureMatrix(state.plan, state.tasks.tasks),
+      pipeline: derivePipeline(enrichedTasks, state.verifyQueue),
+      paneHealth: derivePaneHealth(state.team, enrichedTasks, events.items, state.panes, nowSec),
+      matrix: deriveFeatureMatrix(state.plan, enrichedTasks),
       tokenUsage: deriveLiveTokenUsage(state.tokenUsage, state.team, events.items, state.chat),
       workflowGates: demoMode ? undefined : inspectWorkflowGates(canonicalRoot, state),
       freshness: deriveFreshness(sources, nowSec),

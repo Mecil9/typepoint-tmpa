@@ -32,6 +32,7 @@ export type EventKind =
   | 'done'
   | 'you'
   | 'note'
+  | 'ruling'
   | 'chat';
 
 export interface NotificationSinkConfig {

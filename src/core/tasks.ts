@@ -21,7 +21,7 @@ const ACTIVE_STEPS = new Set<Step>([
   'verify',
 ]);
 
-const INFORMATIONAL_KINDS = new Set<EventKind>(['progress', 'note', 'you', 'chat']);
+const INFORMATIONAL_KINDS = new Set<EventKind>(['progress', 'note', 'ruling', 'you', 'chat']);
 
 function stepBeforeBlocked(task: Task): Step | null {
   const previous = task.history.at(-2)?.step;
@@ -210,7 +210,9 @@ export function applyTaskEvent(
   const informational = INFORMATIONAL_KINDS.has(event.kind);
   const index = state.tasks.findIndex((task) => task.id === event.task);
   if (index < 0 && !(informational && event.task === null)) return fail('unknown_task');
-  if (!Number.isFinite(event.ts) || (event.kind !== 'dispatch' && event.to !== null)) return fail('bad_step');
+  if (!Number.isFinite(event.ts) || (!informational && event.kind !== 'dispatch' && event.to !== null)) {
+    return fail('bad_step');
+  }
   if (informational) return { state: next, error: null };
 
   // Human verification decisions can be submitted by 'user'/'human' or orchestrator once a task is in 'verify'.
