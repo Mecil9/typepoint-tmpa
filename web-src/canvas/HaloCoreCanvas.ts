@@ -205,6 +205,7 @@ interface RingSlotItem {
   idLabel: string;
   fullSessionId?: string | null;
   badge: string;
+  quietBadge?: string | null;
   title: string;
   meta: string;
   step: string;
@@ -1822,7 +1823,19 @@ export class HaloCoreCanvas {
         const outEdge = latestOutgoing.get(ag.name);
         const inEdge = latestIncoming.get(ag.name);
 
-        const isBlocked = ag.status === 'blocked' || ag.quietLevel === 'bad' || task?.step === 'blocked';
+        const isBlocked = ag.status === 'blocked' || task?.step === 'blocked';
+        const isMissing = !isBlocked && ag.status === 'unknown' && Boolean(ag.interrupted);
+        const isQuietNoReport =
+          !isBlocked &&
+          !isMissing &&
+          (ag.quietLevel === 'warn' || ag.quietLevel === 'bad') &&
+          ag.quietMinutes != null &&
+          ag.quietMinutes > 0;
+        const quietBadge = isQuietNoReport
+          ? lang === 'zh'
+            ? `${Math.round(ag.quietMinutes!)}m 无回报`
+            : `${Math.round(ag.quietMinutes!)}m quiet`
+          : null;
         const isVerify = task?.step === 'verify';
         const isReview =
           task != null &&
@@ -1844,6 +1857,10 @@ export class HaloCoreCanvas {
           ? lang === 'zh'
             ? '阻塞'
             : 'BLOCK'
+          : isMissing
+          ? lang === 'zh'
+            ? '未知'
+            : 'MISSING'
           : isVerify
           ? lang === 'zh'
             ? '验收'
@@ -1894,6 +1911,7 @@ export class HaloCoreCanvas {
           idLabel: `${(ag.kind ?? 'agent').toUpperCase()} · ${ag.runtime.toUpperCase()}${shortSid ? ` · ${shortSid.short}` : ''}`,
           fullSessionId: shortSid?.full ?? null,
           badge,
+          quietBadge,
           title: `@${ag.name} · ${ag.role}`,
           meta: handoffMeta,
           step,
@@ -2114,7 +2132,7 @@ export class HaloCoreCanvas {
     if (typeof document === 'undefined') return null;
     const cw = Math.max(40, Math.round(contentW));
     const ch = Math.max(46, Math.round(contentH));
-    const cacheKey = `${item.key}|${item.badge}|${item.title}|${item.meta}|${item.accentRgb}|${cw}x${ch}|${this.dpr}`;
+    const cacheKey = `${item.key}|${item.badge}|${item.quietBadge ?? ''}|${item.title}|${item.meta}|${item.accentRgb}|${cw}x${ch}|${this.dpr}`;
     const existing = this.bandCardHeaderCache.get(cacheKey);
     if (existing) return existing;
 
@@ -2158,12 +2176,36 @@ export class HaloCoreCanvas {
     octx.font = '600 8px "JetBrains Mono", monospace';
     octx.textBaseline = 'top';
     octx.textAlign = 'left';
-    octx.fillStyle = 'rgba(156, 156, 172, 0.92)';
     const badgeW = octx.measureText(item.badge).width + 8;
-    octx.fillText(fitText(octx, item.idLabel, Math.max(30, cw - badgeW)), x0, yTop);
+    let quietPillW = 0;
+    if (item.quietBadge) {
+      quietPillW = octx.measureText(item.quietBadge).width + 12;
+    }
+    octx.fillStyle = 'rgba(156, 156, 172, 0.92)';
+    octx.fillText(fitText(octx, item.idLabel, Math.max(30, cw - badgeW - quietPillW)), x0, yTop);
+
+    if (item.quietBadge) {
+      const qRight = x0 + cw - badgeW + 2;
+      const qBoxW = quietPillW - 4;
+      const qBoxX = qRight - qBoxW;
+      octx.fillStyle = 'rgba(251, 191, 36, 0.14)';
+      octx.strokeStyle = 'rgba(251, 191, 36, 0.52)';
+      octx.lineWidth = 0.8;
+      octx.beginPath();
+      octx.roundRect(qBoxX, yTop - 1.5, qBoxW, 11.5, 3);
+      octx.fill();
+      octx.stroke();
+      octx.textAlign = 'center';
+      octx.fillStyle = '#fbbf24';
+      octx.fillText(item.quietBadge, qBoxX + qBoxW * 0.5, yTop);
+    }
 
     octx.textAlign = 'right';
-    octx.fillStyle = `rgb(${rgb})`;
+    octx.fillStyle = item.isBlocked
+      ? 'rgb(248, 113, 113)'
+      : item.isWorking
+      ? 'rgb(74, 222, 128)'
+      : `rgb(${rgb})`;
     octx.fillText(item.badge, x0 + cw, yTop);
 
     octx.textAlign = 'left';

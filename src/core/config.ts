@@ -34,6 +34,8 @@ export interface ProjectConfig {
   currentMilestone?: string;
   autoDiscoverPrototypeReviews?: boolean;
   prototypeReviewPattern?: string;
+  memberRoutingFile?: string;
+  memberNameAliases?: Record<string, string>;
   gitRepos?: PathSourceEntry[];
   diagramDirs?: PathSourceEntry[];
   prototypeDirs?: PathSourceEntry[];
@@ -236,6 +238,19 @@ export function resolveConfiguredKbRoots(
   const usedIds = new Set<string>();
   const resolved = normalizePathEntries(projectRoot, rawList, usedIds);
   return { roots: resolved, configured: resolved.length > 0 };
+}
+
+/**
+ * Resolve optional live member routing JSON file (`memberRoutingFile` in `.tmpa/config.json`)
+ * used to keep rotated agent sessions and live model labels in sync without restarting the hub.
+ */
+export function resolveMemberRoutingFile(
+  projectRoot: string,
+  config: ProjectConfig,
+): string | null {
+  const raw = typeof config.memberRoutingFile === 'string' ? config.memberRoutingFile.trim() : '';
+  if (!raw) return null;
+  return isAbsolute(raw) ? resolve(raw) : resolve(projectRoot, raw);
 }
 
 /**

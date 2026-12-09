@@ -55,6 +55,7 @@ export const ORCA_AGENT_IDS: Readonly<Record<AgentKind, string>> = Object.freeze
   opencode: 'opencode',
   antigravity: 'antigravity',
   agy: 'agy',
+  grok: 'grok',
 });
 
 function isObject(value: unknown): value is JSONObject {

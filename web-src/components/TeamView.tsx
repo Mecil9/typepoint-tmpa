@@ -1,4 +1,9 @@
-import { formatShortSessionId } from '../../src/core/homeMetrics.js';
+import {
+  formatQuietNoReportLabel,
+  formatShortSessionId,
+  isAgentQuietNoReport,
+  resolveAgentCardTone,
+} from '../../src/core/homeMetrics.js';
 import type { Language, PaneHealthRow } from '../../src/types.js';
 import { uiAgentStatus, uiT } from '../lib/i18n.js';
 
@@ -17,11 +22,19 @@ export function TeamView({ paneHealth, lang }: TeamViewProps) {
         </small>
       </div>
       <div class="team-grid">
-        {paneHealth.map((member) => (
-          <div key={member.name} class={`agent-card ${member.quietLevel === 'bad' ? 'bad' : member.quietLevel === 'warn' ? 'warn' : ''}`}>
+        {paneHealth.map((member) => {
+          const cardTone = resolveAgentCardTone(member);
+          const quietText = isAgentQuietNoReport(member)
+            ? formatQuietNoReportLabel(member.quietMinutes, lang)
+            : null;
+          return (
+          <div key={member.name} class={`agent-card ${cardTone === 'danger' ? 'bad' : cardTone === 'ok' ? 'is-working' : ''}`}>
             <div class="task-card-top">
               <strong style={{ fontSize: '15px', color: 'var(--cyan)' }}>@{member.name}</strong>
-              <span class={`badge ${member.status}`}>{uiAgentStatus(lang, member.status)}</span>
+              <div style={{ display: 'flex', gap: '5px', alignItems: 'center' }}>
+                {quietText && <span class="badge quiet-no-report">{quietText}</span>}
+                <span class={`badge ${member.status}`}>{uiAgentStatus(lang, member.status)}</span>
+              </div>
             </div>
             <div style={{ color: 'var(--text-dim)', marginBottom: '6px' }}>{member.role}</div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '8px' }}>
@@ -51,7 +64,8 @@ export function TeamView({ paneHealth, lang }: TeamViewProps) {
               </div>
             )}
           </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );

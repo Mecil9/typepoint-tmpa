@@ -1244,12 +1244,22 @@ textarea {
   box-shadow: var(--shadow-hud);
 }
 
+.agent-card.is-working {
+  border-color: rgba(74, 222, 128, 0.45);
+}
+
 .agent-card.warn {
   border-color: rgba(245, 158, 11, 0.45);
 }
 
 .agent-card.bad {
   border-color: rgba(244, 63, 94, 0.55);
+}
+
+.badge.quiet-no-report {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.42);
 }
 
 /* =========================================================
@@ -4088,7 +4098,7 @@ textarea {
 
 .seat-row {
   display: grid;
-  grid-template-columns: 8px minmax(82px, 1fr) minmax(72px, auto) 40px;
+  grid-template-columns: 8px minmax(72px, 1fr) minmax(66px, auto) auto;
   align-items: center;
   gap: 7px;
   padding: 3px 6px;
@@ -4161,6 +4171,26 @@ textarea {
   color: #565668;
   border-style: dashed;
   background: transparent;
+}
+
+.seat-status-group {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.seat-quiet-pill {
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 3px;
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.38);
+  white-space: nowrap;
 }
 
 .seat-status {

@@ -60,6 +60,11 @@ const SPECS: Record<AgentKind, AgentSpec> = {
     modelFlag: '--model',
     autoArgs: null,
   },
+  grok: {
+    binaries: ['grok'],
+    modelFlag: '--model',
+    autoArgs: null,
+  },
 };
 
 export class UnsupportedAgentFeature extends Error {
@@ -209,6 +214,7 @@ export function buildHeadlessInvocation(
     case 'pi':
     case 'antigravity':
     case 'agy':
+    case 'grok':
       args = [...launchArgs, '-p', prompt];
       break;
   }

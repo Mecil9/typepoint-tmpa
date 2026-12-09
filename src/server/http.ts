@@ -20,6 +20,7 @@ import {
 } from '../core/derive.js';
 import { BadEvent } from '../core/events.js';
 import { enrichTasksWithEventClaims } from '../core/homeMetrics.js';
+import { normalizeAgentKind } from '../core/memberRouting.js';
 import { detectGrillIntent } from '../core/grill.js';
 import { attachmentsDir } from '../core/paths.js';
 import { inspectWorkflowGates } from '../core/plan-compiler.js';
@@ -379,6 +380,7 @@ export async function startTmpaServer(
     lastDbPollAt = nowSec;
     repo.syncProjectConfig();
     if (!demoMode) {
+      repo.syncMemberRoutingFromConfig();
       repo.syncFieldTestCardsFromConfigDirs();
       if (nowSec - lastProtoSyncAt >= 15) {
         lastProtoSyncAt = nowSec;
@@ -1396,68 +1398,79 @@ export async function startTmpaServer(
 
   const watchdogMs = options.watchdogIntervalMs ?? 3000;
   let watchdogTimer: NodeJS.Timeout | null = null;
-  if (watchdogMs > 0 && !demoMode) {
-    watchdogTimer = setInterval(async () => {
-      try {
-        const project = repo.getProject();
-        const team = repo.getTeam();
-        const adapter = options.adapter === undefined ? selectRuntime(project.runtime, env) : options.adapter;
-        if (team.orchestrator) {
-          const allMembers = [team.orchestrator, ...team.agents];
-          const adaptersToPoll = new Set<RuntimeAdapter>();
-          if (adapter) adaptersToPoll.add(adapter);
-          if (options.adapter === undefined && allMembers.some((m) => m.runtime === 'headless')) {
-            const shared = getSharedHeadlessAdapter();
-            shared.hydrateFromTeam(team, canonicalRoot, env);
-            adaptersToPoll.add(shared);
+  let serverClosed = false;
+  const runWatchdogTick = async () => {
+    if (serverClosed) return;
+    try {
+      repo.syncMemberRoutingFromConfig();
+      const project = repo.getProject();
+      const team = repo.getTeam();
+      const adapter = options.adapter === undefined ? selectRuntime(project.runtime, env) : options.adapter;
+      if (team.orchestrator) {
+        const allMembers = [team.orchestrator, ...team.agents];
+        const adaptersToPoll = new Set<RuntimeAdapter>();
+        if (adapter) adaptersToPoll.add(adapter);
+        if (options.adapter === undefined && allMembers.some((m) => m.runtime === 'headless')) {
+          const shared = getSharedHeadlessAdapter();
+          shared.hydrateFromTeam(team, canonicalRoot, env);
+          adaptersToPoll.add(shared);
+        }
+        if (adaptersToPoll.size > 0) {
+          const byId = new Map<string, RuntimePane>();
+          for (const ad of adaptersToPoll) {
+            const list = await ad.listPanes(env);
+            for (const p of list) byId.set(p.paneId, p);
           }
-          if (adaptersToPoll.size > 0) {
-            const byId = new Map<string, RuntimePane>();
-            for (const ad of adaptersToPoll) {
-              const list = await ad.listPanes(env);
-              for (const p of list) byId.set(p.paneId, p);
-            }
-            lastRuntimePollAt = Date.now() / 1000;
-            const snaps: PaneSnapshot[] = allMembers.map((m) => {
-              const p = m.pane ? byId.get(m.pane) : undefined;
-              return {
-                name: m.name,
-                paneId: m.pane,
-                runtime: m.runtime,
-                kind: m.kind,
-                status: p ? p.status : m.pane ? 'unknown' : 'idle',
-                interrupted: m.pane && !p ? `Pane ${m.pane} missing` : null,
-                since: lastRuntimePollAt,
-                lastHeartbeatAt: lastRuntimePollAt!,
-              };
-            });
-            repo.upsertPaneSnapshots(snaps);
+          if (serverClosed) return;
+          lastRuntimePollAt = Date.now() / 1000;
+          const snaps: PaneSnapshot[] = allMembers.map((m) => {
+            const p = m.pane ? byId.get(m.pane) : undefined;
+            const liveKind = normalizeAgentKind(p?.agent) ?? m.kind;
+            return {
+              name: m.name,
+              paneId: m.pane,
+              runtime: m.runtime,
+              kind: liveKind,
+              status: p ? p.status : m.pane ? 'unknown' : 'idle',
+              interrupted: m.pane && !p ? `Pane ${m.pane} missing` : null,
+              since: lastRuntimePollAt,
+              lastHeartbeatAt: lastRuntimePollAt!,
+            };
+          });
+          repo.upsertPaneSnapshots(snaps);
 
-            const orchStatus = snaps.find((s) => s.name === team.orchestrator!.name)?.status ?? 'idle';
-            if (!wakeState || wakeState.orchestratorName !== team.orchestrator.name || wakeState.lang !== project.lang) {
-              const cur = repo.readLatestEvents(1);
-              wakeState = {
-                after: cur.latestN,
-                pending: [],
-                orchestratorName: team.orchestrator.name,
-                lang: project.lang,
-              };
+          const orchStatus = snaps.find((s) => s.name === team.orchestrator!.name)?.status ?? 'idle';
+          if (!wakeState || wakeState.orchestratorName !== team.orchestrator.name || wakeState.lang !== project.lang) {
+            const cur = repo.readLatestEvents(1);
+            wakeState = {
+              after: cur.latestN,
+              pending: [],
+              orchestratorName: team.orchestrator.name,
+              lang: project.lang,
+            };
+          }
+          const fresh = repo.readEvents(wakeState.after, 200);
+          const ticked = tickWake(wakeState, { events: fresh.items, status: orchStatus });
+          wakeState = ticked.state;
+          if (ticked.send && repo.isAutoDispatchEnabled()) {
+            const notifyTarget = adapter ?? adaptersToPoll.values().next().value;
+            if (notifyTarget) {
+              await notifyTarget.notify('TYPEPOINT-TMPA', ticked.send, env);
             }
-            const fresh = repo.readEvents(wakeState.after, 200);
-            const ticked = tickWake(wakeState, { events: fresh.items, status: orchStatus });
-            wakeState = ticked.state;
-            if (ticked.send && repo.isAutoDispatchEnabled()) {
-              const notifyTarget = adapter ?? adaptersToPoll.values().next().value;
-              if (notifyTarget) {
-                await notifyTarget.notify('TYPEPOINT-TMPA', ticked.send, env);
-              }
-            }
+          }
+          if (!serverClosed) {
             broadcast('panes', buildFullPayload());
           }
         }
-      } catch {
-        // Watchdog never crashes server; freshness indicator surfaces runtime errors honestly.
       }
+    } catch {
+      // Watchdog never crashes server; freshness indicator surfaces runtime errors honestly.
+    }
+  };
+  if (watchdogMs > 0 && !demoMode) {
+    void runWatchdogTick();
+    watchdogTimer = setInterval(() => {
+      void runWatchdogTick();
     }, watchdogMs);
     watchdogTimer.unref();
   }
@@ -1471,6 +1484,7 @@ export async function startTmpaServer(
     url,
     broadcast,
     async close() {
+      serverClosed = true;
       deputy?.stop();
       for (const child of activeResponders) {
         try {

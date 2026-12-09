@@ -4,6 +4,7 @@ import { buildProtoDeepHash, buildTabHash, parseHashRoute } from '../src/core/ha
 import {
   computeMilestoneProgress,
   countLiveWorkingSessions,
+  isAgentErrored,
   type LiveGitWorktree,
 } from '../src/core/homeMetrics.js';
 import type {
@@ -841,11 +842,10 @@ export function App() {
     displayData?.issues?.filter((i) => !i.closed && (i.severity === 'blocker' || i.severity === 'high')).length ?? 0;
   // D9: Count concurrency strictly from live sessions actually in 'working' status (same source as Deputy Watcher).
   const activeAgentsCount = countLiveWorkingSessions(displayData?.paneHealth ?? []);
-  // D24: Track abnormal (blocked / timeout) and warning sessions for semantic concurrency color.
+  // D24: Only genuine blocked / crashed sessions turn concurrency red; quiet-working sessions stay green.
   const abnormalAgentsCount =
-    displayData?.paneHealth.filter((p) => p.status === 'blocked' || p.quietLevel === 'bad').length ?? 0;
-  const warnAgentsCount =
-    displayData?.paneHealth.filter((p) => p.quietLevel === 'warn' && p.status !== 'blocked').length ?? 0;
+    displayData?.paneHealth.filter(isAgentErrored).length ?? 0;
+  const warnAgentsCount = 0;
   const openIssuesTotal = displayData?.issues?.filter((i) => !i.closed).length ?? 0;
   const rawVerifyQueueCount = displayData?.verifyQueue.filter((v) => v.status === 'pending').length ?? 0;
   const pendingFieldCardsCount =

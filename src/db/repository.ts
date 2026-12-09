@@ -7,9 +7,11 @@ import {
   resolveAutoDispatch,
   resolveConfiguredDiagramSources,
   resolveConfiguredTestCardDirs,
+  resolveMemberRoutingFile,
   writeProjectConfig,
   type ProjectConfig,
 } from '../core/config.js';
+import { parseMemberRoutingJson, type MemberRoutingEntry } from '../core/memberRouting.js';
 import { listDiagrams } from '../server/diagrams.js';
 import { normalizeEvent } from '../core/events.js';
 import {
@@ -181,6 +183,7 @@ export class HubRepository {
   }
 
   private txDepth = 0;
+  private memberRoutingCache: { sig: string; entries: MemberRoutingEntry[] } | null = null;
 
   close(): void {
     this.db.close();
@@ -2861,6 +2864,102 @@ export class HubRepository {
     }
 
     return synced;
+  }
+
+  /**
+   * Update live pane/session/kind/model routing fields for existing team members
+   * without touching their role, group, review flag, or ordering.
+   */
+  syncMemberRoutingEntries(entries: readonly MemberRoutingEntry[]): number {
+    if (entries.length === 0) return 0;
+    const rows = this.db
+      .prepare(`SELECT name, pane, session, kind, model FROM team_members`)
+      .all() as Array<{
+      name: string;
+      pane: string | null;
+      session: string | null;
+      kind: string;
+      model: string | null;
+    }>;
+    if (rows.length === 0) return 0;
+
+    const existingByName = new Map(rows.map((r) => [r.name, r]));
+    const updates: Array<{
+      name: string;
+      pane: string | null;
+      session: string | null;
+      kind: string;
+      model: string | null;
+    }> = [];
+
+    for (const entry of entries) {
+      const cur = existingByName.get(entry.name);
+      if (!cur) continue;
+      const nextPane = entry.pane ?? cur.pane;
+      const nextSession = entry.session ?? cur.session;
+      const nextKind = entry.kind ?? cur.kind;
+      const nextModel = entry.model ?? cur.model;
+      if (
+        nextPane !== cur.pane ||
+        nextSession !== cur.session ||
+        nextKind !== cur.kind ||
+        nextModel !== cur.model
+      ) {
+        updates.push({
+          name: entry.name,
+          pane: nextPane,
+          session: nextSession,
+          kind: nextKind,
+          model: nextModel,
+        });
+      }
+    }
+
+    if (updates.length === 0) return 0;
+    this.transaction(() => {
+      const stmt = this.db.prepare(
+        `UPDATE team_members SET pane = ?, session = ?, kind = ?, model = ? WHERE name = ?`,
+      );
+      const clearStaleSnap = this.db.prepare(
+        `DELETE FROM pane_snapshots WHERE name = ? AND pane_id IS NOT ?`,
+      );
+      for (const u of updates) {
+        stmt.run(u.pane, u.session, u.kind, u.model, u.name);
+        clearStaleSnap.run(u.name, u.pane);
+      }
+    });
+    return updates.length;
+  }
+
+  /**
+   * Sync rotated agent sessions and live model labels from optional `memberRoutingFile`
+   * configured in `.tmpa/config.json`. Caches parsed JSON by file mtime+size for O(1) polling.
+   */
+  syncMemberRoutingFromConfig(): number {
+    const cfg = this.getProjectConfig();
+    const filePath = resolveMemberRoutingFile(this.root, cfg);
+    if (!filePath || !existsSync(filePath)) return 0;
+
+    try {
+      const st = statSync(filePath);
+      if (!st.isFile()) return 0;
+      const aliases =
+        cfg.memberNameAliases && typeof cfg.memberNameAliases === 'object' && !Array.isArray(cfg.memberNameAliases)
+          ? cfg.memberNameAliases
+          : undefined;
+      const sig = `${filePath}|${st.mtimeMs}|${st.size}|${aliases ? JSON.stringify(aliases) : ''}`;
+      let entries: MemberRoutingEntry[];
+      if (this.memberRoutingCache && this.memberRoutingCache.sig === sig) {
+        entries = this.memberRoutingCache.entries;
+      } else {
+        const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
+        entries = parseMemberRoutingJson(parsed, aliases);
+        this.memberRoutingCache = { sig, entries };
+      }
+      return this.syncMemberRoutingEntries(entries);
+    } catch {
+      return 0;
+    }
   }
 
   getProjectState(options: { includeReports?: boolean } = {}): ProjectState {

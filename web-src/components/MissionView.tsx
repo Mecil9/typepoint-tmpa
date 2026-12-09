@@ -23,8 +23,12 @@ import {
   countLiveWorkingSessions,
   deriveFocusTaskDisplay,
   formatEventTimeShort,
+  formatQuietNoReportLabel,
+  isAgentErrored,
+  isAgentQuietNoReport,
   partitionTasksByAssignee,
   rankFocusTasks,
+  resolveAgentCardTone,
   resolveConcurrencyTone,
   resolveTaskStepTone,
   type LiveGitWorktree,
@@ -186,9 +190,15 @@ export function MissionView(props: MissionViewProps) {
   const maxSlots = Math.max(1, maxConcurrentWorkers);
   const openIssues = issues.filter((i) => !i.closed);
   const blockerIssues = openIssues.filter((i) => i.severity === 'blocker').length;
-  const badQuietCount = paneHealth.filter((p) => p.quietLevel === 'bad' || p.status === 'blocked').length;
-  const warnQuietCount = paneHealth.filter((p) => p.quietLevel === 'warn' && p.status !== 'blocked').length;
-  const concurrencyTone = resolveConcurrencyTone(workingAgents, badQuietCount, warnQuietCount);
+  const erroredAgentsCount = paneHealth.filter(isAgentErrored).length;
+  const quietLongCount = paneHealth.filter(
+    (p) => !isAgentErrored(p) && p.quietLevel === 'bad' && p.quietMinutes !== null && p.quietMinutes > 0,
+  ).length;
+  const quietWarnCount = paneHealth.filter(
+    (p) => !isAgentErrored(p) && p.quietLevel === 'warn' && p.quietMinutes !== null && p.quietMinutes > 0,
+  ).length;
+  // Normal running concurrency stays green; red is strictly for genuine blocked/errored agents.
+  const concurrencyTone = resolveConcurrencyTone(workingAgents, erroredAgentsCount, 0);
   const concurrencyCls =
     concurrencyTone === 'danger' ? 'is-rose' : concurrencyTone === 'amber' ? 'is-amber' : concurrencyTone === 'ok' ? 'is-mint' : '';
   const toneToCls = (t: ReturnType<typeof resolveTaskStepTone>) =>
@@ -576,17 +586,35 @@ export function MissionView(props: MissionViewProps) {
                     const memberQueued = queuedByAgent.get(member.name) ?? [];
                     const memberDone = doneByAgent.get(member.name) ?? 0;
                     const estTok = teamMetaByName.get(member.name)?.estimatedTokens ?? 0;
+                    const cardTone = resolveAgentCardTone(member);
+                    const quietText = isAgentQuietNoReport(member)
+                      ? formatQuietNoReportLabel(member.quietMinutes, lang)
+                      : null;
                     return (
                       <div
                         key={member.name}
-                        class={`agent-card is-clickable ${member.quietLevel === 'bad' ? 'bad' : member.quietLevel === 'warn' ? 'warn' : ''}`}
+                        class={`agent-card is-clickable ${cardTone === 'danger' ? 'bad' : cardTone === 'ok' ? 'is-working' : ''}`}
                         onClick={() => onOpenAgentDossier(member)}
                       >
                         <div class="task-card-top">
                           <strong style={{ fontSize: '13px', color: 'var(--accent-bright)' }}>
                             @{member.name}
                           </strong>
-                          <span class={`badge ${member.status}`}>{uiAgentStatus(lang, member.status)}</span>
+                          <div style={{ display: 'flex', gap: '5px', alignItems: 'center', flexWrap: 'wrap' }}>
+                            {quietText && (
+                              <span
+                                class="badge quiet-no-report"
+                                title={
+                                  lang === 'zh'
+                                    ? '会话仍在运行中，但较久未产生新事件回报'
+                                    : 'Session still active, no recent progress event reported'
+                                }
+                              >
+                                {quietText}
+                              </span>
+                            )}
+                            <span class={`badge ${member.status}`}>{uiAgentStatus(lang, member.status)}</span>
+                          </div>
                         </div>
                         <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
                           {member.role}
@@ -817,13 +845,25 @@ export function MissionView(props: MissionViewProps) {
                 <span class="deputy-k">{lang === 'zh' ? '静默巡检' : 'SILENCE WATCH'}</span>
                 <span
                   class={`deputy-v ${
-                    badQuietCount > 0 ? 'is-rose' : warnQuietCount > 0 ? 'is-amber' : 'is-mint'
+                    erroredAgentsCount > 0
+                      ? 'is-rose'
+                      : quietLongCount > 0 || quietWarnCount > 0
+                      ? 'is-amber'
+                      : 'is-mint'
                   }`}
                 >
-                  {badQuietCount > 0
-                    ? `${badQuietCount} ${lang === 'zh' ? '红警 >90m' : 'BAD >90m'}`
-                    : warnQuietCount > 0
-                    ? `${warnQuietCount} ${lang === 'zh' ? '黄警 >45m' : 'WARN >45m'}`
+                  {erroredAgentsCount > 0
+                    ? `${erroredAgentsCount} ${lang === 'zh' ? '异常阻塞' : 'BLOCKED'}${
+                        quietLongCount > 0
+                          ? lang === 'zh'
+                            ? ` · ${quietLongCount} 久无回报`
+                            : ` · ${quietLongCount} quiet`
+                          : ''
+                      }`
+                    : quietLongCount > 0
+                    ? `${quietLongCount} ${lang === 'zh' ? '席 >90m 无回报' : '>90m no report'}`
+                    : quietWarnCount > 0
+                    ? `${quietWarnCount} ${lang === 'zh' ? '席 >45m 无回报' : '>45m no report'}`
                     : lang === 'zh'
                     ? '全员正常 · <45m'
                     : 'CLEAR · <45m'}
@@ -1509,24 +1549,28 @@ export function MissionView(props: MissionViewProps) {
           <div class="tcell-body tcell-dispatch">
             <div class="seat-list">
               {seatRows.map(({ pane: ag, modelFull, modelShort }) => {
-                const isWork = ag.status === 'working';
-                const isBad = ag.status === 'blocked' || ag.quietLevel === 'bad';
-                const isWarn = ag.quietLevel === 'warn';
+                const isErr = isAgentErrored(ag);
+                const isWork = ag.status === 'working' && !isErr;
+                const quietCompact = isAgentQuietNoReport(ag)
+                  ? formatQuietNoReportLabel(ag.quietMinutes, lang, true)
+                  : null;
                 const agRgb = agentColorMap.get(ag.name) ?? '156, 163, 175';
                 return (
                   <div
                     key={ag.name}
-                    class={`seat-row is-clickable ${isWork ? 'is-working' : isBad ? 'is-bad' : ''}`}
-                    title={`${ag.name} · ${ag.role} · ${lang === 'zh' ? '模型' : 'Model'}: ${modelFull ?? '—'}`}
+                    class={`seat-row is-clickable ${isErr ? 'is-bad' : isWork ? 'is-working' : ''}`}
+                    title={`${ag.name} · ${ag.role} · ${lang === 'zh' ? '模型' : 'Model'}: ${modelFull ?? '—'}${
+                      quietCompact ? ` · ${quietCompact}` : ''
+                    }${ag.interrupted ? ` · ${ag.interrupted}` : ''}`}
                     onClick={() => {
                       onSelectAgent(selectedAgent === ag.name ? null : ag.name);
                       onOpenAgentDossier(ag);
                     }}
                   >
                     <i
-                      class={`seat-dot ${isWork ? 'is-work' : isBad ? 'is-rose' : ''}`}
+                      class={`seat-dot ${isErr ? 'is-rose' : isWork ? 'is-work' : ''}`}
                       style={
-                        isWork
+                        isWork || isErr
                           ? undefined
                           : { background: `rgb(${agRgb})`, opacity: 0.72 }
                       }
@@ -1538,8 +1582,22 @@ export function MissionView(props: MissionViewProps) {
                     >
                       {modelShort ?? '—'}
                     </span>
-                    <span class={`seat-status ${isBad ? 'is-rose' : isWarn ? 'is-amber' : isWork ? 'is-work' : ''}`}>
-                      {uiAgentStatus(lang, ag.status)}
+                    <span class="seat-status-group">
+                      {quietCompact && (
+                        <span
+                          class="seat-quiet-pill"
+                          title={
+                            lang === 'zh'
+                              ? `会话运行中，已 ${ag.quietMinutes} 分钟无新事件回报`
+                              : `Running normally, ${ag.quietMinutes}m without progress event`
+                          }
+                        >
+                          {quietCompact}
+                        </span>
+                      )}
+                      <span class={`seat-status ${isErr ? 'is-rose' : isWork ? 'is-work' : ''}`}>
+                        {uiAgentStatus(lang, ag.status)}
+                      </span>
                     </span>
                   </div>
                 );

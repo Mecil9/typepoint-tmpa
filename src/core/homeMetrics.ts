@@ -479,10 +479,61 @@ export function formatSeatModelShort(model: string | null | undefined): string |
   const trimmed = model.trim();
   if (!trimmed) return null;
   return trimmed
+    .replace(/\s*[（(]\s*Orca[^)）]*[)）]\s*$/i, '')
     .replace(/^codex\s+/i, '')
     .replace(/^pi\s*[·•-]\s*/i, '')
     .replace(/\s+(high|medium|low|flash)$/i, '')
     .trim() || trimmed;
+}
+
+/**
+ * True ONLY when an agent is genuinely errored/blocked or its backing pane is crashed/missing.
+ * A normally working agent that simply hasn't reported a recent event is NOT errored.
+ */
+export function isAgentErrored(pane: Pick<PaneHealthRow, 'status' | 'interrupted'>): boolean {
+  return pane.status === 'blocked' || Boolean(pane.interrupted);
+}
+
+/**
+ * True when an agent is NOT errored/blocked, yet has exceeded quiet-report thresholds
+ * (no new progress events for >= 45m / >= 90m).
+ */
+export function isAgentQuietNoReport(
+  pane: Pick<PaneHealthRow, 'status' | 'interrupted' | 'quietLevel' | 'quietMinutes'>,
+): boolean {
+  if (isAgentErrored(pane)) return false;
+  if (pane.quietLevel !== 'warn' && pane.quietLevel !== 'bad') return false;
+  return pane.quietMinutes !== null && pane.quietMinutes > 0;
+}
+
+/**
+ * Human-readable amber marker for an agent that is running/assigned without recent progress reports.
+ */
+export function formatQuietNoReportLabel(
+  quietMinutes: number | null | undefined,
+  lang: 'zh' | 'en',
+  compact = false,
+): string | null {
+  if (quietMinutes == null || !Number.isFinite(quietMinutes) || quietMinutes <= 0) return null;
+  const mins = Math.round(quietMinutes);
+  if (compact) {
+    return lang === 'zh' ? `${mins}m 无回报` : `${mins}m quiet`;
+  }
+  return lang === 'zh' ? `${mins} 分钟无回报` : `${mins}m no report`;
+}
+
+/**
+ * Semantic border tone for an agent card:
+ *  - 'danger' (red) ONLY for genuinely blocked / crashed-pane agents
+ *  - 'ok' (green) for normally working agents (even when quiet without recent report)
+ *  - 'neutral' for idle / unknown agents without error
+ */
+export function resolveAgentCardTone(
+  pane: Pick<PaneHealthRow, 'status' | 'interrupted'>,
+): 'danger' | 'ok' | 'neutral' {
+  if (isAgentErrored(pane)) return 'danger';
+  if (pane.status === 'working') return 'ok';
+  return 'neutral';
 }
 
 export interface SeatDisplayRow {
@@ -511,9 +562,9 @@ export function buildSortedSeatRows(
     })
     .sort((a, b) => {
       const rank = (p: PaneHealthRow) => {
-        if (p.status === 'working') return 0;
-        if (p.status === 'blocked' || p.quietLevel === 'bad') return 1;
-        if (p.quietLevel === 'warn') return 2;
+        if (p.status === 'working' && !isAgentErrored(p)) return 0;
+        if (isAgentErrored(p)) return 1;
+        if (isAgentQuietNoReport(p)) return 2;
         return 3;
       };
       const ra = rank(a.pane);
