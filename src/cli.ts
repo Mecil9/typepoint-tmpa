@@ -153,7 +153,7 @@ Usage:
   tmpa plan set <plan.json>
   tmpa plan goal <text>
   tmpa plan compile [--dry-run] [--no-design] [--no-test] [--milestone ID] [--owners f1=fe,f2=be] [--json]
-  tmpa config [show|apply|set --goal TEXT --auto-dispatch true|false]
+  tmpa config [show|apply|set --goal TEXT --auto-dispatch true|false --current-milestone ID]
   tmpa team apply <team.json> [--yes]
   tmpa team attach <member> <paneId>
   tmpa team remove <member> [--yes]
@@ -472,17 +472,33 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
       try {
         if (sub === 'show') {
           const config = repo.getProjectConfig();
+          const plan = repo.getPlan();
           process.stdout.write(
-            JSON.stringify({ config, autoDispatch: repo.isAutoDispatchEnabled(), goal: repo.getPlan().goal }, null, 2) +
-              '\n',
+            JSON.stringify(
+              {
+                config,
+                autoDispatch: repo.isAutoDispatchEnabled(),
+                currentMilestone: plan.currentMilestone ?? null,
+                goal: plan.goal,
+              },
+              null,
+              2,
+            ) + '\n',
           );
           return 0;
         }
         if (sub === 'apply') {
           const config = repo.syncProjectConfig();
+          const plan = repo.getPlan();
           process.stdout.write(
             JSON.stringify(
-              { ok: true, config, autoDispatch: repo.isAutoDispatchEnabled(), goal: repo.getPlan().goal },
+              {
+                ok: true,
+                config,
+                autoDispatch: repo.isAutoDispatchEnabled(),
+                currentMilestone: plan.currentMilestone ?? null,
+                goal: plan.goal,
+              },
               null,
               2,
             ) + '\n',
@@ -494,6 +510,10 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
           if (typeof flags.goal === 'string') {
             patch.goal = flags.goal;
           }
+          const msRaw = flags['current-milestone'] ?? flags.currentMilestone;
+          if (typeof msRaw === 'string') {
+            patch.currentMilestone = msRaw;
+          }
           const autoDispatch = parseBooleanFlag(
             flags['auto-dispatch'] ?? flags.autoDispatch,
             flags['no-auto-dispatch'],
@@ -502,13 +522,22 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
             patch.autoDispatch = autoDispatch;
           }
           if (Object.keys(patch).length === 0) {
-            process.stderr.write('Usage: tmpa config set [--goal <text>] [--auto-dispatch true|false]\n');
+            process.stderr.write(
+              'Usage: tmpa config set [--goal <text>] [--auto-dispatch true|false] [--current-milestone <id>]\n',
+            );
             return 1;
           }
           const config = repo.updateProjectConfig(patch);
+          const plan = repo.getPlan();
           process.stdout.write(
             JSON.stringify(
-              { ok: true, config, autoDispatch: repo.isAutoDispatchEnabled(), goal: repo.getPlan().goal },
+              {
+                ok: true,
+                config,
+                autoDispatch: repo.isAutoDispatchEnabled(),
+                currentMilestone: plan.currentMilestone ?? null,
+                goal: plan.goal,
+              },
               null,
               2,
             ) + '\n',

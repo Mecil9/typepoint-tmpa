@@ -78,6 +78,52 @@ describe('D7-D12 & D17 homepage telemetry fixes', () => {
     assert.equal(progress.primaryMilestone?.done, 2);
     assert.equal(progress.primaryMilestone?.total, 4);
     assert.equal(progress.primaryMilestone?.pct, 50);
+
+    // Rule 1a: explicit currentMilestone overrides in_progress detection
+    const explicitConfig = computeMilestoneProgress(milestones, planItems, tasks, {
+      currentMilestone: 'm2',
+    });
+    assert.equal(explicitConfig.primaryMilestone?.id, 'm2');
+
+    // Rule 1b: nodePlan.currentNodeId selects current node and supplies shortTitle
+    const viaNodePlan = computeMilestoneProgress(milestones, planItems, tasks, {
+      nodePlan: {
+        updatedAt: '2026-12-09',
+        currentNodeId: 'm3',
+        now: '',
+        next: '',
+        band: '',
+        targetNames: [],
+        nodes: [
+          { id: 'm1', name: 'Node 1', subtitle: 'Foundations', status: 'done', lines: [], sectors: [] },
+          { id: 'm2', name: 'Node 2', subtitle: 'Compatibility', status: 'todo', lines: [], sectors: [] },
+          { id: 'm3', name: 'Node 3', subtitle: 'Core Delivery', status: 'doing', lines: [], sectors: [] },
+        ],
+      },
+    });
+    assert.equal(viaNodePlan.primaryMilestone?.id, 'm3');
+    assert.equal(viaNodePlan.primaryMilestone?.shortTitle, 'Node 3');
+    assert.equal(viaNodePlan.primaryMilestone?.title, 'Milestone 3: Core Delivery');
+
+    // Persisted via importBundle.currentMilestone and .tmpa/config.json currentMilestone
+    const dir = makeTempDir();
+    const repo = HubRepository.init(dir, { name: 'ms-cfg', runtime: 'mcp', autoDispatch: false });
+    try {
+      repo.importBundle({
+        version: 1,
+        source: 'external-plan',
+        currentMilestone: 'n5',
+        milestones: [
+          { id: 'wc', title: 'Compatibility Mode' },
+          { id: 'n5', title: 'Node 5: Advanced Features' },
+        ],
+      });
+      assert.equal(repo.getPlan().currentMilestone, 'n5');
+      repo.updateProjectConfig({ currentMilestone: 'wc' });
+      assert.equal(repo.getPlan().currentMilestone, 'wc');
+    } finally {
+      repo.close();
+    }
   });
 
   it('D9: counts concurrency strictly by live working sessions', () => {

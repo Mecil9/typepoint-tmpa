@@ -37,6 +37,7 @@ interface MissionViewProps {
   pipeline: PipelineCounts;
   nodePlan?: NodePlanOverview | null;
   planItems?: PlanItem[];
+  currentMilestoneId?: string | null;
   tasks: Task[];
   milestones: Milestone[];
   paneHealth: PaneHealthRow[];
@@ -81,6 +82,7 @@ export function MissionView(props: MissionViewProps) {
     pipeline,
     nodePlan,
     planItems = [],
+    currentMilestoneId = null,
     tasks,
     milestones,
     paneHealth,
@@ -161,8 +163,11 @@ export function MissionView(props: MissionViewProps) {
   const hasReportedTokens = tokTotal > 0;
   const tokMax = Math.max(1, ...tokBuckets.map((b) => b.total));
 
-  // D8: Overall & per-milestone progress across ALL plan items + unlinked tasks, active milestones first.
-  const overallProgress = computeMilestoneProgress(milestones, planItems, visibleTasks);
+  // D8: Overall & per-milestone progress across ALL plan items + unlinked tasks, current milestone first.
+  const overallProgress = computeMilestoneProgress(milestones, planItems, visibleTasks, {
+    currentMilestone: currentMilestoneId,
+    nodePlan,
+  });
   const milestoneRows = overallProgress.rows;
 
   // D12 + D17: Sorted single-column seat rows with full member names and model badges.

@@ -2,6 +2,7 @@ import type {
   Agent,
   Event,
   Milestone,
+  NodePlanOverview,
   PaneHealthRow,
   PlanItem,
   Task,
@@ -43,11 +44,18 @@ export function countLiveWorkingSessions(paneHealth: readonly PaneHealthRow[]): 
 export interface MilestoneProgressRow {
   id: string;
   title: string;
+  shortTitle: string;
   done: number;
   total: number;
   pct: number;
+  status: 'todo' | 'in_progress' | 'done';
   isCompleted: boolean;
   orderIndex: number;
+}
+
+export interface MilestoneProgressOptions {
+  currentMilestone?: string | null;
+  nodePlan?: NodePlanOverview | null;
 }
 
 export interface OverallProgressSummary {
@@ -58,6 +66,30 @@ export interface OverallProgressSummary {
   activeMilestones: number;
   primaryMilestone: MilestoneProgressRow | null;
   rows: MilestoneProgressRow[];
+}
+
+const ACTIVE_TASK_STEPS = new Set<Task['step']>([
+  'dispatched',
+  'working',
+  'delivered',
+  'in_review',
+  'reviewed',
+  'verify',
+]);
+
+function normalizeMilestoneStatus(raw: string | undefined | null): 'todo' | 'in_progress' | 'done' | null {
+  if (!raw) return null;
+  const v = raw.trim().toLowerCase();
+  if (v === 'doing' || v === 'in_progress' || v === 'active' || v === 'current' || v === '进行中') {
+    return 'in_progress';
+  }
+  if (v === 'done' || v === 'completed' || v === 'verified' || v === '已完成') {
+    return 'done';
+  }
+  if (v === 'todo' || v === 'planned' || v === 'pending' || v === 'open' || v === '未开始') {
+    return 'todo';
+  }
+  return null;
 }
 
 function isPlanItemDone(item: PlanItem, taskById: Map<number, Task>, taskByPlanId: Map<string, Task[]>): boolean {
@@ -71,17 +103,21 @@ function isPlanItemDone(item: PlanItem, taskById: Map<number, Task>, taskByPlanI
 
 /**
  * D8: Compute milestone & overall progress across ALL plan items plus any unlinked tasks.
- * Never drops completed plan_items when a milestone also has open tasks, and prioritizes
- * active in-progress milestones for display with readable titles.
+ * Current milestone resolution priority:
+ *  1) Explicitly specified in project config / imported plan (`currentMilestone`) or `nodePlan.currentNodeId`.
+ *  2) First milestone whose status is `in_progress` (explicit status or derived from active progress/tasks).
+ *  3) Fallback: first incomplete milestone with items, or first milestone overall.
  */
 export function computeMilestoneProgress(
   milestones: readonly Milestone[],
   planItems: readonly PlanItem[],
   tasks: readonly Task[],
+  options: MilestoneProgressOptions = {},
 ): OverallProgressSummary {
   const taskById = new Map<number, Task>();
   const taskByPlanId = new Map<string, Task[]>();
   const planItemIds = new Set<string>();
+  const activeTaskMilestones = new Set<string>();
 
   for (const item of planItems) {
     planItemIds.add(item.id);
@@ -94,6 +130,16 @@ export function computeMilestoneProgress(
       const list = taskByPlanId.get(t.planItemId) ?? [];
       list.push(t);
       taskByPlanId.set(t.planItemId, list);
+    }
+    if (t.milestoneId && ACTIVE_TASK_STEPS.has(t.step)) {
+      activeTaskMilestones.add(t.milestoneId);
+    }
+  }
+
+  const nodeById = new Map<string, { name?: string; status?: string }>();
+  for (const node of options.nodePlan?.nodes ?? []) {
+    if (node.id) {
+      nodeById.set(node.id.toLowerCase(), { name: node.name, status: node.status });
     }
   }
 
@@ -115,45 +161,93 @@ export function computeMilestoneProgress(
     const mItems = planItems.filter((p) => p.milestone === m.id);
     const mUnlinked = unlinkedTasks.filter((t) => t.milestoneId === m.id);
     let done = 0;
+    let hasExplicitInProgressItem = false;
     for (const item of mItems) {
-      if (isPlanItemDone(item, taskById, taskByPlanId)) done += 1;
+      if (isPlanItemDone(item, taskById, taskByPlanId)) {
+        done += 1;
+      } else if (item.status === 'in_progress') {
+        hasExplicitInProgressItem = true;
+      }
     }
     for (const t of mUnlinked) {
       if (t.step === 'done') done += 1;
     }
     const total = mItems.length + mUnlinked.length;
     const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+    const isCompleted = total > 0 && done >= total;
+
+    const nodeMeta = nodeById.get(m.id.toLowerCase());
+    const explicitStatus = normalizeMilestoneStatus(m.status) ?? normalizeMilestoneStatus(nodeMeta?.status);
+    let status: 'todo' | 'in_progress' | 'done';
+    if (explicitStatus) {
+      status = explicitStatus;
+    } else if (isCompleted) {
+      status = 'done';
+    } else if ((done > 0 && done < total) || hasExplicitInProgressItem || activeTaskMilestones.has(m.id)) {
+      status = 'in_progress';
+    } else {
+      status = 'todo';
+    }
+
+    const fullTitle = m.title?.trim() || m.id;
+    const shortTitle = nodeMeta?.name?.trim() || fullTitle;
+
     return {
       id: m.id,
-      title: m.title?.trim() || m.id,
+      title: fullTitle,
+      shortTitle,
       done,
       total,
       pct,
-      isCompleted: total > 0 && done >= total,
+      status,
+      isCompleted,
       orderIndex: idx,
     };
   });
 
-  const completedMilestones = rawRows.filter((r) => r.isCompleted).length;
-  const activeMilestones = rawRows.filter((r) => r.total > 0 && !r.isCompleted).length;
+  const completedMilestones = rawRows.filter((r) => r.isCompleted || r.status === 'done').length;
+  const activeMilestones = rawRows.filter((r) => r.total > 0 && !r.isCompleted && r.status !== 'done').length;
 
-  // Sort for display: active milestones with progress first (largest scope first),
-  // then active milestones at 0% (largest scope first), then completed milestones, then empty ones.
+  // Rule 1: Explicitly specified currentMilestone (config / imported plan / nodePlan.currentNodeId)
+  const explicitKey =
+    options.currentMilestone?.trim() || options.nodePlan?.currentNodeId?.trim() || null;
+  let primaryMilestone: MilestoneProgressRow | null = null;
+  if (explicitKey) {
+    const needle = explicitKey.toLowerCase();
+    primaryMilestone =
+      rawRows.find(
+        (r) =>
+          r.id.toLowerCase() === needle ||
+          r.title.toLowerCase() === needle ||
+          r.shortTitle.toLowerCase() === needle,
+      ) ?? null;
+  }
+  // Rule 2: First milestone in original order whose status is 'in_progress'
+  if (!primaryMilestone) {
+    primaryMilestone = rawRows.find((r) => r.status === 'in_progress') ?? null;
+  }
+  // Rule 3: Fallback — first incomplete milestone with items, or first milestone overall
+  if (!primaryMilestone) {
+    primaryMilestone = rawRows.find((r) => r.total > 0 && !r.isCompleted) ?? rawRows[0] ?? null;
+  }
+
+  // Sort display list: primaryMilestone pinned first, then other in_progress, then todo, then done.
   const rows = [...rawRows].sort((a, b) => {
+    if (primaryMilestone) {
+      if (a.id === primaryMilestone.id) return -1;
+      if (b.id === primaryMilestone.id) return 1;
+    }
     const rank = (r: MilestoneProgressRow) => {
-      if (r.total > 0 && !r.isCompleted && r.done > 0) return 0;
-      if (r.total > 0 && !r.isCompleted) return 1;
-      if (r.isCompleted) return 2;
+      if (r.status === 'in_progress') return 0;
+      if (r.status === 'todo' && r.total > 0) return 1;
+      if (r.status === 'done' || r.isCompleted) return 2;
       return 3;
     };
     const ra = rank(a);
     const rb = rank(b);
     if (ra !== rb) return ra - rb;
-    if (ra <= 1 && b.total !== a.total) return b.total - a.total;
     return a.orderIndex - b.orderIndex;
   });
-
-  const primaryMilestone = rows.find((r) => r.total > 0 && !r.isCompleted) ?? rows[0] ?? null;
 
   return {
     done: overallDone,

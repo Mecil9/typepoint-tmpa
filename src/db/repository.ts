@@ -342,22 +342,41 @@ export class HubRepository {
   syncProjectConfig(): ProjectConfig {
     const cfg = readProjectConfig(this.root);
     const configGoal = typeof cfg.goal === 'string' ? cfg.goal.trim() : '';
-    if (!configGoal) return cfg;
+    const configMilestone = typeof cfg.currentMilestone === 'string' ? cfg.currentMilestone.trim() : '';
+    if (!configGoal && !configMilestone) return cfg;
 
     try {
-      const currentRow = this.db.prepare(`SELECT value FROM meta WHERE key = 'plan_goal'`).get() as
-        | { value: string }
-        | undefined;
-      const syncedRow = this.db.prepare(`SELECT value FROM meta WHERE key = 'config_goal_synced'`).get() as
-        | { value: string }
-        | undefined;
-      const currentGoal = currentRow?.value?.trim() ?? '';
-      const lastSynced = syncedRow?.value?.trim() ?? '';
-      if (!currentGoal || configGoal !== lastSynced) {
-        this.transaction(() => {
-          this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('plan_goal', ?)`).run(configGoal);
-          this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('config_goal_synced', ?)`).run(configGoal);
-        });
+      if (configGoal) {
+        const currentRow = this.db.prepare(`SELECT value FROM meta WHERE key = 'plan_goal'`).get() as
+          | { value: string }
+          | undefined;
+        const syncedRow = this.db.prepare(`SELECT value FROM meta WHERE key = 'config_goal_synced'`).get() as
+          | { value: string }
+          | undefined;
+        const currentGoal = currentRow?.value?.trim() ?? '';
+        const lastSynced = syncedRow?.value?.trim() ?? '';
+        if (!currentGoal || configGoal !== lastSynced) {
+          this.transaction(() => {
+            this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('plan_goal', ?)`).run(configGoal);
+            this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('config_goal_synced', ?)`).run(configGoal);
+          });
+        }
+      }
+      if (configMilestone) {
+        const curMsRow = this.db.prepare(`SELECT value FROM meta WHERE key = 'current_milestone'`).get() as
+          | { value: string }
+          | undefined;
+        const syncedMsRow = this.db.prepare(`SELECT value FROM meta WHERE key = 'config_milestone_synced'`).get() as
+          | { value: string }
+          | undefined;
+        const currentMs = curMsRow?.value?.trim() ?? '';
+        const lastSyncedMs = syncedMsRow?.value?.trim() ?? '';
+        if (!currentMs || configMilestone !== lastSyncedMs) {
+          this.transaction(() => {
+            this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('current_milestone', ?)`).run(configMilestone);
+            this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('config_milestone_synced', ?)`).run(configMilestone);
+          });
+        }
       }
     } catch {
       // Safe fallback if DB is read-only or not yet initialized
@@ -366,16 +385,23 @@ export class HubRepository {
   }
 
   /**
-   * Persist project configuration patch to `.tmpa/config.json` and sync `goal` into hub.db.
+   * Persist project configuration patch to `.tmpa/config.json` and sync `goal`/`currentMilestone` into hub.db.
    */
   updateProjectConfig(patch: Partial<ProjectConfig>): ProjectConfig {
     const next = writeProjectConfig(this.root, patch);
-    if (typeof patch.goal === 'string') {
-      const trimmed = patch.goal.trim();
+    if (typeof patch.goal === 'string' || typeof patch.currentMilestone === 'string') {
       this.transaction(() => {
         this.getProject();
-        this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('plan_goal', ?)`).run(trimmed);
-        this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('config_goal_synced', ?)`).run(trimmed);
+        if (typeof patch.goal === 'string') {
+          const trimmed = patch.goal.trim();
+          this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('plan_goal', ?)`).run(trimmed);
+          this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('config_goal_synced', ?)`).run(trimmed);
+        }
+        if (typeof patch.currentMilestone === 'string') {
+          const trimmedMs = patch.currentMilestone.trim();
+          this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('current_milestone', ?)`).run(trimmedMs);
+          this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('config_milestone_synced', ?)`).run(trimmedMs);
+        }
       });
     }
     return next;
@@ -401,11 +427,18 @@ export class HubRepository {
   }
 
   getPlan(): Plan {
+    const cfg = readProjectConfig(this.root);
     const goalRow = this.db.prepare(`SELECT value FROM meta WHERE key = 'plan_goal'`).get() as
       | { value: string }
       | undefined;
     const dbGoal = goalRow?.value?.trim() ?? '';
-    const resolvedGoal = dbGoal || (typeof readProjectConfig(this.root).goal === 'string' ? readProjectConfig(this.root).goal!.trim() : '');
+    const resolvedGoal = dbGoal || (typeof cfg.goal === 'string' ? cfg.goal.trim() : '');
+    const curMsRow = this.db.prepare(`SELECT value FROM meta WHERE key = 'current_milestone'`).get() as
+      | { value: string }
+      | undefined;
+    const cfgMs = typeof cfg.currentMilestone === 'string' ? cfg.currentMilestone.trim() : '';
+    const dbMs = curMsRow?.value?.trim() ?? '';
+    const resolvedCurrentMilestone = cfgMs || dbMs || null;
     const msRows = this.db
       .prepare(`SELECT id, title, due, sort_order FROM milestones ORDER BY sort_order ASC, id ASC`)
       .all() as Array<Record<string, unknown>>;
@@ -417,6 +450,7 @@ export class HubRepository {
 
     return {
       goal: resolvedGoal,
+      ...(resolvedCurrentMilestone ? { currentMilestone: resolvedCurrentMilestone } : {}),
       milestones: msRows.map((r) => ({
         id: String(r.id),
         title: String(r.title),
@@ -2306,6 +2340,11 @@ export class HubRepository {
       }
 
       if (!dryRun) {
+        if (typeof bundle.currentMilestone === 'string' && bundle.currentMilestone.trim()) {
+          this.db
+            .prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('current_milestone', ?)`)
+            .run(bundle.currentMilestone.trim());
+        }
         const sources = new Set(project.importSources);
         sources.add(bundle.source);
         this.db

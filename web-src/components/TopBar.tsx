@@ -36,6 +36,10 @@ interface TopBarProps {
   totalTasks: number;
   doneTasks?: number;
   currentMilestone?: string;
+  currentMilestoneFull?: string;
+  overallDone?: number;
+  overallTotal?: number;
+  overallPct?: number;
   agentCount: number;
   activeAgents: number;
   maxConcurrentWorkers?: number;
@@ -78,7 +82,11 @@ export function TopBar(props: TopBarProps) {
     pipeline,
     totalTasks,
     doneTasks = 0,
-    currentMilestone = 'M1',
+    currentMilestone = '',
+    currentMilestoneFull,
+    overallDone,
+    overallTotal,
+    overallPct,
     agentCount,
     activeAgents,
     maxConcurrentWorkers = 3,
@@ -261,19 +269,28 @@ export function TopBar(props: TopBarProps) {
           <button
             type="button"
             class="kpi-cell is-clickable"
-            title={
-              currentMilestone
-                ? `${deliveryPct}% (${doneTasks.toLocaleString()}/${totalTasks.toLocaleString()}) · ${currentMilestone}`
-                : `${deliveryPct}% (${doneTasks.toLocaleString()}/${totalTasks.toLocaleString()})`
-            }
+            title={(() => {
+              const fullName = currentMilestoneFull || currentMilestone;
+              const curPart = fullName
+                ? `${fullName} · ${deliveryPct}% · ${doneTasks.toLocaleString()}/${totalTasks.toLocaleString()}`
+                : `${deliveryPct}% · ${doneTasks.toLocaleString()}/${totalTasks.toLocaleString()}`;
+              if (overallTotal != null && overallTotal > 0 && overallDone != null && overallPct != null) {
+                return lang === 'zh'
+                  ? `${curPart}｜全部条目 ${overallDone.toLocaleString()}/${overallTotal.toLocaleString()} (${overallPct}%)`
+                  : `${curPart} | All items ${overallDone.toLocaleString()}/${overallTotal.toLocaleString()} (${overallPct}%)`;
+              }
+              return curPart;
+            })()}
             onClick={() => onTab('plan')}
           >
             <span class="kpi-label">{uiT(lang, 'kpiMilestone')}</span>
-            <strong class="kpi-val kpi-val-ellipsis">
-              <span class={deliveryPct > 0 ? 'is-mint' : ''}>{deliveryPct}%</span>{' '}
-              <small>
+            <strong class="kpi-val kpi-ms-row">
+              {currentMilestone && <span class="kpi-ms-title">{currentMilestone}</span>}
+              {currentMilestone && <span class="kpi-ms-sep">·</span>}
+              <span class={`kpi-ms-pct ${deliveryPct > 0 ? 'is-mint' : ''}`}>{deliveryPct}%</span>
+              <span class="kpi-ms-sep">·</span>
+              <small class="kpi-ms-frac">
                 {doneTasks.toLocaleString()}/{totalTasks.toLocaleString()}
-                {currentMilestone ? ` · ${currentMilestone}` : ''}
               </small>
             </strong>
             <div class="kpi-rule">

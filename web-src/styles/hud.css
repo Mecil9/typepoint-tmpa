@@ -317,6 +317,44 @@ textarea {
   font-weight: 500;
 }
 
+.kpi-ms-row {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.kpi-ms-title {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.kpi-ms-sep {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.kpi-ms-pct {
+  flex-shrink: 0;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.kpi-ms-frac {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
 .kpi-val small {
   font-size: 9.5px;
   font-weight: 500;

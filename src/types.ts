@@ -59,6 +59,7 @@ export interface Milestone {
   title: string;
   due: string | null;
   order?: number;
+  status?: 'todo' | 'in_progress' | 'done' | string;
 }
 
 export interface PlanItem {
@@ -77,6 +78,7 @@ export interface PlanItem {
 
 export interface Plan {
   goal: string;
+  currentMilestone?: string | null;
   milestones: Milestone[];
   items: PlanItem[];
 }
@@ -387,6 +389,7 @@ export interface ImportBundleV1 {
   version: 1;
   source: string;
   goal?: string;
+  currentMilestone?: string | null;
   milestones?: Array<{
     id: string;
     title: string;

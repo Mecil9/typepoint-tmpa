@@ -716,13 +716,19 @@ export function App() {
   const visibleTasksForKpi = replaySnapshot ? replaySnapshot.tasks : displayData?.tasks.tasks ?? [];
   const planItemsForKpi = displayData?.plan.items ?? [];
   const milestonesForKpi = displayData?.plan.milestones ?? [];
-  // D8: Compute overall progress across ALL plan items + unlinked tasks and show readable milestone title.
-  const overallProgressKpi = computeMilestoneProgress(milestonesForKpi, planItemsForKpi, visibleTasksForKpi);
-  const doneTasksForKpi = overallProgressKpi.done;
-  const totalItemsForKpi = overallProgressKpi.total;
-  const deliveryPctKpi = overallProgressKpi.pct;
+  // D8: Resolve current milestone via config/import -> first in_progress -> fallback,
+  // and display that current milestone's progress in TopBar ("<title> · <pct>% · <done>/<total>").
+  const overallProgressKpi = computeMilestoneProgress(milestonesForKpi, planItemsForKpi, visibleTasksForKpi, {
+    currentMilestone: displayData?.plan.currentMilestone ?? null,
+    nodePlan: displayData?.nodePlan ?? null,
+  });
+  const primaryMilestoneKpi = overallProgressKpi.primaryMilestone;
+  const doneTasksForKpi = primaryMilestoneKpi ? primaryMilestoneKpi.done : overallProgressKpi.done;
+  const totalItemsForKpi = primaryMilestoneKpi ? primaryMilestoneKpi.total : overallProgressKpi.total;
+  const deliveryPctKpi = primaryMilestoneKpi ? primaryMilestoneKpi.pct : overallProgressKpi.pct;
   const blockerCountKpi = displayData?.issues?.filter((i) => !i.closed && i.severity === 'blocker').length ?? 0;
-  const currentMilestoneKpi = overallProgressKpi.primaryMilestone?.title ?? '';
+  const currentMilestoneKpi = primaryMilestoneKpi?.shortTitle ?? '';
+  const currentMilestoneFullKpi = primaryMilestoneKpi?.title ?? '';
   // D12: Keep totalTokens null when no real usage has been reported instead of fabricating numbers.
   const tokTotal = displayData?.tokenUsage?.total;
   const rawTokensSum = tokTotal
@@ -774,6 +780,10 @@ export function App() {
               totalTasks={totalItemsForKpi}
               doneTasks={doneTasksForKpi}
               currentMilestone={currentMilestoneKpi}
+              currentMilestoneFull={currentMilestoneFullKpi}
+              overallDone={overallProgressKpi.done}
+              overallTotal={overallProgressKpi.total}
+              overallPct={overallProgressKpi.pct}
               agentCount={displayData.paneHealth.length}
               activeAgents={activeAgentsCount}
               maxConcurrentWorkers={maxConcurrentWorkersKpi}
@@ -844,6 +854,7 @@ export function App() {
                   pipeline={activePipeline}
                   nodePlan={displayData.nodePlan}
                   planItems={displayData.plan.items}
+                  currentMilestoneId={displayData.plan.currentMilestone ?? null}
                   tasks={displayData.tasks.tasks}
                   milestones={displayData.plan.milestones}
                   paneHealth={displayData.paneHealth}

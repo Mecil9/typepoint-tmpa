@@ -6,6 +6,7 @@ import { projectConfigPath, rootConfigPath } from './paths.js';
 export interface ProjectConfig {
   goal?: string;
   autoDispatch?: boolean;
+  currentMilestone?: string;
   [key: string]: unknown;
 }
 
