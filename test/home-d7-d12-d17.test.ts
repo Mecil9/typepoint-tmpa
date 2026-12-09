@@ -371,11 +371,12 @@ describe('D7-D12 & D17 homepage telemetry fixes', () => {
 
     const claimedOrb = res.items.find((it) => it.key === 't-161');
     const unclaimedOrb = res.items.find((it) => it.key === 't-155');
-    const queuedCluster = res.items.find((it) => it.isCluster && it.clusterKind === 'queued');
+    const queuedOrb = res.items.find((it) => it.key === 't-156');
 
     assert.ok(claimedOrb && !claimedOrb.isCluster);
     assert.equal(claimedOrb.accentRgb, '96, 180, 255');
     assert.equal(claimedOrb.targetAgent, 'core-asr');
+    assert.equal(claimedOrb.orbitLayer, 'active');
     assert.match(claimedOrb.statusLabel, /@core-asr/);
 
     assert.ok(unclaimedOrb && !unclaimedOrb.isCluster);
@@ -383,8 +384,9 @@ describe('D7-D12 & D17 homepage telemetry fixes', () => {
     assert.equal(unclaimedOrb.targetAgent, null);
     assert.match(unclaimedOrb.statusLabel, /待分派/);
 
-    assert.ok(queuedCluster);
-    assert.equal(queuedCluster.clusterCount, 1);
+    assert.ok(queuedOrb && !queuedOrb.isCluster);
+    assert.equal(queuedOrb.orbitLayer, 'pickup');
+    assert.equal(queuedOrb.accentRgb, UNCLAIMED_BUBBLE_RGB);
   });
 
   it('D25: parses dispatch/note claim patterns and infers assignees during importBundle', () => {

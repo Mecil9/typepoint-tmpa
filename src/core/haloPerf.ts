@@ -4,6 +4,8 @@ export type InnerNodeTone = 'white' | 'mint' | 'rose' | 'lavender' | 'silver';
 
 export type InnerClusterKind = 'queued' | 'review' | 'blocked' | 'open_plan' | 'done' | 'issues';
 
+export type InnerOrbitLayer = 'pickup' | 'active' | 'cluster';
+
 export interface InnerBubbleItem {
   key: string;
   label: string;
@@ -15,6 +17,7 @@ export interface InnerBubbleItem {
   targetAgent: string | null;
   priorityRank: number; // 0 = P0, 1 = P1, 2 = P2
   waiting: boolean;
+  orbitLayer: InnerOrbitLayer;
   taskId?: number;
   milestoneId?: string | null;
   active: boolean;
@@ -68,12 +71,16 @@ export function fastIntHash01(a: number, b = 0, c = 0): number {
 }
 
 /**
- * Check whether a task qualifies for an individual active bubble:
- * working (在做), verify (待验收), or dispatched (认领中).
+ * Check whether a task qualifies for an individual bubble on the Halo stage.
+ * All non-done tasks (working, dispatched, verify, queued, review, blocked) appear individually;
+ * completed (`done`) tasks are rolled into the compact Done cluster.
  */
 export function isIndividualBubbleTaskStep(step: Step): boolean {
-  return step === 'working' || step === 'verify' || step === 'dispatched';
+  return step !== 'done';
 }
+
+const MAX_INDIVIDUAL_QUEUED_TASKS = 240;
+const MAX_INDIVIDUAL_OPEN_PLANS = 48;
 
 function formatClusterCount(count: number): string {
   if (count >= 10_000) return `${(count / 1000).toFixed(0)}K`;
@@ -166,18 +173,26 @@ export function partitionInnerBubbles(input: PartitionInnerBubblesInput): Partit
   };
 
   let totalSourceItems = 0;
+  let queuedIndividualCount = 0;
 
   for (let i = 0; i < tasks.length; i += 1) {
     const t = tasks[i];
     totalSourceItems += 1;
     const key = `t-${t.id}`;
-    const isIndividual = isIndividualBubbleTaskStep(t.step) || Boolean(activeSqueezingKeys?.has(key));
+    const isSqueezing = Boolean(activeSqueezingKeys?.has(key));
+    const isQueuedOverflow = t.step === 'queued' && !isSqueezing && queuedIndividualCount >= MAX_INDIVIDUAL_QUEUED_TASKS;
+    const isIndividual = (isIndividualBubbleTaskStep(t.step) || isSqueezing) && !isQueuedOverflow;
+
     if (isIndividual) {
+      if (t.step === 'queued') queuedIndividualCount += 1;
+      const isPickup = t.step === 'queued' || t.step === 'dispatched';
       const tone: InnerNodeTone =
         t.step === 'working' || t.step === 'dispatched'
           ? 'mint'
           : t.step === 'verify' || t.step === 'blocked'
           ? 'rose'
+          : t.step === 'queued'
+          ? 'silver'
           : 'lavender';
       const targetAgent = resolveOwner(t.agent, t.title, t.planItemId);
       const priRank = t.priority === 'P0' ? 0 : t.priority === 'P1' ? 1 : 2;
@@ -185,6 +200,8 @@ export function partitionInnerBubbles(input: PartitionInnerBubblesInput): Partit
       // unclaimed task bubbles use neutral gray so ownership is immediately visible at a glance.
       const accentRgb = targetAgent
         ? agentColorMap.get(targetAgent) ?? taskColorMap.get(t.id) ?? fluorescentToneRgb(tone)
+        : t.step === 'blocked'
+        ? roseRgb
         : UNCLAIMED_BUBBLE_RGB;
       const subTag =
         t.step === 'dispatched'
@@ -195,6 +212,12 @@ export function partitionInnerBubbles(input: PartitionInnerBubblesInput): Partit
           ? lang === 'zh'
             ? '待验收'
             : 'VERIFY'
+          : t.step === 'queued'
+          ? targetAgent
+            ? `@${targetAgent}`
+            : lang === 'zh'
+            ? '待领'
+            : 'QUEUE'
           : targetAgent
           ? `@${targetAgent}`
           : t.priority;
@@ -213,10 +236,11 @@ export function partitionInnerBubbles(input: PartitionInnerBubblesInput): Partit
         accentRgb,
         targetAgent,
         priorityRank: priRank,
-        waiting: t.step === 'dispatched' || t.step === 'verify' || t.step === 'working',
+        waiting: isPickup || t.step === 'verify',
+        orbitLayer: isPickup ? 'pickup' : 'active',
         taskId: t.id,
         milestoneId: t.milestoneId,
-        active: true,
+        active: !isPickup || t.step === 'dispatched',
         isCluster: false,
       });
     } else if (t.step === 'queued') {
@@ -240,12 +264,17 @@ export function partitionInnerBubbles(input: PartitionInnerBubblesInput): Partit
     }
   }
 
+  let openPlanIndividualCount = 0;
   for (let i = 0; i < planItems.length; i += 1) {
     const p = planItems[i];
     if (linkedPlanIds.has(p.id)) continue;
     totalSourceItems += 1;
     const key = `p-${p.id}`;
-    if (p.status === 'in_progress' || Boolean(activeSqueezingKeys?.has(key))) {
+    const isSqueezing = Boolean(activeSqueezingKeys?.has(key));
+    if (p.status === 'done') {
+      clusters.done.count += 1;
+      pushSample(clusters.done, `${p.id} ${p.title}`);
+    } else if (p.status === 'in_progress' || isSqueezing) {
       const targetAgent = resolveOwner(null, p.title, p.id);
       const priRank = p.priority === 'P0' ? 0 : p.priority === 'P1' ? 1 : 2;
       const accentRgb = (targetAgent && agentColorMap.get(targetAgent)) || fluorescentToneRgb('mint');
@@ -260,13 +289,32 @@ export function partitionInnerBubbles(input: PartitionInnerBubblesInput): Partit
         targetAgent,
         priorityRank: priRank,
         waiting: true,
+        orbitLayer: 'active',
         milestoneId: p.milestone,
         active: true,
         isCluster: false,
       });
-    } else if (p.status === 'done') {
-      clusters.done.count += 1;
-      pushSample(clusters.done, `${p.id} ${p.title}`);
+    } else if (openPlanIndividualCount < MAX_INDIVIDUAL_OPEN_PLANS) {
+      openPlanIndividualCount += 1;
+      const targetAgent = resolveOwner(null, p.title, p.id);
+      const priRank = p.priority === 'P0' ? 0 : p.priority === 'P1' ? 1 : 2;
+      const accentRgb = (targetAgent && agentColorMap.get(targetAgent)) || fluorescentToneRgb('lavender');
+      individualItems.push({
+        key,
+        label: p.externalId ? p.externalId.toUpperCase().slice(0, 8) : p.id.toUpperCase().slice(0, 8),
+        subTag: lang === 'zh' ? '计划' : 'PLAN',
+        title: p.title,
+        statusLabel: `${lang === 'zh' ? '计划待做' : 'Planned'} · ${targetAgent ? `@${targetAgent}` : p.priority}`,
+        tone: 'lavender',
+        accentRgb,
+        targetAgent,
+        priorityRank: priRank,
+        waiting: true,
+        orbitLayer: 'pickup',
+        milestoneId: p.milestone,
+        active: false,
+        isCluster: false,
+      });
     } else {
       clusters.open_plan.count += 1;
       pushSample(clusters.open_plan, `${p.id} ${p.title}`);
@@ -324,6 +372,7 @@ export function partitionInnerBubbles(input: PartitionInnerBubblesInput): Partit
       targetAgent: null,
       priorityRank: def.priorityRank,
       waiting: false,
+      orbitLayer: 'cluster',
       active: false,
       isCluster: true,
       clusterKind: def.kind,

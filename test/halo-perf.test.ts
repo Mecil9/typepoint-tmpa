@@ -65,14 +65,14 @@ function makeIssue(id: string, closed: boolean, severity: IssueRecord['severity'
 }
 
 describe('D6 HaloCoreCanvas performance primitives', () => {
-  it('renders individual bubbles ONLY for working, verify, and dispatched items while clustering the rest by status', () => {
+  it('renders all current non-done tasks and open plans as layered individual bubbles (pickup outer rim, active middle) while clustering done and issues', () => {
     const tasks: Task[] = [];
     let tid = 1;
-    // 5 working, 2 dispatched (claiming), 3 verify => 10 individual task bubbles
+    // 5 working, 2 dispatched (claiming), 3 verify
     for (let i = 0; i < 5; i += 1) tasks.push(makeTask(tid++, 'working', `f-work-${i}`, 'fe'));
     for (let i = 0; i < 2; i += 1) tasks.push(makeTask(tid++, 'dispatched', null, 'be'));
     for (let i = 0; i < 3; i += 1) tasks.push(makeTask(tid++, 'verify', null, 'qa'));
-    // Non-individual statuses: 140 queued, 4 in_review, 2 blocked, 15 done
+    // 140 queued (pickup outer rim), 4 in_review, 2 blocked, 15 done (clustered)
     for (let i = 0; i < 140; i += 1) tasks.push(makeTask(tid++, 'queued'));
     for (let i = 0; i < 4; i += 1) tasks.push(makeTask(tid++, 'in_review'));
     for (let i = 0; i < 2; i += 1) tasks.push(makeTask(tid++, 'blocked'));
@@ -81,7 +81,7 @@ describe('D6 HaloCoreCanvas performance primitives', () => {
     const planItems: PlanItem[] = [];
     // Linked plan items (must not be double-counted)
     for (let i = 0; i < 5; i += 1) planItems.push(makePlanItem(`f-work-${i}`, 'in_progress'));
-    // Unlinked plan items: 1 in_progress (individual), 19 open (clustered), 900 done (clustered with done tasks)
+    // Unlinked plan items: 1 in_progress (active), 19 open (pickup outer rim), 900 done (clustered with done tasks)
     planItems.push(makePlanItem('f-unlinked-wip', 'in_progress'));
     for (let i = 0; i < 19; i += 1) planItems.push(makePlanItem(`f-open-${i}`, 'open'));
     for (let i = 0; i < 900; i += 1) planItems.push(makePlanItem(`f-done-${i}`, 'done'));
@@ -121,23 +121,23 @@ describe('D6 HaloCoreCanvas performance primitives', () => {
       stepLabel: (s) => s,
     });
 
-    // 10 active tasks + 1 unlinked in_progress plan item = 11 individual bubbles
-    assert.equal(res.activeCount, 11);
-    // 6 status clusters: blocked (2), issues (132), review (4), queued (140), open_plan (19), done (15 + 900 = 915)
-    assert.equal(res.clusterCount, 6);
-    assert.equal(res.items.length, 17);
+    // All 156 non-done tasks + 1 in_progress plan + 19 open plans = 176 individual bubbles
+    assert.equal(res.activeCount, 176);
+    // 2 compact innermost clusters: issues (132) and done (15 + 900 = 915)
+    assert.equal(res.clusterCount, 2);
+    assert.equal(res.items.length, 178);
     assert.equal(res.totalSourceItems, tasks.length + 1 + 19 + 900 + 132);
 
     const byKey = new Map(res.items.map((it) => [it.key, it]));
-    assert.equal(byKey.get('cluster-queued')?.clusterCount, 140);
-    assert.equal(byKey.get('cluster-queued')?.label, '140');
-    assert.equal(byKey.get('cluster-review')?.clusterCount, 4);
-    assert.equal(byKey.get('cluster-blocked')?.clusterCount, 2);
-    assert.equal(byKey.get('cluster-open_plan')?.clusterCount, 19);
+    assert.equal(byKey.get('t-1')?.orbitLayer, 'active');
+    assert.equal(byKey.get('t-1')?.isCluster, false);
+    assert.equal(byKey.get('t-11')?.orbitLayer, 'pickup'); // queued task on outer pickup rim
+    assert.equal(byKey.get('p-f-open-0')?.orbitLayer, 'pickup'); // open plan on outer pickup rim
+    assert.equal(byKey.get('cluster-done')?.orbitLayer, 'cluster');
     assert.equal(byKey.get('cluster-done')?.clusterCount, 915);
+    assert.equal(byKey.get('cluster-issues')?.orbitLayer, 'cluster');
     assert.equal(byKey.get('cluster-issues')?.clusterCount, 132);
     assert.ok(byKey.get('cluster-issues')?.statusLabel.includes('2 高优'));
-    assert.equal(byKey.get('t-1')?.isCluster, false);
     assert.equal(byKey.get('t-6')?.subTag, '认领中');
     assert.equal(byKey.get('t-8')?.subTag, '待验收');
   });

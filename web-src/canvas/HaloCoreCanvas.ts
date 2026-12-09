@@ -2034,8 +2034,8 @@ export class HaloCoreCanvas {
     const existing = this.innerOrbSpriteCache.get(cacheKey);
     if (existing) return existing;
 
-    // Cap cache size to prevent unbounded memory growth
-    if (this.innerOrbSpriteCache.size > 240) {
+    // Cap cache size to prevent unbounded memory growth (supports 200+ individual bubbles + hover states)
+    if (this.innerOrbSpriteCache.size > 640) {
       this.innerOrbSpriteCache.clear();
     }
 
@@ -2086,17 +2086,18 @@ export class HaloCoreCanvas {
     octx.stroke();
 
     // Crisp ID/count & micro priority/status label inside the glowing sphere
-    if (h.r >= 13 || isHovered) {
+    if (h.r >= 10 || isHovered) {
       octx.textAlign = 'center';
       octx.textBaseline = 'middle';
-      const showSub = h.r >= 17;
-      octx.font = `700 ${h.isCluster ? '10.5px' : h.r >= 20 ? '9.5px' : '8.5px'} "JetBrains Mono", monospace`;
+      const showSub = h.r >= 16;
+      const fontPx = h.isCluster ? '10.5px' : h.r >= 18 ? '9px' : h.r >= 13 ? '8px' : '7px';
+      octx.font = `700 ${fontPx} "JetBrains Mono", monospace`;
       octx.fillStyle = '#ffffff';
-      octx.fillText(h.label, 0, showSub ? -3.8 : 0);
+      octx.fillText(h.label, 0, showSub ? -3.6 : 0);
       if (showSub) {
-        octx.font = `600 ${h.isCluster ? '7.2px' : '6.8px'} "JetBrains Mono", monospace`;
+        octx.font = `600 ${h.isCluster ? '7.2px' : '6.6px'} "JetBrains Mono", monospace`;
         octx.fillStyle = `rgba(${fRgb}, 0.96)`;
-        octx.fillText(h.subTag, 0, 6.4);
+        octx.fillText(h.subTag, 0, 6.2);
       }
     }
 
@@ -2988,12 +2989,38 @@ export class HaloCoreCanvas {
       let hasTransientOrb = false;
       let maxOrbSpeed = 0;
 
+      const densePool = total > 45;
       for (let i = 0; i < total; i += 1) {
         const nd = nodes[i];
         const clusterBonus =
-          nd.isCluster && nd.clusterCount ? Math.min(8, Math.round(Math.log10(Math.max(1, nd.clusterCount)) * 3.2)) : 0;
-        const priR = nd.isCluster ? 19 + clusterBonus : nd.priorityRank === 0 ? 22 : nd.priorityRank === 1 ? 18 : 15;
-        const orbR = Math.max(11, Math.round(priR * (nd.isCluster ? Math.max(0.88, baseScale) : baseScale)));
+          nd.isCluster && nd.clusterCount ? Math.min(7, Math.round(Math.log10(Math.max(1, nd.clusterCount)) * 3.0)) : 0;
+        const priR = nd.isCluster
+          ? 18 + clusterBonus
+          : nd.orbitLayer === 'active'
+          ? densePool
+            ? nd.priorityRank === 0
+              ? 16
+              : nd.priorityRank === 1
+              ? 14
+              : 12.5
+            : nd.priorityRank === 0
+            ? 21
+            : nd.priorityRank === 1
+            ? 18
+            : 15
+          : // Planned / queued pickup bubbles sit on the outer rim right next to the cycling panel band
+            densePool
+            ? nd.priorityRank === 0
+              ? 12.5
+              : nd.priorityRank === 1
+              ? 11
+              : 10
+            : nd.priorityRank === 0
+            ? 18
+            : nd.priorityRank === 1
+            ? 15
+            : 13;
+        const orbR = Math.max(9.5, Math.round(priR * (nd.isCluster ? Math.max(0.86, baseScale) : baseScale)));
         const seedA = fastIntHash01(i + 1, nd.isCluster ? 997 : 131, nd.taskId ?? nd.clusterCount ?? i);
         const seedR = fastIntHash01(i + 7, nd.isCluster ? 613 : 257, nd.taskId ?? nd.clusterCount ?? i);
         const visibleTargetSlot = nd.targetAgent ? this.visibleSlotByAgent.get(nd.targetAgent) : undefined;
@@ -3001,9 +3028,16 @@ export class HaloCoreCanvas {
         const restAngle = visibleTargetSlot
           ? Math.max(-maxSpanA, Math.min(maxSpanA, visibleTargetSlot.angle + (seedA - 0.5) * 0.16))
           : baseSlotAngle;
-        // Position status clusters slightly further inward so individual active bubbles sit closest to the ring wall
-        const clusterInwardPad = nd.isCluster ? 56 : 0;
-        const restWallOffset = 14 + orbR + clusterInwardPad + (nd.priorityRank * 20 + seedR * 32) * baseScale;
+        // 3 radial bands:
+        // - 'pickup' (queued / planned / claiming): OUTERMOST rim closest to the cycling agent panels
+        // - 'active' (currently working / review / verify / blocked): MIDDLE band
+        // - 'cluster' (done / open issues count bubbles): INNERMOST edge beside deputy
+        const restWallOffset =
+          nd.orbitLayer === 'pickup'
+            ? 6 + orbR + (nd.priorityRank * 7 + seedR * (densePool ? 38 : 22)) * baseScale
+            : nd.orbitLayer === 'active'
+            ? (densePool ? 62 : 46) + orbR + (nd.priorityRank * 9 + seedR * 26) * baseScale
+            : (densePool ? 116 : 96) + orbR + seedR * 18 * baseScale;
         const targetR = Math.max(Math.abs(cx) + orchR + orbR + 24, innerR - restWallOffset);
 
         let body = this.innerNodeBodies.get(nd.key);
@@ -3273,7 +3307,9 @@ export class HaloCoreCanvas {
           }
         };
 
-        const { maxDisplacement } = resolveOrbCollisionsGrid(poolBodies, this.orbSpatialGrid, clampOrb, 3, 6);
+        const solverIters = poolBodies.length > 60 ? 2 : 3;
+        const orbGap = poolBodies.length > 60 ? 2.5 : 6;
+        const { maxDisplacement } = resolveOrbCollisionsGrid(poolBodies, this.orbSpatialGrid, clampOrb, solverIters, orbGap);
         this.innerPhysicsSleep.observe(
           maxOrbSpeed,
           maxDisplacement,
