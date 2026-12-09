@@ -3025,18 +3025,19 @@ export class HaloCoreCanvas {
           ? Math.max(-maxSpanA, Math.min(maxSpanA, visibleTargetSlot.angle + (seedA - 0.5) * 0.16))
           : baseSlotAngle;
         // 3 radial bands utilizing the wide cavity between @deputy and the rotating agent panel ring:
-        // - 'pickup' (queued / planned / claiming): OUTERMOST band facing the cycling panels
-        // - 'active' (working / review / verify / blocked): MIDDLE band (larger, member-colored)
-        // - 'cluster' (open issues count bubble): INNERMOST edge beside @deputy
-        const pickupSpan = densePool ? Math.min(230, availRadialDepth * 0.56) : Math.min(90, availRadialDepth * 0.34);
-        const activeBase = densePool ? Math.min(245, availRadialDepth * 0.58) : Math.min(110, availRadialDepth * 0.42);
-        const clusterBase = Math.min(availRadialDepth - orbR - 18, Math.max(activeBase + 56, availRadialDepth * 0.8));
-        const restWallOffset =
-          nd.orbitLayer === 'pickup'
-            ? 8 + orbR + nd.priorityRank * 10 + seedR * pickupSpan
-            : nd.orbitLayer === 'active'
-            ? activeBase + orbR + nd.priorityRank * 10 + seedR * 44
-            : clusterBase + orbR;
+        // - Active / claimed (colored) bubbles hug the ring wall right beside their rotating agent panels
+        // - Unclaimed queued / planned bubbles queue right behind them, ready to feed into the ring
+        // - Cluster orbs (open issues) sit neatly on the innermost edge beside @deputy
+        const isRingFront = nd.orbitLayer === 'active' || (!nd.isCluster && Boolean(nd.targetAgent));
+        const frontSpan = densePool ? Math.min(54, availRadialDepth * 0.18) : Math.min(36, availRadialDepth * 0.22);
+        const queueBase = frontSpan + 44;
+        const queueSpan = Math.max(80, Math.min(220, availRadialDepth - queueBase - 56));
+        const clusterBase = Math.min(availRadialDepth - orbR - 16, Math.max(queueBase + queueSpan * 0.85, availRadialDepth * 0.82));
+        const restWallOffset = nd.isCluster
+          ? clusterBase + orbR
+          : isRingFront
+          ? 8 + orbR + nd.priorityRank * 6 + seedR * frontSpan
+          : queueBase + orbR + nd.priorityRank * 10 + seedR * queueSpan;
         const targetR = Math.max(Math.abs(cx) + orchR + orbR + 24, innerR - restWallOffset);
 
         let body = this.innerNodeBodies.get(nd.key);
