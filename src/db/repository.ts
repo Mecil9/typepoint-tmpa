@@ -9,6 +9,7 @@ import {
   type ProjectConfig,
 } from '../core/config.js';
 import { normalizeEvent } from '../core/events.js';
+import { inferTaskClaimsFromEvents } from '../core/homeMetrics.js';
 import { t, type MessageKey } from '../core/i18n.js';
 import { dbPath, ensureGitignoreEntry, stateDir } from '../core/paths.js';
 import { addTaskToState, applyTaskEvent, validatePlanDag } from '../core/tasks.js';
@@ -2337,6 +2338,37 @@ export class HubRepository {
         summary.eventsAdded += 1;
         if (!dryRun) {
           this.appendEventRow(normalizeEvent(evIn));
+        }
+      }
+
+      // D25: Automatically infer task assignees from dispatch / note events during import/sync
+      // for tasks that did not carry an explicit assignee.
+      if (!dryRun && (bundle.events?.length ?? 0) > 0) {
+        const team = this.getTeam();
+        const memberNames = [
+          ...(team.orchestrator ? [team.orchestrator.name] : []),
+          ...team.agents.map((a) => a.name),
+        ];
+        if (memberNames.length > 0) {
+          const excludeMembers = new Set<string>();
+          if (team.orchestrator) excludeMembers.add(team.orchestrator.name);
+          const curTasks = this.getTasks();
+          const recentEvents = this.readLatestEvents(2000).items;
+          const inferred = inferTaskClaimsFromEvents(curTasks.tasks, recentEvents, memberNames, {
+            excludeMembers,
+          });
+          let changed = false;
+          for (const task of curTasks.tasks) {
+            if (task.agent) continue;
+            const claim = inferred.get(task.id);
+            if (claim) {
+              task.agent = claim.assignee;
+              changed = true;
+            }
+          }
+          if (changed) {
+            this.saveTasksState(curTasks);
+          }
         }
       }
 

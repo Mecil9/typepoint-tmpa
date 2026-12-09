@@ -1297,6 +1297,8 @@ export class HaloCoreCanvas {
     }
     const hoverTitle = bHit?.fullSessionId
       ? `${this.data.lang === 'zh' ? '会话 ID' : 'Session ID'}: ${bHit.fullSessionId}`
+      : nHit && !nHit.isCluster
+      ? `${nHit.statusLabel} · ${nHit.label} ${nHit.title}`
       : '';
     if (this.canvas.title !== hoverTitle) {
       this.canvas.title = hoverTitle;
@@ -2686,6 +2688,9 @@ export class HaloCoreCanvas {
       }
     } else if (this.hoveredNodeHit) {
       focusedTaskId = this.hoveredNodeHit.taskId;
+      if (this.hoveredNodeHit.targetAgent) {
+        focusedAgent = this.hoveredNodeHit.targetAgent;
+      }
     } else if (this.data.selectedAgent) {
       focusedAgent = this.data.selectedAgent;
     }
@@ -5080,9 +5085,9 @@ export class HaloCoreCanvas {
     if (!hit) return;
 
     const rgb = hit.accentRgb ?? toneRgb(hit.tone, palette);
-    const tipW = 240;
-    const tipH = 42;
-    const tx = Math.max(12, Math.min(w * 0.45 - tipW, hit.x + 12));
+    const tipW = hit.isCluster ? 240 : 292;
+    const tipH = 44;
+    const tx = Math.max(12, Math.min(w * 0.52 - tipW, hit.x + 14));
     const ty = Math.max(heroTop + 10, Math.min(heroBottom - tipH - 10, hit.y - tipH - 8));
 
     ctx.save();
@@ -5090,18 +5095,18 @@ export class HaloCoreCanvas {
     ctx.fillStyle = 'rgba(6, 6, 10, 0.96)';
     ctx.fill();
     ctx.strokeStyle = `rgb(${rgb})`;
-    ctx.lineWidth = 1.1;
+    ctx.lineWidth = 1.15;
     ctx.stroke();
 
     ctx.textBaseline = 'top';
     ctx.textAlign = 'left';
-    ctx.font = '600 9.5px "JetBrains Mono", "Inter", sans-serif';
+    ctx.font = '600 10px "JetBrains Mono", "Inter", sans-serif';
     ctx.fillStyle = '#f4f4f6';
-    ctx.fillText(fitText(ctx, `${hit.label} · ${hit.title}`, tipW - 16), tx + 8, ty + 7);
+    ctx.fillText(fitText(ctx, `${hit.label} · ${hit.title}`, tipW - 18), tx + 9, ty + 7);
 
-    ctx.font = '500 8.5px "JetBrains Mono", "Inter", sans-serif';
+    ctx.font = '500 9px "JetBrains Mono", "Inter", sans-serif';
     ctx.fillStyle = `rgb(${rgb})`;
-    ctx.fillText(fitText(ctx, hit.statusLabel, tipW - 16), tx + 8, ty + 23);
+    ctx.fillText(fitText(ctx, hit.statusLabel, tipW - 18), tx + 9, ty + 24);
     ctx.restore();
   }
 

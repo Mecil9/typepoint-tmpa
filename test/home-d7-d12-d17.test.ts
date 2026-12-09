@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { deriveLiveTokenUsage } from '../src/core/derive.js';
+import { partitionInnerBubbles, UNCLAIMED_BUBBLE_RGB } from '../src/core/haloPerf.js';
 import {
   buildSortedSeatRows,
   computeMilestoneProgress,
@@ -12,6 +13,8 @@ import {
   formatEventTimeShort,
   formatSeatModelShort,
   formatShortSessionId,
+  inferTaskClaimsFromEvents,
+  parseEventDispatchClaim,
   partitionTasksByAssignee,
   resolveConcurrencyTone,
   resolveTaskStepTone,
@@ -338,5 +341,121 @@ describe('D7-D12 & D17 homepage telemetry fixes', () => {
     assert.equal(resolveTaskStepTone('dispatched'), 'amber');
     assert.equal(resolveTaskStepTone('blocked'), 'danger');
     assert.equal(resolveTaskStepTone('queued'), 'neutral');
+  });
+
+  it('D25: colors claimed task bubbles by owner ring color, unclaimed bubbles gray, and leaves status clusters intact', () => {
+    const agentColorMap = new Map<string, string>([
+      ['core-asr', '96, 180, 255'],
+      ['win-check', '147, 229, 198'],
+    ]);
+    const workers: PaneHealthRow[] = [
+      { name: 'core-asr', role: 'ASR', kind: 'claude', runtime: 'orca', model: 'Claude Opus', paneId: 'p1', status: 'working', currentTaskId: 161, currentTaskTitle: 'FUT-01', lastEventAt: null, lastDeliveredAt: null, quietMinutes: null, quietLevel: 'ok', interrupted: null },
+      { name: 'win-check', role: 'Check', kind: 'claude', runtime: 'orca', model: 'Claude Sonnet', paneId: 'p2', status: 'working', currentTaskId: 262, currentTaskTitle: 'MODE-049', lastEventAt: null, lastDeliveredAt: null, quietMinutes: null, quietLevel: 'ok', interrupted: null },
+    ];
+    const tasks: Task[] = [
+      { id: 161, title: 'FUT-01 Local Qwen ASR', agent: 'core-asr', step: 'working', since: 100, planItemId: null, milestoneId: 'n5', priority: 'P1', acceptanceCriteria: null, externalId: null, history: [] },
+      { id: 155, title: 'MODE-036 Unclaimed task', agent: null, step: 'working', since: 100, planItemId: null, milestoneId: 'n5', priority: 'P2', acceptanceCriteria: null, externalId: null, history: [] },
+      { id: 156, title: 'Queued cluster member', agent: null, step: 'queued', since: 100, planItemId: null, milestoneId: 'n5', priority: 'P2', acceptanceCriteria: null, externalId: null, history: [] },
+    ];
+    const res = partitionInnerBubbles({
+      tasks,
+      planItems: [],
+      issues: [],
+      workers,
+      lang: 'zh',
+      agentColorMap,
+      taskColorMap: new Map(),
+      roseRgb: '248, 113, 113',
+      stepLabel: (s) => (s === 'working' ? '执行中' : s),
+    });
+
+    const claimedOrb = res.items.find((it) => it.key === 't-161');
+    const unclaimedOrb = res.items.find((it) => it.key === 't-155');
+    const queuedCluster = res.items.find((it) => it.isCluster && it.clusterKind === 'queued');
+
+    assert.ok(claimedOrb && !claimedOrb.isCluster);
+    assert.equal(claimedOrb.accentRgb, '96, 180, 255');
+    assert.equal(claimedOrb.targetAgent, 'core-asr');
+    assert.match(claimedOrb.statusLabel, /@core-asr/);
+
+    assert.ok(unclaimedOrb && !unclaimedOrb.isCluster);
+    assert.equal(unclaimedOrb.accentRgb, UNCLAIMED_BUBBLE_RGB);
+    assert.equal(unclaimedOrb.targetAgent, null);
+    assert.match(unclaimedOrb.statusLabel, /待分派/);
+
+    assert.ok(queuedCluster);
+    assert.equal(queuedCluster.clusterCount, 1);
+  });
+
+  it('D25: parses dispatch/note claim patterns and infers assignees during importBundle', () => {
+    const members = ['controller', 'deputy', 'core-asr', 'win-ui', 'win-check'];
+    const exclude = new Set(['controller', 'deputy']);
+
+    const c1 = parseEventDispatchClaim(
+      { kind: 'note', who: 'claude', to: null, task: null, text: '[通知] 通知 core-asr：辅控派单（对 FUT-01 本机识别线）' },
+      members,
+      { excludeMembers: exclude },
+    );
+    assert.equal(c1?.assignee, 'core-asr');
+    assert.deepEqual(c1?.refCodes, ['FUT-01']);
+
+    const c2 = parseEventDispatchClaim(
+      { kind: 'note', who: 'claude', to: null, task: null, text: '[裁定] 裁定 win-ui：【总控→win-ui，抄辅控】修 DEV-055' },
+      members,
+      { excludeMembers: exclude },
+    );
+    assert.equal(c2?.assignee, 'win-ui');
+    assert.deepEqual(c2?.refCodes, ['DEV-055']);
+
+    const c3 = parseEventDispatchClaim(
+      { kind: 'note', who: 'claude', to: null, task: null, text: '【总控→win-check】验收 MODE-049' },
+      members,
+      { excludeMembers: exclude },
+    );
+    assert.equal(c3?.assignee, 'win-check');
+    assert.deepEqual(c3?.refCodes, ['MODE-049']);
+
+    // Pure CC to deputy without worker target in header must not assign task to deputy
+    const ccOnly = parseEventDispatchClaim(
+      { kind: 'note', who: 'claude', to: null, task: null, text: '[通知] 通知 deputy：同步 FUT-01 进度' },
+      members,
+      { excludeMembers: exclude },
+    );
+    assert.equal(ccOnly, null);
+
+    // End-to-end importBundle claim inference
+    const dir = makeTempDir();
+    const repo = HubRepository.init(dir, { name: 'd25-import', runtime: 'orca', autoDispatch: false });
+    try {
+      repo.upsertTeam({
+        orchestrator: { name: 'controller', role: 'Lead', kind: 'claude', runtime: 'orca', model: null, permission: 'default', review: false, pane: null, session: null, createdBy: 'user' },
+        agents: [
+          { name: 'core-asr', role: 'ASR', kind: 'claude', runtime: 'orca', model: null, permission: 'default', review: false, pane: null, session: null, createdBy: 'user' },
+          { name: 'win-ui', role: 'UI', kind: 'claude', runtime: 'orca', model: null, permission: 'default', review: false, pane: null, session: null, createdBy: 'user' },
+        ],
+      });
+      repo.importBundle({
+        version: 1,
+        source: 'dispatch-log-sync',
+        tasks: [
+          { externalId: 'feat:FUT-01', title: 'FUT-01 Local ASR', step: 'working', priority: 'P1' },
+          { externalId: 'feat:DEV-055', title: 'DEV-055 Bluetooth hint', step: 'queued', priority: 'P2' },
+        ],
+        events: [
+          { ts: 1000, who: 'claude', kind: 'note', text: '[通知] 通知 core-asr：辅控派单（对 FUT-01 本机识别线）', task: null, to: null, file: null },
+          { ts: 1001, who: 'claude', kind: 'note', text: '[裁定] 裁定 win-ui：【总控→win-ui】处理 DEV-055', task: null, to: null, file: null },
+        ],
+      });
+      const imported = repo.getTasks().tasks;
+      assert.equal(imported.find((t) => t.externalId === 'feat:FUT-01')?.agent, 'core-asr');
+      assert.equal(imported.find((t) => t.externalId === 'feat:DEV-055')?.agent, 'win-ui');
+
+      const map = inferTaskClaimsFromEvents(imported, repo.readLatestEvents(50).items, members, {
+        excludeMembers: exclude,
+      });
+      assert.equal(map.size, 2);
+    } finally {
+      repo.close();
+    }
   });
 });

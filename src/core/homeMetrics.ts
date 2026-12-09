@@ -442,3 +442,235 @@ export function partitionTasksByAssignee(
   }
   return { assigned, unassigned };
 }
+
+export interface DispatchClaimMatch {
+  assignee: string;
+  pattern: 'structured_dispatch' | 'arrow_header' | 'ruling_prefix' | 'notice_prefix' | 'accept_todo';
+  taskIds: number[];
+  refCodes: string[];
+}
+
+export interface DispatchClaimOptions {
+  aliases?: Readonly<Record<string, string>>;
+  excludeMembers?: ReadonlySet<string>;
+}
+
+const LEADING_EVENT_TAG_RE = /^(?:\[(?:通知|裁定|派单|事件|dispatch|note)\]\s*)+/i;
+const ARROW_DISPATCH_RE = /^【[^】→]+→\s*([a-zA-Z0-9_\u4e00-\u9fa5-]+)/;
+const RULING_PREFIX_RE = /^裁定\s+([a-zA-Z0-9_\u4e00-\u9fa5-]+)/;
+const NOTICE_PREFIX_RE = /^通知\s+([a-zA-Z0-9_\u4e00-\u9fa5-]+)/;
+const ACCEPT_TODO_RE = /^([a-zA-Z0-9_\u4e00-\u9fa5-]+)\s+接\s+(\d+)\s*[：:]/;
+const REF_CODE_RE = /\b[A-Z]{2,6}-\d+\b/g;
+const TASK_NUM_RE = /(?:#(\d+)|todo:(\d+)|(?:^|\s)接\s+(\d+)\s*[：:])/gi;
+
+function resolveCanonicalMember(
+  raw: string | null | undefined,
+  memberByLower: ReadonlyMap<string, string>,
+  aliases?: Readonly<Record<string, string>>,
+  excludeLower?: ReadonlySet<string>,
+): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/[：:,，、）】\]]+$/, '');
+  if (!cleaned) return null;
+  const low = cleaned.toLowerCase();
+  const aliased = aliases?.[cleaned] ?? aliases?.[low];
+  const candidate = (aliased ?? cleaned).toLowerCase();
+  if (excludeLower?.has(candidate)) return null;
+  return memberByLower.get(candidate) ?? null;
+}
+
+/**
+ * D25: Parse a dispatch or note event to identify which member claimed/was assigned which task(s).
+ * Supports structured `kind='dispatch'` events as well as message-bus prefixes such as:
+ *   - `【<sender>→<member>】...`
+ *   - `裁定 <member>：...`
+ *   - `通知 <member>：...`
+ *   - `<member> 接 <id>：...`
+ */
+export function parseEventDispatchClaim(
+  event: Pick<Event, 'kind' | 'who' | 'to' | 'task' | 'text'>,
+  validMembers: readonly string[],
+  options: DispatchClaimOptions = {},
+): DispatchClaimMatch | null {
+  if (event.kind !== 'dispatch' && event.kind !== 'note') return null;
+
+  const memberByLower = new Map<string, string>();
+  for (const m of validMembers) {
+    if (m.trim()) memberByLower.set(m.trim().toLowerCase(), m.trim());
+  }
+  if (memberByLower.size === 0) return null;
+
+  const excludeLower = new Set<string>();
+  for (const ex of options.excludeMembers ?? []) {
+    excludeLower.add(ex.toLowerCase());
+  }
+
+  const rawText = (event.text ?? '').trim();
+  const body = rawText.replace(LEADING_EVENT_TAG_RE, '').trim();
+
+  let assignee: string | null = null;
+  let pattern: DispatchClaimMatch['pattern'] | null = null;
+
+  // 1. Structured dispatch (`kind='dispatch'` with explicit `to`)
+  if (event.kind === 'dispatch' && event.to) {
+    assignee = resolveCanonicalMember(event.to, memberByLower, options.aliases, excludeLower);
+    if (assignee) pattern = 'structured_dispatch';
+  }
+
+  // 2. `<member> 接 <todo>：`
+  if (!assignee) {
+    const mAccept = ACCEPT_TODO_RE.exec(body);
+    if (mAccept) {
+      assignee = resolveCanonicalMember(mAccept[1], memberByLower, options.aliases, excludeLower);
+      if (assignee) pattern = 'accept_todo';
+    }
+  }
+
+  // 3. `【<sender>→<member>...】` (at start of body or immediately after `通知/裁定 <member>：`)
+  if (!assignee) {
+    const mArrow = ARROW_DISPATCH_RE.exec(body);
+    if (mArrow) {
+      assignee = resolveCanonicalMember(mArrow[1], memberByLower, options.aliases, excludeLower);
+      if (assignee) pattern = 'arrow_header';
+    }
+  }
+
+  // 4. `裁定 <member>：...`
+  if (!assignee) {
+    const mRuling = RULING_PREFIX_RE.exec(body);
+    if (mRuling) {
+      const innerBody = body.replace(/^裁定\s+[^：:\s]+[：:]?\s*/, '');
+      const innerArrow = ARROW_DISPATCH_RE.exec(innerBody);
+      assignee =
+        resolveCanonicalMember(mRuling[1], memberByLower, options.aliases, excludeLower) ??
+        (innerArrow ? resolveCanonicalMember(innerArrow[1], memberByLower, options.aliases, excludeLower) : null);
+      if (assignee) pattern = 'ruling_prefix';
+    }
+  }
+
+  // 5. `通知 <member>：...` (note: skips pure CCs to excluded controller/deputy unless inner arrow targets a worker)
+  if (!assignee) {
+    const mNotice = NOTICE_PREFIX_RE.exec(body);
+    if (mNotice) {
+      const direct = resolveCanonicalMember(mNotice[1], memberByLower, options.aliases, excludeLower);
+      if (direct) {
+        assignee = direct;
+        pattern = 'notice_prefix';
+      } else {
+        const innerBody = body.replace(/^通知\s+[^：:\s]+[：:]?\s*/, '');
+        const innerArrow = ARROW_DISPATCH_RE.exec(innerBody);
+        if (innerArrow) {
+          assignee = resolveCanonicalMember(innerArrow[1], memberByLower, options.aliases, excludeLower);
+          if (assignee) pattern = 'arrow_header';
+        }
+      }
+    }
+  }
+
+  if (!assignee || !pattern) return null;
+
+  const taskIds = new Set<number>();
+  if (typeof event.task === 'number' && Number.isFinite(event.task)) {
+    taskIds.add(event.task);
+  }
+  TASK_NUM_RE.lastIndex = 0;
+  let numMatch: RegExpExecArray | null;
+  while ((numMatch = TASK_NUM_RE.exec(body)) !== null) {
+    const rawNum = numMatch[1] ?? numMatch[2] ?? numMatch[3];
+    if (rawNum) {
+      const n = Number(rawNum);
+      if (Number.isInteger(n) && n > 0) taskIds.add(n);
+    }
+  }
+
+  const refCodes = new Set<string>();
+  REF_CODE_RE.lastIndex = 0;
+  let codeMatch: RegExpExecArray | null;
+  while ((codeMatch = REF_CODE_RE.exec(body)) !== null) {
+    refCodes.add(codeMatch[0]);
+  }
+
+  if (taskIds.size === 0 && refCodes.size === 0) return null;
+  return {
+    assignee,
+    pattern,
+    taskIds: [...taskIds],
+    refCodes: [...refCodes],
+  };
+}
+
+export interface InferredTaskClaim {
+  assignee: string;
+  eventN: number;
+  eventTs: number;
+  pattern: DispatchClaimMatch['pattern'];
+}
+
+/**
+ * D25: Scan chronological events and map matching tasks (by task.id, task.externalId, task.planItemId,
+ * or leading feature code in task.title) to the latest member who claimed / was dispatched that task.
+ */
+export function inferTaskClaimsFromEvents(
+  tasks: readonly Pick<Task, 'id' | 'title' | 'externalId' | 'planItemId'>[],
+  events: readonly Pick<Event, 'n' | 'ts' | 'kind' | 'who' | 'to' | 'task' | 'text'>[],
+  validMembers: readonly string[],
+  options: DispatchClaimOptions = {},
+): Map<number, InferredTaskClaim> {
+  const byTaskId = new Map<number, number>();
+  const byRefCode = new Map<string, number[]>();
+
+  const registerCode = (code: string, taskId: number) => {
+    const key = code.toUpperCase();
+    const list = byRefCode.get(key) ?? [];
+    if (!list.includes(taskId)) list.push(taskId);
+    byRefCode.set(key, list);
+  };
+
+  for (const t of tasks) {
+    byTaskId.set(t.id, t.id);
+    if (t.externalId) {
+      const cleaned = t.externalId.replace(/^[a-z]+:/i, '');
+      registerCode(cleaned, t.id);
+    }
+    if (t.planItemId) {
+      const cleaned = t.planItemId.replace(/^[a-z]+:/i, '');
+      registerCode(cleaned, t.id);
+    }
+    const leadCode = /^([A-Z]{2,6}-\d+)\b/.exec(t.title.trim());
+    if (leadCode) {
+      registerCode(leadCode[1], t.id);
+    }
+  }
+
+  const sortedEvents = [...events].sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.n - b.n));
+  const claims = new Map<number, InferredTaskClaim>();
+
+  for (const ev of sortedEvents) {
+    const parsed = parseEventDispatchClaim(ev, validMembers, options);
+    if (!parsed) continue;
+    const matchedIds = new Set<number>();
+    for (const tid of parsed.taskIds) {
+      if (byTaskId.has(tid)) matchedIds.add(tid);
+      const todoHits = byRefCode.get(String(tid));
+      if (todoHits) {
+        for (const h of todoHits) matchedIds.add(h);
+      }
+    }
+    for (const code of parsed.refCodes) {
+      const hits = byRefCode.get(code.toUpperCase());
+      if (hits) {
+        for (const h of hits) matchedIds.add(h);
+      }
+    }
+    for (const taskId of matchedIds) {
+      claims.set(taskId, {
+        assignee: parsed.assignee,
+        eventN: ev.n,
+        eventTs: ev.ts,
+        pattern: parsed.pattern,
+      });
+    }
+  }
+
+  return claims;
+}

@@ -44,6 +44,7 @@ export interface PartitionInnerBubblesResult {
 }
 
 const NEUTRAL_RGB = '156, 166, 184';
+export const UNCLAIMED_BUBBLE_RGB = '144, 150, 166';
 const OWNER_TAG_RE = /\[([a-zA-Z0-9_\u4e00-\u9fa5-]+)\]|@([a-zA-Z0-9_\u4e00-\u9fa5-]+)/g;
 
 export function fluorescentToneRgb(tone: InnerNodeTone): string {
@@ -102,6 +103,10 @@ export function partitionInnerBubbles(input: PartitionInnerBubblesInput): Partit
   const workerByLower = new Map<string, string>();
   for (let i = 0; i < workers.length; i += 1) {
     workerByLower.set(workers[i].name.toLowerCase(), workers[i].name);
+  }
+  for (const name of agentColorMap.keys()) {
+    const low = name.toLowerCase();
+    if (!workerByLower.has(low)) workerByLower.set(low, name);
   }
 
   const taskByPlanId = new Map<string, Task>();
@@ -176,10 +181,11 @@ export function partitionInnerBubbles(input: PartitionInnerBubblesInput): Partit
           : 'lavender';
       const targetAgent = resolveOwner(t.agent, t.title, t.planItemId);
       const priRank = t.priority === 'P0' ? 0 : t.priority === 'P1' ? 1 : 2;
-      const accentRgb =
-        (targetAgent && agentColorMap.get(targetAgent)) ||
-        taskColorMap.get(t.id) ||
-        fluorescentToneRgb(tone);
+      // D25: Claimed task bubbles use the responsible member's exact ring-card color;
+      // unclaimed task bubbles use neutral gray so ownership is immediately visible at a glance.
+      const accentRgb = targetAgent
+        ? agentColorMap.get(targetAgent) ?? taskColorMap.get(t.id) ?? fluorescentToneRgb(tone)
+        : UNCLAIMED_BUBBLE_RGB;
       const subTag =
         t.step === 'dispatched'
           ? lang === 'zh'
@@ -189,13 +195,20 @@ export function partitionInnerBubbles(input: PartitionInnerBubblesInput): Partit
           ? lang === 'zh'
             ? '待验收'
             : 'VERIFY'
+          : targetAgent
+          ? `@${targetAgent}`
           : t.priority;
+      const ownerDisplay = targetAgent
+        ? `${lang === 'zh' ? '负责人' : 'Owner'}: @${targetAgent}`
+        : lang === 'zh'
+        ? '负责人: 待分派'
+        : 'Owner: Unclaimed';
       individualItems.push({
         key,
         label: `#${t.id}`,
         subTag,
         title: t.title,
-        statusLabel: `${stepLabel(t.step)} · ${targetAgent ? `@${targetAgent}` : t.priority}`,
+        statusLabel: `${ownerDisplay} · ${stepLabel(t.step)}`,
         tone,
         accentRgb,
         targetAgent,
