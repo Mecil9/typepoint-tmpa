@@ -325,26 +325,31 @@ function bindNativeQuestionsInIframe(
       }
     }
 
-    // 2. Replace the obsolete "复制结果，贴回中枢对话" section (#done / .done) with a direct In-Hub Submit card
+    // 2. Replace the obsolete "复制结果，贴回中枢对话" UI inside #done while keeping legacy
+    // hidden elements (e.g. #out) in the DOM so the prototype's own change script never throws.
     const doneEl = doc.querySelector<HTMLElement>('#done, section.done');
     if (doneEl && !doneEl.dataset.tmpaReplaced) {
       doneEl.dataset.tmpaReplaced = '1';
-      doneEl.innerHTML = `
-        <div class="tmpa-hub-submit-box">
-          <div>
-            <h3>${lang === 'zh' ? '直接提交到中枢（无需复制粘贴）' : 'Submit Directly to Hub (No Copy/Paste)'}</h3>
-            <p>${
-              lang === 'zh'
-                ? '在上方每题选择「照建议」或「要改＋写一句」（未选默认按「照建议」），点右侧按钮即写入中枢数据库并通知总控，不自动派单。'
-                : 'Select your choices above (unselected default to Approve), then click Submit to save to hub DB & notify the lead without auto-dispatch.'
-            }</p>
-          </div>
-          <button type="button" class="tmpa-hub-submit-btn" id="tmpa-inline-submit-btn">
-            ✓ ${lang === 'zh' ? '提交回复到中枢' : 'Submit to Hub'}
-          </button>
+      for (const child of Array.from(doneEl.children)) {
+        (child as HTMLElement).style.display = 'none';
+      }
+      const box = doc.createElement('div');
+      box.className = 'tmpa-hub-submit-box';
+      box.innerHTML = `
+        <div>
+          <h3>${lang === 'zh' ? '直接提交到中枢（无需复制粘贴）' : 'Submit Directly to Hub (No Copy/Paste)'}</h3>
+          <p>${
+            lang === 'zh'
+              ? '在上方每题选择「照建议」或「要改＋写一句」（未选默认按「照建议」），点右侧按钮即写入中枢数据库并通知总控，不自动派单。'
+              : 'Select your choices above (unselected default to Approve), then click Submit to save to hub DB & notify the lead without auto-dispatch.'
+          }</p>
         </div>
+        <button type="button" class="tmpa-hub-submit-btn" id="tmpa-inline-submit-btn">
+          ✓ ${lang === 'zh' ? '提交回复到中枢' : 'Submit to Hub'}
+        </button>
       `;
-      doneEl.querySelector('#tmpa-inline-submit-btn')?.addEventListener('click', () => {
+      doneEl.appendChild(box);
+      box.querySelector('#tmpa-inline-submit-btn')?.addEventListener('click', () => {
         onRequestSubmit();
       });
     }
