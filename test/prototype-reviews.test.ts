@@ -228,3 +228,31 @@ test('hash deep links: parse and build #/pages/proto/<file> and #/pages/review/<
   assert.equal(buildProtoDeepHash('assistant-node5-confirm.html'), '#/pages/proto/assistant-node5-confirm.html');
   assert.equal(buildReviewDeepHash('asr-confirm'), '#/pages/review/asr-confirm');
 });
+
+test('upsertPrototypeReview is truly idempotent and preserves updatedAt when metadata is unchanged', async () => {
+  const root = makeTempProject();
+  try {
+    const htmlFile = join(root, 'lasr-confirm.html');
+    writeFileSync(htmlFile, '<!doctype html><title>LASR</title>', 'utf8');
+    const repo = HubRepository.open(root);
+    const first = repo.upsertPrototypeReview({
+      id: 'proto:lasr-confirm',
+      title: 'LASR Confirm',
+      author: 'core-design',
+      filePath: htmlFile,
+      deliveredAt: 1796800000,
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    const second = repo.upsertPrototypeReview({
+      id: 'proto:lasr-confirm',
+      title: 'LASR Confirm',
+      author: 'core-design',
+      filePath: htmlFile,
+      deliveredAt: 1796800000,
+    });
+    assert.equal(second.updatedAt, first.updatedAt);
+    repo.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

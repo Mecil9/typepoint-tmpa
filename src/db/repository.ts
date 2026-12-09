@@ -2654,6 +2654,9 @@ export class HubRepository {
     return this.transaction(() => {
       const existing = this.getPrototypeReview(rawId);
       const keepReview = existing && !input.resetReview && existing.status !== 'pending';
+      const title = input.title.trim() || basename(filePath);
+      const author = (input.author ?? existing?.author ?? '').trim();
+      const summary = (input.summary ?? existing?.summary ?? '').trim();
       const status: PrototypeReviewStatus = keepReview
         ? existing.status
         : input.status ?? existing?.status ?? 'pending';
@@ -2662,6 +2665,28 @@ export class HubRepository {
       const sections = input.sections && input.sections.length > 0 ? input.sections : existing?.sections ?? [];
       const reviewedBy = keepReview ? existing.reviewedBy : existing?.reviewedBy ?? null;
       const reviewedAt = keepReview ? existing.reviewedAt : existing?.reviewedAt ?? null;
+      const blockNotesJson = JSON.stringify(blockNotes);
+      const sectionsJson = JSON.stringify(sections);
+
+      // True idempotency: skip DB write & preserve updated_at when nothing changed
+      // so periodic directory sync never triggers spurious SSE/iframe reloads while reviewing.
+      if (
+        existing &&
+        !input.resetReview &&
+        existing.title === title &&
+        existing.author === author &&
+        existing.filePath === filePath &&
+        existing.summary === summary &&
+        existing.deliveredAt === finalDeliveredAt &&
+        existing.status === status &&
+        existing.overallNote === overallNote &&
+        JSON.stringify(existing.blockNotes) === blockNotesJson &&
+        JSON.stringify(existing.sections) === sectionsJson &&
+        existing.reviewedBy === reviewedBy &&
+        existing.reviewedAt === reviewedAt
+      ) {
+        return existing;
+      }
 
       this.db
         .prepare(
@@ -2671,15 +2696,15 @@ export class HubRepository {
         )
         .run(
           rawId,
-          input.title.trim() || basename(filePath),
-          (input.author ?? existing?.author ?? '').trim(),
+          title,
+          author,
           filePath,
-          (input.summary ?? existing?.summary ?? '').trim(),
+          summary,
           finalDeliveredAt,
           status,
           overallNote,
-          JSON.stringify(blockNotes),
-          JSON.stringify(sections),
+          blockNotesJson,
+          sectionsJson,
           reviewedBy,
           reviewedAt,
           nowSec,

@@ -558,9 +558,11 @@ export function PagesView({
       ? activeProto?.name ?? ''
       : '';
 
+  // Cache-bust preview iframe ONLY by file delivery timestamp (deliveredAt / mtime),
+  // NOT by DB updatedAt, so background syncs or review submits never reload the iframe or reset scroll!
   const activePreviewUrl =
     viewMode === 'reviews' && activeReview
-      ? `${activeReview.previewUrl ?? `/api/prototype-reviews/${encodeURIComponent(activeReview.id)}/view/index.html`}?v=${activeReview.updatedAt}`
+      ? `${activeReview.previewUrl ?? `/api/prototype-reviews/${encodeURIComponent(activeReview.id)}/view/index.html`}?v=${activeReview.deliveredAt}`
       : viewMode === 'prototypes' && activeProto
       ? `${activeProto.path}?v=${activeProto.mtime}`
       : '';
@@ -592,11 +594,17 @@ export function PagesView({
     el?.scrollIntoView({ block: 'nearest' });
   }, [activePreviewKey, viewMode]);
 
-  // Reset form state when switching drafts (do NOT reset when only submitting the same draft!)
+  // Reset form state ONLY when switching drafts or when a new persisted review arrives (reviewedAt changes),
+  // never on background SSE sync ticks while the user is typing.
   const lastPreviewKeyRef = useRef<string>('');
+  const lastReviewedAtRef = useRef<number | null>(null);
   useEffect(() => {
     const keyChanged = lastPreviewKeyRef.current !== activePreviewKey;
+    const curReviewedAt = boundReview?.reviewedAt ?? null;
+    const reviewChanged = curReviewedAt !== lastReviewedAtRef.current;
+    if (!keyChanged && !reviewChanged) return;
     lastPreviewKeyRef.current = activePreviewKey;
+    lastReviewedAtRef.current = curReviewedAt;
     setOverallNote(boundReview?.overallNote ?? '');
     const nextMap: Record<string, PrototypeBlockFeedback> = {};
     for (const s of boundReview?.sections ?? []) {
@@ -611,7 +619,7 @@ export function PagesView({
       setNativeQuestions([]);
       setFeedbackToast(null);
     }
-  }, [activePreviewKey, boundReview?.updatedAt]);
+  }, [activePreviewKey, boundReview?.reviewedAt]);
 
   // Push platform/theme changes immediately into the loaded iframe
   useEffect(() => {
@@ -1286,7 +1294,7 @@ export function PagesView({
               {activePreviewUrl ? (
                 <iframe
                   ref={iframeRef}
-                  key={activePreviewUrl}
+                  key={activePreviewKey || activePreviewUrl}
                   title={currentTitle || 'Prototype preview'}
                   src={activePreviewUrl}
                   onLoad={handleIframeLoad}
