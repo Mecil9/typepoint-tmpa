@@ -127,6 +127,14 @@ export interface ImportSummary {
   tasksSkipped: number;
   verifyAdded: number;
   eventsAdded: number;
+  issuesUpserted?: number;
+  kbUpserted?: number;
+  reportsUpserted?: number;
+  pageProgressUpserted?: number;
+  fieldTestCardsUpserted?: number;
+  prototypeReviewsUpserted?: number;
+  tokenUsageUpdated?: boolean;
+  sourcesUpdated?: boolean;
 }
 
 function parseJson<T>(raw: string, fallback: T): T {
@@ -170,12 +178,18 @@ export class HubRepository {
     return repo;
   }
 
+  private txDepth = 0;
+
   close(): void {
     this.db.close();
   }
 
   transaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      return fn();
+    }
     this.db.exec('BEGIN IMMEDIATE;');
+    this.txDepth += 1;
     try {
       const out = fn();
       this.db.exec('COMMIT;');
@@ -187,6 +201,8 @@ export class HubRepository {
         // Ignore rollback errors if connection already rolled back.
       }
       throw error;
+    } finally {
+      this.txDepth -= 1;
     }
   }
 
@@ -2810,14 +2826,20 @@ export class HubRepository {
         eventsAdded: 0,
       };
 
-      if (bundle.goal !== undefined && !dryRun) {
-        this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('plan_goal', ?)`).run(bundle.goal);
+      const goalValue = bundle.goal ?? bundle.plan?.goal;
+      const currentMilestoneValue =
+        bundle.currentMilestone !== undefined ? bundle.currentMilestone : bundle.plan?.currentMilestone;
+      const bundleMilestones = bundle.milestones ?? bundle.plan?.milestones ?? [];
+      const bundleItems = bundle.items ?? bundle.plan?.items ?? [];
+
+      if (goalValue !== undefined && !dryRun) {
+        this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('plan_goal', ?)`).run(goalValue);
       }
 
       const currentPlan = this.getPlan();
       const msMap = new Map(currentPlan.milestones.map((m) => [m.id, m]));
       let nextOrder = currentPlan.milestones.length;
-      for (const m of bundle.milestones ?? []) {
+      for (const m of bundleMilestones) {
         if (msMap.has(m.id)) {
           summary.milestonesUpdated += 1;
           if (!dryRun) {
@@ -2844,7 +2866,7 @@ export class HubRepository {
         currentPlan.items.filter((i) => i.externalId).map((i) => [i.externalId!, i.id]),
       );
 
-      for (const item of bundle.items ?? []) {
+      for (const item of bundleItems) {
         const existing = existingItemsByExt.get(item.externalId);
         if (existing) {
           summary.itemsUpdated += 1;
@@ -2958,13 +2980,59 @@ export class HubRepository {
         }
       }
 
-      if (!dryRun && (bundle.fieldTestCards?.length ?? 0) > 0) {
-        this.upsertFieldTestCards(bundle.fieldTestCards!);
+      if ((bundle.fieldTestCards?.length ?? 0) > 0) {
+        summary.fieldTestCardsUpserted = bundle.fieldTestCards!.length;
+        if (!dryRun) {
+          this.upsertFieldTestCards(bundle.fieldTestCards!);
+        }
       }
 
-      if (!dryRun && (bundle.prototypeReviews?.length ?? 0) > 0) {
-        for (const pr of bundle.prototypeReviews!) {
-          this.upsertPrototypeReview(pr);
+      if ((bundle.prototypeReviews?.length ?? 0) > 0) {
+        summary.prototypeReviewsUpserted = bundle.prototypeReviews!.length;
+        if (!dryRun) {
+          for (const pr of bundle.prototypeReviews!) {
+            this.upsertPrototypeReview(pr);
+          }
+        }
+      }
+
+      if ((bundle.issues?.length ?? 0) > 0) {
+        summary.issuesUpserted = bundle.issues!.length;
+        if (!dryRun) {
+          for (const iss of bundle.issues!) {
+            this.upsertIssue(iss);
+          }
+        }
+      }
+
+      const bundleKb = bundle.kb ?? bundle.kbDocs ?? [];
+      if (bundleKb.length > 0) {
+        summary.kbUpserted = bundleKb.length;
+        if (!dryRun) {
+          for (const doc of bundleKb) {
+            this.upsertKbDoc(doc);
+          }
+        }
+      }
+
+      if ((bundle.reports?.length ?? 0) > 0) {
+        summary.reportsUpserted = bundle.reports!.length;
+        if (!dryRun) {
+          this.upsertReportsIncremental(bundle.reports!);
+        }
+      }
+
+      if (bundle.tokenUsage) {
+        summary.tokenUsageUpdated = true;
+        if (!dryRun) {
+          this.setTokenUsage(bundle.tokenUsage);
+        }
+      }
+
+      if ((bundle.pageProgress?.length ?? 0) > 0) {
+        summary.pageProgressUpserted = bundle.pageProgress!.length;
+        if (!dryRun) {
+          this.upsertPageProgress(bundle.pageProgress!);
         }
       }
 
@@ -3024,10 +3092,29 @@ export class HubRepository {
       }
 
       if (!dryRun) {
-        if (typeof bundle.currentMilestone === 'string' && bundle.currentMilestone.trim()) {
+        if (typeof currentMilestoneValue === 'string' && currentMilestoneValue.trim()) {
           this.db
             .prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('current_milestone', ?)`)
-            .run(bundle.currentMilestone.trim());
+            .run(currentMilestoneValue.trim());
+        }
+        if (bundle.sources) {
+          summary.sourcesUpdated = true;
+          try {
+            writeProjectConfig(this.root, {
+              ...(goalValue ? { goal: goalValue } : {}),
+              ...(typeof currentMilestoneValue === 'string' && currentMilestoneValue.trim()
+                ? { currentMilestone: currentMilestoneValue.trim() }
+                : {}),
+              ...(bundle.sources.gitRepos ? { gitRepos: bundle.sources.gitRepos } : {}),
+              ...(bundle.sources.diagramDirs ? { diagramDirs: bundle.sources.diagramDirs } : {}),
+              ...(bundle.sources.prototypeDirs ? { prototypeDirs: bundle.sources.prototypeDirs } : {}),
+              ...(bundle.sources.kbRoots ? { kbRoots: bundle.sources.kbRoots } : {}),
+              ...(bundle.sources.testCardDirs ? { testCardDirs: bundle.sources.testCardDirs } : {}),
+              ...(bundle.sources.workflowGates ? { workflowGates: bundle.sources.workflowGates } : {}),
+            });
+          } catch {
+            // Ignore config write failures on read-only filesystems
+          }
         }
         const sources = new Set(project.importSources);
         sources.add(bundle.source);

@@ -493,11 +493,52 @@ export interface ProjectState {
   orchestratorInbox?: OrchestratorInboxItem[];
 }
 
+export interface ImportBundleSourcePath {
+  id?: string;
+  name?: string;
+  label?: string;
+  path: string;
+}
+
+export interface ImportBundleSources {
+  gitRepos?: Array<string | ImportBundleSourcePath>;
+  diagramDirs?: Array<string | ImportBundleSourcePath>;
+  prototypeDirs?: Array<string | ImportBundleSourcePath>;
+  kbRoots?: Array<string | ImportBundleSourcePath>;
+  testCardDirs?: Array<string | ImportBundleSourcePath>;
+  workflowGates?: {
+    prdPaths?: string[];
+    archPaths?: string[];
+  };
+}
+
 export interface ImportBundleV1 {
   version: 1;
   source: string;
   goal?: string;
   currentMilestone?: string | null;
+  sources?: ImportBundleSources;
+  plan?: {
+    goal?: string;
+    currentMilestone?: string | null;
+    milestones?: Array<{
+      id: string;
+      title: string;
+      due?: string | null;
+    }>;
+    items?: Array<{
+      id?: string;
+      externalId: string;
+      kind?: PlanItemKind;
+      title: string;
+      priority?: Priority;
+      milestone?: string | null;
+      source?: string | null;
+      acceptanceCriteria?: string | null;
+      dependsOn?: string[];
+      status?: 'open' | 'in_progress' | 'done';
+    }>;
+  };
   milestones?: Array<{
     id: string;
     title: string;
@@ -527,6 +568,12 @@ export interface ImportBundleV1 {
     acceptanceCriteria?: string | null;
     ts?: number;
   }>;
+  issues?: IssueRecord[];
+  kb?: KbDocRecord[];
+  kbDocs?: KbDocRecord[];
+  reports?: ReportRecord[];
+  tokenUsage?: TokenUsageReport | null;
+  pageProgress?: PageProgressRecord[];
   verifyItems?: Array<{
     externalId?: string;
     title: string;

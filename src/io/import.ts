@@ -27,20 +27,48 @@ export function validateBundle(input: unknown): ImportBundleV1 {
   if (typeof obj.source !== 'string' || !obj.source.trim()) {
     throw new ImportValidationError('Bundle requires a non-empty source string');
   }
-  if (obj.milestones !== undefined && !Array.isArray(obj.milestones)) {
+  if (obj.plan !== undefined && (!obj.plan || typeof obj.plan !== 'object' || Array.isArray(obj.plan))) {
+    throw new ImportValidationError('Bundle plan must be an object');
+  }
+  const planObj = (obj.plan as Record<string, unknown> | undefined) ?? undefined;
+  const milestones = obj.milestones ?? planObj?.milestones;
+  const items = obj.items ?? planObj?.items;
+
+  if (milestones !== undefined && !Array.isArray(milestones)) {
     throw new ImportValidationError('Bundle milestones must be an array');
   }
-  if (obj.items !== undefined && !Array.isArray(obj.items)) {
+  if (items !== undefined && !Array.isArray(items)) {
     throw new ImportValidationError('Bundle items must be an array');
   }
   if (obj.tasks !== undefined && !Array.isArray(obj.tasks)) {
     throw new ImportValidationError('Bundle tasks must be an array');
   }
+  if (obj.issues !== undefined && !Array.isArray(obj.issues)) {
+    throw new ImportValidationError('Bundle issues must be an array');
+  }
+  if (obj.kb !== undefined && !Array.isArray(obj.kb)) {
+    throw new ImportValidationError('Bundle kb must be an array');
+  }
+  if (obj.kbDocs !== undefined && !Array.isArray(obj.kbDocs)) {
+    throw new ImportValidationError('Bundle kbDocs must be an array');
+  }
+  if (obj.reports !== undefined && !Array.isArray(obj.reports)) {
+    throw new ImportValidationError('Bundle reports must be an array');
+  }
+  if (obj.pageProgress !== undefined && !Array.isArray(obj.pageProgress)) {
+    throw new ImportValidationError('Bundle pageProgress must be an array');
+  }
+  if (obj.fieldTestCards !== undefined && !Array.isArray(obj.fieldTestCards)) {
+    throw new ImportValidationError('Bundle fieldTestCards must be an array');
+  }
+  if (obj.prototypeReviews !== undefined && !Array.isArray(obj.prototypeReviews)) {
+    throw new ImportValidationError('Bundle prototypeReviews must be an array');
+  }
   if (obj.events !== undefined && !Array.isArray(obj.events)) {
     throw new ImportValidationError('Bundle events must be an array');
   }
 
-  for (const item of (obj.items ?? []) as Array<Record<string, unknown>>) {
+  for (const item of ((items ?? []) as Array<Record<string, unknown>>)) {
     if (!item || typeof item.externalId !== 'string' || !item.externalId.trim() || typeof item.title !== 'string' || !item.title.trim()) {
       throw new ImportValidationError('Each plan item requires non-empty externalId and title');
     }
