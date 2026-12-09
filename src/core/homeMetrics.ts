@@ -1,0 +1,289 @@
+import type {
+  Agent,
+  Event,
+  Milestone,
+  PaneHealthRow,
+  PlanItem,
+  Task,
+} from '../types.js';
+
+export interface ShortSessionId {
+  short: string;
+  full: string;
+}
+
+const SESSION_PREFIX_RE = /^[a-z0-9_-]+:/i;
+
+/**
+ * D7: Format long session/pane identifiers to at most 8 characters for compact card headers,
+ * preserving the full raw string for hover tooltips.
+ */
+export function formatShortSessionId(raw: string | null | undefined, maxLen = 8): ShortSessionId | null {
+  if (!raw) return null;
+  const full = raw.trim();
+  if (!full) return null;
+  const stripped = full.replace(SESSION_PREFIX_RE, '').trim();
+  const base = stripped || full;
+  const short = base.length > maxLen ? base.slice(0, maxLen) : base;
+  return { short, full };
+}
+
+/**
+ * D9: Unified concurrency count across TopBar and Deputy Watcher — strictly counts
+ * live sessions whose status is 'working'.
+ */
+export function countLiveWorkingSessions(paneHealth: readonly PaneHealthRow[]): number {
+  let count = 0;
+  for (const row of paneHealth) {
+    if (row.status === 'working') count += 1;
+  }
+  return count;
+}
+
+export interface MilestoneProgressRow {
+  id: string;
+  title: string;
+  done: number;
+  total: number;
+  pct: number;
+  isCompleted: boolean;
+  orderIndex: number;
+}
+
+export interface OverallProgressSummary {
+  done: number;
+  total: number;
+  pct: number;
+  completedMilestones: number;
+  activeMilestones: number;
+  primaryMilestone: MilestoneProgressRow | null;
+  rows: MilestoneProgressRow[];
+}
+
+function isPlanItemDone(item: PlanItem, taskById: Map<number, Task>, taskByPlanId: Map<string, Task[]>): boolean {
+  const status = String(item.status ?? '').toLowerCase();
+  if (status === 'done' || status === 'completed' || status === 'verified') return true;
+  if (item.taskId != null && taskById.get(item.taskId)?.step === 'done') return true;
+  const linked = taskByPlanId.get(item.id) ?? (item.externalId ? taskByPlanId.get(item.externalId) : undefined);
+  if (linked && linked.length > 0 && linked.every((t) => t.step === 'done')) return true;
+  return false;
+}
+
+/**
+ * D8: Compute milestone & overall progress across ALL plan items plus any unlinked tasks.
+ * Never drops completed plan_items when a milestone also has open tasks, and prioritizes
+ * active in-progress milestones for display with readable titles.
+ */
+export function computeMilestoneProgress(
+  milestones: readonly Milestone[],
+  planItems: readonly PlanItem[],
+  tasks: readonly Task[],
+): OverallProgressSummary {
+  const taskById = new Map<number, Task>();
+  const taskByPlanId = new Map<string, Task[]>();
+  const planItemIds = new Set<string>();
+
+  for (const item of planItems) {
+    planItemIds.add(item.id);
+    if (item.externalId) planItemIds.add(item.externalId);
+  }
+
+  for (const t of tasks) {
+    taskById.set(t.id, t);
+    if (t.planItemId) {
+      const list = taskByPlanId.get(t.planItemId) ?? [];
+      list.push(t);
+      taskByPlanId.set(t.planItemId, list);
+    }
+  }
+
+  const unlinkedTasks = tasks.filter((t) => !t.planItemId || !planItemIds.has(t.planItemId));
+
+  let overallDone = 0;
+  let overallTotal = 0;
+  for (const item of planItems) {
+    overallTotal += 1;
+    if (isPlanItemDone(item, taskById, taskByPlanId)) overallDone += 1;
+  }
+  for (const t of unlinkedTasks) {
+    overallTotal += 1;
+    if (t.step === 'done') overallDone += 1;
+  }
+  const overallPct = overallTotal > 0 ? Math.round((overallDone / overallTotal) * 100) : 0;
+
+  const rawRows: MilestoneProgressRow[] = milestones.map((m, idx) => {
+    const mItems = planItems.filter((p) => p.milestone === m.id);
+    const mUnlinked = unlinkedTasks.filter((t) => t.milestoneId === m.id);
+    let done = 0;
+    for (const item of mItems) {
+      if (isPlanItemDone(item, taskById, taskByPlanId)) done += 1;
+    }
+    for (const t of mUnlinked) {
+      if (t.step === 'done') done += 1;
+    }
+    const total = mItems.length + mUnlinked.length;
+    const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+    return {
+      id: m.id,
+      title: m.title?.trim() || m.id,
+      done,
+      total,
+      pct,
+      isCompleted: total > 0 && done >= total,
+      orderIndex: idx,
+    };
+  });
+
+  const completedMilestones = rawRows.filter((r) => r.isCompleted).length;
+  const activeMilestones = rawRows.filter((r) => r.total > 0 && !r.isCompleted).length;
+
+  // Sort for display: active milestones with progress first (largest scope first),
+  // then active milestones at 0% (largest scope first), then completed milestones, then empty ones.
+  const rows = [...rawRows].sort((a, b) => {
+    const rank = (r: MilestoneProgressRow) => {
+      if (r.total > 0 && !r.isCompleted && r.done > 0) return 0;
+      if (r.total > 0 && !r.isCompleted) return 1;
+      if (r.isCompleted) return 2;
+      return 3;
+    };
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra !== rb) return ra - rb;
+    if (ra <= 1 && b.total !== a.total) return b.total - a.total;
+    return a.orderIndex - b.orderIndex;
+  });
+
+  const primaryMilestone = rows.find((r) => r.total > 0 && !r.isCompleted) ?? rows[0] ?? null;
+
+  return {
+    done: overallDone,
+    total: overallTotal,
+    pct: overallPct,
+    completedMilestones,
+    activeMilestones,
+    primaryMilestone,
+    rows,
+  };
+}
+
+export interface FocusTaskDisplay {
+  worktree: string | null;
+  owner: string | null;
+  latestFile: string | null;
+  latestLog: string | null;
+  milestoneTitle: string | null;
+}
+
+/**
+ * D11: Extract strictly authentic fields for the Focus Task cell.
+ * Never fabricates fallback values such as `tmpa/t-N`, `lead`, `src/ · docs/`, or `monitoring`.
+ */
+export function deriveFocusTaskDisplay(
+  activeTask: Task | null,
+  milestones: readonly Milestone[],
+  events: readonly Event[],
+  paneHealth: readonly PaneHealthRow[],
+  teamAgents: readonly Agent[],
+): FocusTaskDisplay {
+  if (!activeTask) {
+    return { worktree: null, owner: null, latestFile: null, latestLog: null, milestoneTitle: null };
+  }
+  const owner = activeTask.agent?.trim() || null;
+  const ownerPane = owner ? paneHealth.find((p) => p.name === owner) : undefined;
+  const ownerAgent = owner ? teamAgents.find((a) => a.name === owner) : undefined;
+
+  const worktree =
+    activeTask.worktreeBranch?.trim() ||
+    activeTask.worktreePath?.trim() ||
+    ownerPane?.worktree?.trim() ||
+    ownerAgent?.worktree?.trim() ||
+    null;
+
+  let latestTaskEvent: Event | null = null;
+  let latestTaskFile: string | null = null;
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (ev.task !== activeTask.id) continue;
+    if (!latestTaskEvent) latestTaskEvent = ev;
+    if (!latestTaskFile && ev.file?.trim()) {
+      latestTaskFile = ev.file.trim();
+    }
+    if (latestTaskEvent && latestTaskFile) break;
+  }
+
+  const latestFile =
+    latestTaskFile || ownerPane?.deliverable?.trim() || ownerAgent?.deliverable?.trim() || null;
+  const latestLog = latestTaskEvent?.text?.trim() || null;
+  const milestoneTitle = activeTask.milestoneId
+    ? milestones.find((m) => m.id === activeTask.milestoneId)?.title?.trim() || activeTask.milestoneId
+    : null;
+
+  return {
+    worktree,
+    owner,
+    latestFile,
+    latestLog,
+    milestoneTitle,
+  };
+}
+
+/**
+ * D12: Shorten verbose model labels for compact seat badges while keeping empty models null.
+ */
+export function formatSeatModelShort(model: string | null | undefined): string | null {
+  if (!model) return null;
+  const trimmed = model.trim();
+  if (!trimmed) return null;
+  return trimmed
+    .replace(/^codex\s+/i, '')
+    .replace(/^pi\s*[·•-]\s*/i, '')
+    .replace(/\s+(high|medium|low|flash)$/i, '')
+    .trim() || trimmed;
+}
+
+export interface SeatDisplayRow {
+  pane: PaneHealthRow;
+  modelFull: string | null;
+  modelShort: string | null;
+}
+
+/**
+ * D12 + D17: Join pane health with team agent models and sort active seats first.
+ */
+export function buildSortedSeatRows(
+  paneHealth: readonly PaneHealthRow[],
+  teamAgents: readonly Agent[],
+): SeatDisplayRow[] {
+  const byName = new Map(teamAgents.map((a) => [a.name, a]));
+  return paneHealth
+    .map((pane, idx) => {
+      const modelFull = byName.get(pane.name)?.model?.trim() || null;
+      return {
+        pane,
+        modelFull,
+        modelShort: formatSeatModelShort(modelFull),
+        idx,
+      };
+    })
+    .sort((a, b) => {
+      const rank = (p: PaneHealthRow) => {
+        if (p.status === 'working') return 0;
+        if (p.status === 'blocked' || p.quietLevel === 'bad') return 1;
+        if (p.quietLevel === 'warn') return 2;
+        return 3;
+      };
+      const ra = rank(a.pane);
+      const rb = rank(b.pane);
+      if (ra !== rb) return ra - rb;
+      return a.idx - b.idx;
+    })
+    .map(({ pane, modelFull, modelShort }) => ({ pane, modelFull, modelShort }));
+}
+
+export function formatEventTimeShort(ts: number): string {
+  if (!Number.isFinite(ts) || ts <= 0) return '--:--';
+  const d = new Date(ts * 1000);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}

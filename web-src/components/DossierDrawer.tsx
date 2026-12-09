@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
+import { formatShortSessionId } from '../../src/core/homeMetrics.js';
 import type {
   Event,
   IssueRecord,
@@ -136,11 +137,14 @@ export function DossierDrawer({
                 <span class="badge">{entity.agent.kind}</span>
                 <span class="badge">{entity.agent.runtime}</span>
                 {entity.agent.model && <span class="badge">{entity.agent.model}</span>}
-                {entity.agent.paneId && (
-                  <span class="badge">
-                    {uiT(lang, 'panePrefix')} {entity.agent.paneId}
-                  </span>
-                )}
+                {(() => {
+                  const sid = formatShortSessionId(entity.agent.paneId);
+                  return sid ? (
+                    <span class="badge" title={sid.full}>
+                      {uiT(lang, 'panePrefix')} {sid.short}
+                    </span>
+                  ) : null;
+                })()}
               </div>
               {entity.agent.deliverable && (
                 <div class="dossier-box">

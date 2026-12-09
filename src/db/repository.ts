@@ -1542,6 +1542,38 @@ export class HubRepository {
     return { items, next };
   }
 
+  /**
+   * D10: Read the latest `limit` events (ordered chronologically ascending) along with
+   * true total count and latest event sequence number, so large histories never stall at #1000.
+   */
+  readLatestEvents(limit = 500): EventBatch & { total: number; latestN: number } {
+    const safeLimit = Math.max(1, Math.trunc(limit));
+    const stats = this.db
+      .prepare(`SELECT COUNT(*) AS cnt, COALESCE(MAX(n), 0) AS max_n FROM events`)
+      .get() as { cnt?: number; max_n?: number } | undefined;
+    const total = Number(stats?.cnt ?? 0);
+    const latestN = Number(stats?.max_n ?? 0);
+    const rows = this.db
+      .prepare(
+        `SELECT n, ts, who, kind, text, task, to_actor, file FROM (
+           SELECT n, ts, who, kind, text, task, to_actor, file FROM events ORDER BY n DESC LIMIT ?
+         ) ORDER BY n ASC`,
+      )
+      .all(safeLimit) as Array<Record<string, unknown>>;
+    const items: Event[] = rows.map((r) => ({
+      n: Number(r.n),
+      ts: Number(r.ts),
+      who: String(r.who),
+      kind: r.kind as Event['kind'],
+      text: String(r.text),
+      task: r.task == null ? null : Number(r.task),
+      to: r.to_actor == null ? null : String(r.to_actor),
+      file: r.file == null ? null : String(r.file),
+    }));
+    const next = items.length > 0 ? items.at(-1)!.n : latestN;
+    return { items, next, total, latestN };
+  }
+
   getActiveController(): 'lead' | 'deputy' {
     const row = this.db.prepare(`SELECT value FROM meta WHERE key = 'active_controller'`).get() as
       | { value: string }

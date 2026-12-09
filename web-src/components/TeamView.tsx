@@ -1,3 +1,4 @@
+import { formatShortSessionId } from '../../src/core/homeMetrics.js';
 import type { Language, PaneHealthRow } from '../../src/types.js';
 import { uiAgentStatus, uiT } from '../lib/i18n.js';
 
@@ -27,11 +28,14 @@ export function TeamView({ paneHealth, lang }: TeamViewProps) {
               <span class="badge">{member.kind}</span>
               <span class="badge">{member.runtime}</span>
               {member.model && <span class="badge">{member.model}</span>}
-              {member.paneId && (
-                <span class="badge">
-                  {uiT(lang, 'panePrefix')} {member.paneId}
-                </span>
-              )}
+              {(() => {
+                const sid = formatShortSessionId(member.paneId);
+                return sid ? (
+                  <span class="badge" title={sid.full}>
+                    {uiT(lang, 'panePrefix')} {sid.short}
+                  </span>
+                ) : null;
+              })()}
             </div>
             {member.currentTaskId && (
               <div style={{ fontSize: '12px', marginBottom: '4px' }}>

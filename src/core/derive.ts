@@ -356,20 +356,16 @@ export function deriveLiveTokenUsage(
   let totalOutput = 0;
 
   for (const member of members) {
-    const ownEvents = events.filter((e) => e.who === member.name);
-    const ownChat = chat.filter((c) => c.who === member.name);
+    // D12: Only include explicitly reported token totals (stored token_usage or member.estimatedTokens).
+    // Never fabricate token counts by estimating character lengths from event/chat logs.
     const tracked = member.estimatedTokens ?? 0;
-    const activityFallback =
-      tracked > 0
-        ? 0
-        : ownEvents.reduce((acc, e) => acc + estimateTextTokens(e.text), 0) +
-          ownChat.reduce((acc, c) => acc + estimateTextTokens(c.text), 0);
-    const estTotal = tracked > 0 ? tracked : activityFallback;
-    if (estTotal <= 0) continue;
+    if (tracked <= 0) continue;
 
+    const ownEvents = events.filter((e) => e.who === member.name);
+    const estTotal = tracked;
     const input = Math.round(estTotal * 0.72);
     const output = Math.max(0, estTotal - input);
-    const sessions = Math.max(1, ownEvents.length + (tracked > 0 ? 1 : 0));
+    const sessions = Math.max(1, ownEvents.length + 1);
 
     byAgent.push({
       name: member.name,

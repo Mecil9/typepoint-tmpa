@@ -44,7 +44,7 @@ interface TopBarProps {
   verifyCount: number;
   deliveryPct: number;
   hotIssuesCount: number;
-  totalTokens?: number;
+  totalTokens?: number | null;
   freshness: FreshnessReport;
   bandText?: string;
   minimalHeader?: boolean;
@@ -87,7 +87,7 @@ export function TopBar(props: TopBarProps) {
     verifyCount,
     deliveryPct,
     hotIssuesCount,
-    totalTokens = 0,
+    totalTokens = null,
     freshness,
     minimalHeader = false,
     onOpenConsole,
@@ -133,7 +133,8 @@ export function TopBar(props: TopBarProps) {
   const slotPct = Math.min(100, Math.round((activeAgents / Math.max(1, maxConcurrentWorkers)) * 100));
   const issuePct = openIssues > 0 ? Math.min(100, openIssues * 14) : 0;
   const verifyPct = verifyCount > 0 ? Math.min(100, verifyCount * 22) : 0;
-  const tokenPct = totalTokens > 0 ? Math.min(100, Math.max(14, Math.round(totalTokens / 3500))) : 8;
+  const hasReportedTokens = totalTokens !== null && totalTokens > 0;
+  const tokenPct = hasReportedTokens ? Math.min(100, Math.max(14, Math.round(totalTokens / 3500))) : 0;
 
   const renderFxControls = () => (
     <>
@@ -257,21 +258,43 @@ export function TopBar(props: TopBarProps) {
             </div>
           </div>
 
-          <button type="button" class="kpi-cell is-clickable" onClick={() => onTab('plan')}>
+          <button
+            type="button"
+            class="kpi-cell is-clickable"
+            title={
+              currentMilestone
+                ? `${deliveryPct}% (${doneTasks.toLocaleString()}/${totalTasks.toLocaleString()}) · ${currentMilestone}`
+                : `${deliveryPct}% (${doneTasks.toLocaleString()}/${totalTasks.toLocaleString()})`
+            }
+            onClick={() => onTab('plan')}
+          >
             <span class="kpi-label">{uiT(lang, 'kpiMilestone')}</span>
-            <strong class="kpi-val">
-              {currentMilestone} · {deliveryPct}% <small>{doneTasks}/{totalTasks}</small>
+            <strong class="kpi-val kpi-val-ellipsis">
+              <span class={deliveryPct > 0 ? 'is-mint' : ''}>{deliveryPct}%</span>{' '}
+              <small>
+                {doneTasks.toLocaleString()}/{totalTasks.toLocaleString()}
+                {currentMilestone ? ` · ${currentMilestone}` : ''}
+              </small>
             </strong>
             <div class="kpi-rule">
-              <i style={{ width: `${Math.min(100, Math.max(10, deliveryPct))}%` }} />
+              <i class="is-mint" style={{ width: `${Math.min(100, Math.max(deliveryPct > 0 ? 6 : 0, deliveryPct))}%` }} />
             </div>
           </button>
 
-          <button type="button" class="kpi-cell is-clickable" onClick={() => onOpenRoster?.()}>
+          <button
+            type="button"
+            class="kpi-cell is-clickable"
+            title={
+              lang === 'zh'
+                ? `当前正在运行的会话数 ${activeAgents} / 并发上限 ${maxConcurrentWorkers}（共 ${agentCount} 席）`
+                : `Live working sessions ${activeAgents} / max ${maxConcurrentWorkers} (${agentCount} seats)`
+            }
+            onClick={() => onOpenRoster?.()}
+          >
             <span class="kpi-label">{uiT(lang, 'kpiConcurrency')}</span>
             <strong class={`kpi-val ${activeAgents >= maxConcurrentWorkers ? 'is-rose' : activeAgents > 0 ? 'is-mint' : ''}`}>
               {activeAgents}/{maxConcurrentWorkers}{' '}
-              <small>RUN · {agentCount}{lang === 'zh' ? ' 席' : ''}</small>
+              <small>{lang === 'zh' ? `运行中 · 共 ${agentCount} 席` : `RUN · ${agentCount} SEATS`}</small>
             </strong>
             <div class="kpi-rule">
               <i class={activeAgents >= maxConcurrentWorkers ? 'is-rose' : 'is-mint'} style={{ width: `${slotPct}%` }} />
@@ -302,10 +325,27 @@ export function TopBar(props: TopBarProps) {
             </div>
           </button>
 
-          <button type="button" class="kpi-cell is-clickable" onClick={() => onTab('reports')}>
+          <button
+            type="button"
+            class="kpi-cell is-clickable"
+            title={
+              lang === 'zh'
+                ? '统计口径：仅汇总实报会话 Token（token_usage / 实报会话），未上报留空，不按事件字符估算'
+                : 'Basis: reported session tokens only (token_usage); left empty when unreported, no event text estimation'
+            }
+            onClick={() => onTab('reports')}
+          >
             <span class="kpi-label">{uiT(lang, 'kpiTokens')}</span>
-            <strong class="kpi-val">
-              {formatTokensShort(totalTokens)} <small>{demo ? 'DEMO' : 'SESSION'}</small>
+            <strong class={`kpi-val ${hasReportedTokens ? '' : 'is-muted'}`}>
+              {hasReportedTokens ? (
+                <>
+                  {formatTokensShort(totalTokens!)} <small>{demo ? 'DEMO' : lang === 'zh' ? '实报' : 'REPORTED'}</small>
+                </>
+              ) : (
+                <>
+                  — <small>{lang === 'zh' ? '未上报 · 仅计实报' : 'UNREPORTED'}</small>
+                </>
+              )}
             </strong>
             <div class="kpi-rule">
               <i style={{ width: `${tokenPct}%` }} />

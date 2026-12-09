@@ -352,7 +352,7 @@ export async function startTmpaServer(
     lastDbPollAt = nowSec;
     repo.syncProjectConfig();
     const state = repo.getProjectState();
-    const events = repo.readEvents(0, 1000);
+    const events = repo.readLatestEvents(500);
     const sources: FreshnessSource[] = [
       { key: 'sqlite', label: 'SQLite', updatedAt: lastDbPollAt },
     ];
@@ -363,6 +363,8 @@ export async function startTmpaServer(
       ...state,
       events: events.items,
       nextEvent: events.next,
+      totalEvents: events.total,
+      latestEventN: events.latestN,
       pipeline: derivePipeline(state.tasks.tasks, state.verifyQueue),
       paneHealth: derivePaneHealth(state.team, state.tasks.tasks, events.items, state.panes, nowSec),
       matrix: deriveFeatureMatrix(state.plan, state.tasks.tasks),
@@ -1099,9 +1101,9 @@ export async function startTmpaServer(
 
             const orchStatus = snaps.find((s) => s.name === team.orchestrator!.name)?.status ?? 'idle';
             if (!wakeState || wakeState.orchestratorName !== team.orchestrator.name || wakeState.lang !== project.lang) {
-              const cur = repo.readEvents(0, 1000);
+              const cur = repo.readLatestEvents(1);
               wakeState = {
-                after: cur.next,
+                after: cur.latestN,
                 pending: [],
                 orchestratorName: team.orchestrator.name,
                 lang: project.lang,

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { snapshotAt } from '../src/core/derive.js';
+import { computeMilestoneProgress, countLiveWorkingSessions } from '../src/core/homeMetrics.js';
 import type { ChatAttachment, InboxSource, Language, PaneHealthRow, Task, VerifyItem } from '../src/types.js';
 import { HaloCoreCanvas } from './canvas/HaloCoreCanvas.js';
 import { CommandChat } from './components/CommandChat.js';
@@ -705,31 +706,29 @@ export function App() {
   const activePipeline = replaySnapshot ? replaySnapshot.pipeline : displayData?.pipeline;
   const hotIssuesCount =
     displayData?.issues?.filter((i) => !i.closed && (i.severity === 'blocker' || i.severity === 'high')).length ?? 0;
-  const activeExecTasks = activePipeline
-    ? activePipeline.working + activePipeline.dispatched + activePipeline.inReview
-    : 0;
-  const activeAgentsCount = Math.max(
-    displayData?.paneHealth.filter((p) => p.status === 'working').length ?? 0,
-    activeExecTasks,
-  );
+  // D9: Count concurrency strictly from live sessions actually in 'working' status (same source as Deputy Watcher).
+  const activeAgentsCount = countLiveWorkingSessions(displayData?.paneHealth ?? []);
   const openIssuesTotal = displayData?.issues?.filter((i) => !i.closed).length ?? 0;
   const rawVerifyQueueCount = displayData?.verifyQueue.filter((v) => v.status === 'pending').length ?? 0;
   const verifyPendingCount = activePipeline
     ? Math.max(rawVerifyQueueCount, activePipeline.you, activePipeline.verify)
     : rawVerifyQueueCount;
   const visibleTasksForKpi = replaySnapshot ? replaySnapshot.tasks : displayData?.tasks.tasks ?? [];
-  const doneTasksForKpi = visibleTasksForKpi.filter((t) => t.step === 'done').length;
-  const deliveryPctKpi = visibleTasksForKpi.length ? Math.round((doneTasksForKpi / visibleTasksForKpi.length) * 100) : 0;
-  const blockerCountKpi = displayData?.issues?.filter((i) => !i.closed && i.severity === 'blocker').length ?? 0;
+  const planItemsForKpi = displayData?.plan.items ?? [];
   const milestonesForKpi = displayData?.plan.milestones ?? [];
-  const currentMilestoneKpi =
-    milestonesForKpi.find((m) => visibleTasksForKpi.some((t) => t.milestoneId === m.id && t.step !== 'done'))?.id ??
-    milestonesForKpi[0]?.id ??
-    'M1';
+  // D8: Compute overall progress across ALL plan items + unlinked tasks and show readable milestone title.
+  const overallProgressKpi = computeMilestoneProgress(milestonesForKpi, planItemsForKpi, visibleTasksForKpi);
+  const doneTasksForKpi = overallProgressKpi.done;
+  const totalItemsForKpi = overallProgressKpi.total;
+  const deliveryPctKpi = overallProgressKpi.pct;
+  const blockerCountKpi = displayData?.issues?.filter((i) => !i.closed && i.severity === 'blocker').length ?? 0;
+  const currentMilestoneKpi = overallProgressKpi.primaryMilestone?.title ?? '';
+  // D12: Keep totalTokens null when no real usage has been reported instead of fabricating numbers.
   const tokTotal = displayData?.tokenUsage?.total;
-  const totalTokensKpi = tokTotal
+  const rawTokensSum = tokTotal
     ? tokTotal.input + tokTotal.cacheRead + tokTotal.cacheWrite + tokTotal.output
     : 0;
+  const totalTokensKpi: number | null = rawTokensSum > 0 ? rawTokensSum : null;
   const maxConcurrentWorkersKpi = displayData?.project.maxConcurrentWorkers ?? 3;
   const teamAgentsList = displayData
     ? [
@@ -772,7 +771,7 @@ export function App() {
               runtimeKind={displayData.project.runtime}
               branchName={gitBranch}
               pipeline={activePipeline}
-              totalTasks={visibleTasksForKpi.length}
+              totalTasks={totalItemsForKpi}
               doneTasks={doneTasksForKpi}
               currentMilestone={currentMilestoneKpi}
               agentCount={displayData.paneHealth.length}
@@ -850,6 +849,8 @@ export function App() {
                   paneHealth={displayData.paneHealth}
                   verifyQueue={displayData.verifyQueue}
                   events={displayData.events}
+                  totalEvents={displayData.totalEvents}
+                  latestEventN={displayData.latestEventN}
                   issues={displayData.issues}
                   tokenUsage={displayData.tokenUsage}
                   freshness={displayData.freshness}

@@ -14,6 +14,8 @@ import type { Event, ProjectState, WorkflowGatesReport } from '../../src/types.j
 export interface DashboardPayload extends ProjectState {
   events: Event[];
   nextEvent: number;
+  totalEvents?: number;
+  latestEventN?: number;
   pipeline: ReturnType<typeof derivePipeline>;
   paneHealth: ReturnType<typeof derivePaneHealth>;
   matrix: ReturnType<typeof deriveFeatureMatrix>;

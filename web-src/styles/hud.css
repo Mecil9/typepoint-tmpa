@@ -264,6 +264,8 @@ textarea {
   flex-direction: column;
   justify-content: center;
   gap: 2px;
+  min-width: 0;
+  overflow: hidden;
   border: none;
   border-right: 1px solid #16161e;
   background: transparent;
@@ -296,12 +298,23 @@ textarea {
 
 .kpi-val {
   font-family: var(--font-mono);
-  font-size: 18px;
+  font-size: 16px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.02em;
-  line-height: 1.15;
+  line-height: 1.2;
   color: #f4f4f6;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kpi-val .is-mint { color: var(--ok); }
+.kpi-val.is-muted { color: var(--text-muted); }
+.kpi-val-ellipsis small {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  font-weight: 500;
 }
 
 .kpi-val small {
@@ -2077,7 +2090,7 @@ textarea {
   height: 100%;
   min-height: 0;
   display: grid;
-  grid-template-rows: 1fr 37%;
+  grid-template-rows: 1fr minmax(352px, 42%);
   pointer-events: none;
 }
 
@@ -3509,3 +3522,668 @@ textarea {
 .micro-dot.uncompiled {
   background: rgba(245, 158, 11, 0.55);
 }
+
+/* =========================================================
+   D17 + D8-D12 Bottom 8-Cell Telemetry Grid Redesign
+   ========================================================= */
+.tcell {
+  background: #07070c;
+  padding: 9px 13px 8px;
+}
+
+.tcell-head {
+  height: 22px;
+  padding-bottom: 5px;
+  margin-bottom: 6px;
+  gap: 8px;
+}
+
+.tcell-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: #d6d6e2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tcell-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tcell-meta.is-mint { color: var(--ok); }
+
+.tcell-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 5px;
+  margin-top: auto;
+  border-top: 1px solid #161620;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.tcell-foot b { color: var(--text-secondary); font-weight: 600; }
+.tcell-foot .is-mint { color: var(--ok); }
+.tcell-foot .is-rose { color: var(--warn); }
+.tcell-foot .foot-ellipsis {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tcell-empty-inline {
+  padding: 12px 4px;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* Cell 1: Real-time Event Bus (D10) */
+.tcell-bus {
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.bus-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5px;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.bus-row {
+  display: grid;
+  grid-template-columns: 38px 34px 30px 1fr;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 2px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.035);
+  font-size: 10px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.bus-row:last-child { border-bottom: none; }
+.bus-row.is-new { animation: feedSlideIn 0.28s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.bus-row.is-clickable:hover { background: #101018; }
+
+.bus-n { color: var(--text-muted); font-size: 9.5px; }
+.bus-ts { color: #6c6c7e; font-size: 9px; }
+
+.bus-kind {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 15px;
+  border-radius: 3px;
+  font-size: 8.5px;
+  font-family: var(--font-sans);
+  border: 1px solid #262634;
+  background: #101018;
+  color: var(--text-secondary);
+}
+
+.bus-kind.is-dispatch {
+  border-color: rgba(147, 229, 198, 0.34);
+  color: var(--ok);
+  background: rgba(147, 229, 198, 0.08);
+}
+
+.bus-kind.is-progress {
+  border-color: rgba(196, 181, 253, 0.34);
+  color: var(--accent-secondary);
+  background: rgba(196, 181, 253, 0.08);
+}
+
+.bus-kind.is-rose {
+  border-color: rgba(229, 146, 182, 0.38);
+  color: var(--warn);
+  background: rgba(229, 146, 182, 0.1);
+}
+
+.bus-msg {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+}
+
+.bus-who {
+  color: #d6d6e2;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  flex-shrink: 0;
+}
+
+.bus-text {
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Cell 2: @deputy Watcher (D9) */
+.deputy-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4.5px;
+  min-height: 0;
+}
+
+.deputy-kv {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4.5px 8px;
+  border-radius: var(--radius-sm);
+  background: #0c0c13;
+  border: 1px solid #1b1b26;
+  font-size: 10px;
+}
+
+.deputy-k {
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+}
+
+.deputy-v {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.deputy-v.is-mint { color: var(--ok); }
+.deputy-v.is-amber { color: #fbbf24; }
+.deputy-v.is-rose { color: var(--warn); }
+
+.deputy-kv .slot-segs {
+  display: inline-flex;
+  gap: 2px;
+  align-items: center;
+}
+
+.deputy-kv .slot-segs i {
+  width: 5px;
+  height: 9px;
+  border-radius: 1.5px;
+  background: #1d1d28;
+  border: none;
+  display: block;
+}
+
+.deputy-kv .slot-segs i.is-mint {
+  background: var(--ok);
+  box-shadow: 0 0 5px rgba(147, 229, 198, 0.45);
+}
+
+.deputy-kv .slot-segs i.is-rose {
+  background: var(--warn);
+}
+
+.deputy-active-note {
+  font-size: 9px;
+  color: var(--text-muted);
+  padding: 0 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Cell 3: Focus Task & Worktree (D11) */
+.tcell-focus {
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.focus-step-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 9px;
+  font-family: var(--font-sans);
+  border: 1px solid #2a2a38;
+  background: #101018;
+  color: var(--text-secondary);
+}
+
+.focus-step-pill.is-mint {
+  border-color: rgba(147, 229, 198, 0.36);
+  background: rgba(147, 229, 198, 0.1);
+  color: var(--ok);
+}
+
+.focus-step-pill.is-rose {
+  border-color: rgba(229, 146, 182, 0.4);
+  background: rgba(229, 146, 182, 0.12);
+  color: var(--warn);
+}
+
+.focus-spec {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-height: 0;
+}
+
+.focus-task-title {
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: #0c0c14;
+  border: 1px solid #1e1e2a;
+}
+
+.spec-grid {
+  display: grid;
+  grid-template-columns: 54px 1fr;
+  row-gap: 3px;
+  column-gap: 8px;
+  padding: 0 2px;
+  font-size: 10px;
+  align-items: center;
+}
+
+.spec-k {
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 10px;
+}
+
+.spec-v {
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.spec-v.is-empty {
+  color: #565668;
+}
+
+.spec-v.is-mint { color: var(--ok); }
+
+/* Cell 4: Human Focus Verify pipeline ratio bar */
+.pipe-strip-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: auto;
+  padding-top: 5px;
+  border-top: 1px solid #161620;
+}
+
+.pipe-strip-wrap .pipe-mini-strip {
+  border-top: none;
+  padding-top: 0;
+  margin-top: 0;
+}
+
+.pipe-ratio-bar {
+  display: flex;
+  height: 3.5px;
+  border-radius: 99px;
+  overflow: hidden;
+  background: #161622;
+  gap: 2px;
+}
+
+.pipe-ratio-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+}
+
+/* Cell 5: Task Pipeline Routes */
+.tcell-routes {
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.route-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3.5px;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.route-list .route-row {
+  display: grid;
+  grid-template-columns: 34px 22px 1fr 58px 46px;
+  align-items: center;
+  gap: 5px;
+  padding: 3.5px 6px;
+  border-radius: var(--radius-sm);
+  background: #0b0b12;
+  border: 1px solid #171722;
+  font-size: 10px;
+}
+
+.route-list .route-row:hover {
+  background: #12121b;
+  border-color: #262636;
+}
+
+.route-list .route-pri {
+  font-style: normal;
+  font-size: 8.5px;
+  font-weight: 600;
+  text-align: center;
+  padding: 1px 0;
+  border-radius: 3px;
+  border: 1px solid #2a2a38;
+  color: var(--text-secondary);
+  background: #11111a;
+}
+
+.route-list .route-pri.is-p0 {
+  border-color: rgba(229, 146, 182, 0.45);
+  color: var(--warn);
+}
+
+.route-list .route-title {
+  display: block;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.route-owner {
+  font-size: 9.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
+}
+
+.route-owner.is-empty { color: #565668; }
+
+.route-list .route-step {
+  font-family: var(--font-sans);
+  font-size: 9px;
+  text-align: center;
+  padding: 1px 4px;
+  border-radius: 3px;
+  border: 1px solid #262634;
+  color: var(--text-secondary);
+  background: #101018;
+}
+
+.route-list .route-step.is-mint {
+  border-color: rgba(147, 229, 198, 0.35);
+  color: var(--ok);
+  background: rgba(147, 229, 198, 0.08);
+}
+
+.route-list .route-step.is-disp {
+  border-color: rgba(196, 181, 253, 0.36);
+  color: var(--accent-secondary);
+  background: rgba(196, 181, 253, 0.1);
+}
+
+.route-list .route-step.is-rose {
+  border-color: rgba(229, 146, 182, 0.4);
+  color: var(--warn);
+  background: rgba(229, 146, 182, 0.1);
+}
+
+/* Cell 6: Cost & Docs Sync (D12) */
+.tok-empty-card {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: #0b0b12;
+  border: 1px dashed #242434;
+  margin-bottom: 5px;
+}
+
+.tok-empty-head {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+}
+
+.tok-dash {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-muted);
+  line-height: 1;
+}
+
+.tok-empty-label {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.tok-basis {
+  font-family: var(--font-sans);
+  font-size: 9.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.tok-basis b { color: #b8b8ca; font-weight: 600; }
+
+.tok-basis-inline {
+  font-family: var(--font-sans);
+  font-size: 9px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+/* Cell 7: Agent Seats & Health (D12 + Full Names + Models) */
+.seat-list {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  overflow-y: auto;
+  padding-right: 3px;
+  margin-bottom: 4px;
+}
+
+.seat-row {
+  display: grid;
+  grid-template-columns: 8px minmax(82px, 1fr) minmax(72px, auto) 40px;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 6px;
+  border-radius: var(--radius-sm);
+  background: #0b0b12;
+  border: 1px solid #181822;
+  font-size: 10px;
+  flex-shrink: 0;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.seat-row:hover {
+  background: #12121b;
+  border-color: #2a2a38;
+}
+
+.seat-row.is-working {
+  border-color: rgba(147, 229, 198, 0.28);
+  background: rgba(147, 229, 198, 0.045);
+}
+
+.seat-row.is-bad {
+  border-color: rgba(229, 146, 182, 0.34);
+  background: rgba(229, 146, 182, 0.05);
+}
+
+.seat-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #555568;
+  display: inline-block;
+}
+
+.seat-dot.is-work {
+  background: var(--ok);
+  box-shadow: 0 0 6px rgba(147, 229, 198, 0.7);
+}
+
+.seat-dot.is-rose {
+  background: var(--warn);
+}
+
+.seat-name {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.seat-model {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--text-secondary);
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: #12121b;
+  border: 1px solid #222230;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 112px;
+  text-align: center;
+}
+
+.seat-model.is-empty {
+  color: #565668;
+  border-style: dashed;
+  background: transparent;
+}
+
+.seat-status {
+  font-family: var(--font-sans);
+  font-size: 9px;
+  text-align: right;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.seat-status.is-work { color: var(--ok); font-weight: 600; }
+.seat-status.is-amber { color: #fbbf24; }
+.seat-status.is-rose { color: var(--warn); font-weight: 600; }
+
+/* Cell 8: Milestones & Quality Gates (D8) */
+.ms-list {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  overflow-y: auto;
+  padding-right: 3px;
+  margin-bottom: 5px;
+}
+
+.ms-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2.5px;
+  flex-shrink: 0;
+}
+
+.ms-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+}
+
+.ms-title {
+  font-family: var(--font-sans);
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.ms-nums {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-size: 9px;
+  color: var(--text-muted);
+}
+
+.ms-nums b {
+  font-size: 9.5px;
+  color: var(--text-primary);
+  min-width: 26px;
+  text-align: right;
+}
+
+.ms-item .ms-bar {
+  height: 3.5px;
+  border-radius: 99px;
+  background: #171722;
+  overflow: hidden;
+}
+
+.ms-item .ms-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #93e5c6, #c4b5fd);
+}
+
+.ms-item .ms-bar i.is-zero { background: #2c2c3c; }
+.ms-item .ms-bar i.is-mint { background: var(--ok); }

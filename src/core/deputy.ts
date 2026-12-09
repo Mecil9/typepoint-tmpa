@@ -404,7 +404,7 @@ export class DeputyWatcher {
 
       // Phase 4: Honest Quiet-Time Patrol & On-Demand Triage Hook
       taskState = this.repo.getTasks();
-      const events: Event[] = this.repo.readEvents(0, 1000).items;
+      const events: Event[] = this.repo.readLatestEvents(500).items;
       panes = this.repo.listPaneSnapshots();
       snapByName = new Map(panes.map((s) => [s.name, s]));
       const paneHealth = derivePaneHealth(team, taskState.tasks, events, panes, now);

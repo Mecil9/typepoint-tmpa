@@ -11,6 +11,7 @@ import {
   type FrameCadenceMode,
   type InnerBubbleItem,
 } from '../../src/core/haloPerf.js';
+import { formatShortSessionId } from '../../src/core/homeMetrics.js';
 import {
   DEPUTY_RGB,
   ORCHESTRATOR_RGB,
@@ -108,6 +109,7 @@ interface BandCardHit {
   aEnd: number;
   agentName?: string | null;
   taskId?: number;
+  fullSessionId?: string | null;
 }
 
 interface FloatingCardHit {
@@ -201,6 +203,7 @@ interface RingSlotItem {
   taskId?: number;
   agentName: string | null;
   idLabel: string;
+  fullSessionId?: string | null;
   badge: string;
   title: string;
   meta: string;
@@ -1292,6 +1295,12 @@ export class HaloCoreCanvas {
     } else {
       this.canvas.style.cursor = 'crosshair';
     }
+    const hoverTitle = bHit?.fullSessionId
+      ? `${this.data.lang === 'zh' ? '会话 ID' : 'Session ID'}: ${bHit.fullSessionId}`
+      : '';
+    if (this.canvas.title !== hoverTitle) {
+      this.canvas.title = hoverTitle;
+    }
     this.wakeFromEvent();
   };
 
@@ -1305,6 +1314,9 @@ export class HaloCoreCanvas {
     this.hoveredNodeKey = null;
     this.hoveredController = null;
     this.canvas.style.cursor = 'crosshair';
+    if (this.canvas.title) {
+      this.canvas.title = '';
+    }
     if (this.opts.animationsEnabled === false) {
       this.requestStaticRender();
     }
@@ -1871,11 +1883,14 @@ export class HaloCoreCanvas {
           (ag.status === 'working' || useAbs ? 'working' : ag.status === 'blocked' ? 'blocked' : 'queued');
         const hSeed = hashSeed(ag.name);
 
+        const shortSid = formatShortSessionId(ag.paneId);
+
         items.push({
           key: `ag-${ag.name}`,
           taskId: task?.id ?? ag.currentTaskId ?? undefined,
           agentName: ag.name,
-          idLabel: `${(ag.kind ?? 'agent').toUpperCase()} · ${ag.runtime.toUpperCase()}${ag.paneId ? ` · ${ag.paneId}` : ''}`,
+          idLabel: `${(ag.kind ?? 'agent').toUpperCase()} · ${ag.runtime.toUpperCase()}${shortSid ? ` · ${shortSid.short}` : ''}`,
+          fullSessionId: shortSid?.full ?? null,
           badge,
           title: `@${ag.name} · ${ag.role}`,
           meta: handoffMeta,
@@ -3962,6 +3977,7 @@ export class HaloCoreCanvas {
         aEnd: aBot,
         agentName: item.agentName,
         taskId: item.taskId,
+        fullSessionId: item.fullSessionId ?? null,
       });
 
       const rgb = item.accentRgb;

@@ -1,0 +1,245 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import { deriveLiveTokenUsage } from '../src/core/derive.js';
+import {
+  buildSortedSeatRows,
+  computeMilestoneProgress,
+  countLiveWorkingSessions,
+  deriveFocusTaskDisplay,
+  formatEventTimeShort,
+  formatSeatModelShort,
+  formatShortSessionId,
+} from '../src/core/homeMetrics.js';
+import { HubRepository } from '../src/db/repository.js';
+import { startTmpaServer } from '../src/server/http.js';
+import type { Agent, Event, Milestone, PaneHealthRow, PlanItem, Task, TeamState } from '../src/types.js';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = 'tmpa-home-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('D7-D12 & D17 homepage telemetry fixes', () => {
+  it('D7: truncates long session IDs to first 8 chars while preserving full raw ID for hover', () => {
+    const sid = formatShortSessionId('orca_session_id:2ecfe301-9a0c-41d9-ac40-aa421f1ba303');
+    assert.deepEqual(sid, {
+      short: '2ecfe301',
+      full: 'orca_session_id:2ecfe301-9a0c-41d9-ac40-aa421f1ba303',
+    });
+
+    assert.deepEqual(formatShortSessionId('%42'), { short: '%42', full: '%42' });
+    assert.equal(formatShortSessionId('   '), null);
+    assert.equal(formatShortSessionId(null), null);
+  });
+
+  it('D8: computes milestone and overall progress across all plan items plus unlinked tasks with readable titles', () => {
+    const milestones: Milestone[] = [
+      { id: 'm1', title: 'Milestone 1: Foundations', due: null },
+      { id: 'm2', title: 'Milestone 2: Compatibility', due: null },
+      { id: 'm3', title: 'Milestone 3: Core Delivery', due: null },
+    ];
+    const planItems: PlanItem[] = [
+      { id: 'f1', externalId: null, kind: 'feature', title: 'Done 1', priority: 'P1', milestone: 'm1', source: null, acceptanceCriteria: null, status: 'done', taskId: null },
+      { id: 'f2', externalId: null, kind: 'feature', title: 'Done 2', priority: 'P1', milestone: 'm3', source: null, acceptanceCriteria: null, status: 'done', taskId: null },
+      { id: 'f3', externalId: null, kind: 'feature', title: 'Done 3', priority: 'P1', milestone: 'm3', source: null, acceptanceCriteria: null, status: 'done', taskId: null },
+      { id: 'f4', externalId: null, kind: 'feature', title: 'Open 4', priority: 'P1', milestone: 'm3', source: null, acceptanceCriteria: null, status: 'open', taskId: 10 },
+      { id: 'f5', externalId: null, kind: 'feature', title: 'Open 5', priority: 'P1', milestone: 'm2', source: null, acceptanceCriteria: null, status: 'open', taskId: 11 },
+      { id: 'f6', externalId: null, kind: 'feature', title: 'Unassigned done', priority: 'P2', milestone: null, source: null, acceptanceCriteria: null, status: 'done', taskId: null },
+    ];
+    const tasks: Task[] = [
+      { id: 10, title: 'Work on f4', agent: null, step: 'working', since: 100, planItemId: 'f4', milestoneId: 'm3', priority: 'P1', acceptanceCriteria: null, externalId: null, history: [] },
+      { id: 11, title: 'Work on f5', agent: null, step: 'queued', since: 100, planItemId: 'f5', milestoneId: 'm2', priority: 'P1', acceptanceCriteria: null, externalId: null, history: [] },
+      { id: 12, title: 'Ad-hoc unlinked task', agent: null, step: 'queued', since: 100, planItemId: null, milestoneId: 'm3', priority: 'P2', acceptanceCriteria: null, externalId: null, history: [] },
+    ];
+
+    const progress = computeMilestoneProgress(milestones, planItems, tasks);
+    // Total = 6 planItems + 1 unlinked task = 7; Done = 4 (f1, f2, f3, f6)
+    assert.equal(progress.total, 7);
+    assert.equal(progress.done, 4);
+    assert.equal(progress.pct, 57);
+    assert.equal(progress.completedMilestones, 1);
+    assert.equal(progress.activeMilestones, 2);
+    // Primary milestone is active in-progress m3 (not completed m1 and not 0% m2)
+    assert.equal(progress.primaryMilestone?.id, 'm3');
+    assert.equal(progress.primaryMilestone?.title, 'Milestone 3: Core Delivery');
+    // m3 has 3 planItems (2 done) + 1 unlinked task (0 done) = 2/4 = 50% (NOT 0/2!)
+    assert.equal(progress.primaryMilestone?.done, 2);
+    assert.equal(progress.primaryMilestone?.total, 4);
+    assert.equal(progress.primaryMilestone?.pct, 50);
+  });
+
+  it('D9: counts concurrency strictly by live working sessions', () => {
+    const panes: PaneHealthRow[] = [
+      { name: 'controller', role: 'Lead', kind: 'claude', runtime: 'orca', model: null, paneId: 'p1', status: 'working', currentTaskId: null, currentTaskTitle: null, lastEventAt: null, lastDeliveredAt: null, quietMinutes: null, quietLevel: 'ok', interrupted: null },
+      { name: 'dev-a', role: 'Dev', kind: 'codex', runtime: 'orca', model: null, paneId: 'p2', status: 'idle', currentTaskId: 1, currentTaskTitle: 'T1', lastEventAt: null, lastDeliveredAt: null, quietMinutes: null, quietLevel: 'ok', interrupted: null },
+      { name: 'dev-b', role: 'Dev', kind: 'claude', runtime: 'orca', model: null, paneId: 'p3', status: 'working', currentTaskId: 2, currentTaskTitle: 'T2', lastEventAt: null, lastDeliveredAt: null, quietMinutes: null, quietLevel: 'ok', interrupted: null },
+    ];
+    assert.equal(countLiveWorkingSessions(panes), 2);
+  });
+
+  it('D10: readLatestEvents and /api/state return events past #1000 with accurate totalEvents and latestEventN', async () => {
+    const dir = makeTempDir();
+    const repo = HubRepository.init(dir, { name: 'events-1250', runtime: 'mcp', autoDispatch: false });
+    try {
+      repo.transaction(() => {
+        const stmt = repo.db.prepare(
+          `INSERT INTO events (ts, who, kind, text, task, to_actor, file) VALUES (?, ?, ?, ?, NULL, NULL, NULL)`,
+        );
+        for (let i = 1; i <= 1250; i += 1) {
+          stmt.run(1700000000 + i, 'bot', 'note', `Event message #${i}`);
+        }
+      });
+
+      const latest = repo.readLatestEvents(500);
+      assert.equal(latest.total, 1250);
+      assert.equal(latest.latestN, 1250);
+      assert.equal(latest.items.length, 500);
+      assert.equal(latest.items[0].n, 751);
+      assert.equal(latest.items.at(-1)?.n, 1250);
+    } finally {
+      repo.close();
+    }
+
+    const handle = await startTmpaServer(dir, {
+      port: 0,
+      deputyIntervalMs: 0,
+      watchdogIntervalMs: 0,
+      dbSyncIntervalMs: 0,
+    });
+    try {
+      const res = await fetch(`${handle.url}/api/state`);
+      assert.equal(res.status, 200);
+      const payload = (await res.json()) as {
+        events: Event[];
+        nextEvent: number;
+        totalEvents: number;
+        latestEventN: number;
+      };
+      assert.equal(payload.totalEvents, 1250);
+      assert.equal(payload.latestEventN, 1250);
+      assert.equal(payload.nextEvent, 1250);
+      assert.equal(payload.events.at(-1)?.n, 1250);
+      assert.equal(payload.events.at(-1)?.text, 'Event message #1250');
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it('D11: deriveFocusTaskDisplay leaves unset fields null instead of fabricating defaults', () => {
+    const milestones: Milestone[] = [{ id: 'm5', title: 'Node 5: Advanced Features', due: null }];
+    const emptyTask: Task = {
+      id: 155,
+      title: 'Unassigned feature task',
+      agent: null,
+      step: 'working',
+      since: 100,
+      planItemId: null,
+      milestoneId: 'm5',
+      priority: 'P2',
+      acceptanceCriteria: null,
+      externalId: null,
+      worktreePath: null,
+      worktreeBranch: null,
+      history: [],
+    };
+    const emptyDisplay = deriveFocusTaskDisplay(emptyTask, milestones, [], [], []);
+    assert.equal(emptyDisplay.worktree, null);
+    assert.equal(emptyDisplay.owner, null);
+    assert.equal(emptyDisplay.latestFile, null);
+    assert.equal(emptyDisplay.latestLog, null);
+    assert.equal(emptyDisplay.milestoneTitle, 'Node 5: Advanced Features');
+
+    const populatedTask: Task = {
+      ...emptyTask,
+      agent: 'dev-1',
+      worktreeBranch: 'feat/task-155',
+    };
+    const events: Event[] = [
+      { n: 1, ts: 120, who: 'dev-1', kind: 'progress', text: 'Implemented parser', task: 155, to: null, file: 'src/parser.ts' },
+    ];
+    const populatedDisplay = deriveFocusTaskDisplay(populatedTask, milestones, events, [], []);
+    assert.equal(populatedDisplay.worktree, 'feat/task-155');
+    assert.equal(populatedDisplay.owner, 'dev-1');
+    assert.equal(populatedDisplay.latestFile, 'src/parser.ts');
+    assert.equal(populatedDisplay.latestLog, 'Implemented parser');
+  });
+
+  it('D12: never fabricates token usage from event logs, sorts active seats first, and keeps empty models null', () => {
+    const team: TeamState = {
+      orchestrator: {
+        name: 'controller',
+        role: 'Lead',
+        kind: 'claude',
+        runtime: 'orca',
+        model: 'Claude Opus',
+        permission: 'default',
+        review: false,
+        pane: 'p1',
+        session: 's1',
+        createdBy: 'user',
+      },
+      agents: [
+        {
+          name: 'advisor',
+          role: 'Advisor',
+          kind: 'codex',
+          runtime: 'orca',
+          model: 'Codex gpt-6.2-astra high',
+          permission: 'default',
+          review: false,
+          pane: 'p2',
+          session: 's2',
+          createdBy: 'user',
+        },
+        {
+          name: 'nomodel-worker',
+          role: 'Worker',
+          kind: 'pi',
+          runtime: 'orca',
+          model: null,
+          permission: 'default',
+          review: false,
+          pane: 'p3',
+          session: 's3',
+          createdBy: 'user',
+        },
+      ],
+    };
+    const chattyEvents: Event[] = [
+      { n: 1, ts: 100, who: 'controller', kind: 'note', text: 'Long status update text '.repeat(40), task: null, to: null, file: null },
+      { n: 2, ts: 101, who: 'advisor', kind: 'note', text: 'Another long update '.repeat(40), task: null, to: null, file: null },
+    ];
+    // With stored === null and no reported estimatedTokens, deriveLiveTokenUsage MUST return null
+    assert.equal(deriveLiveTokenUsage(null, team, chattyEvents, []), null);
+
+    const panes: PaneHealthRow[] = [
+      { name: 'advisor', role: 'Advisor', kind: 'codex', runtime: 'orca', model: 'Codex gpt-6.2-astra high', paneId: 'p2', status: 'idle', currentTaskId: null, currentTaskTitle: null, lastEventAt: null, lastDeliveredAt: null, quietMinutes: null, quietLevel: 'ok', interrupted: null },
+      { name: 'nomodel-worker', role: 'Worker', kind: 'pi', runtime: 'orca', model: null, paneId: 'p3', status: 'working', currentTaskId: null, currentTaskTitle: null, lastEventAt: null, lastDeliveredAt: null, quietMinutes: null, quietLevel: 'ok', interrupted: null },
+      { name: 'controller', role: 'Lead', kind: 'claude', runtime: 'orca', model: 'Claude Opus', paneId: 'p1', status: 'working', currentTaskId: null, currentTaskTitle: null, lastEventAt: null, lastDeliveredAt: null, quietMinutes: null, quietLevel: 'ok', interrupted: null },
+    ];
+    const allAgents: Agent[] = [team.orchestrator!, ...team.agents];
+    const seats = buildSortedSeatRows(panes, allAgents);
+    assert.deepEqual(
+      seats.map((s) => s.pane.name),
+      ['nomodel-worker', 'controller', 'advisor'],
+    );
+    assert.equal(seats[0].modelShort, null);
+    assert.equal(seats[1].modelShort, 'Claude Opus');
+    assert.equal(seats[2].modelShort, 'gpt-6.2-astra');
+    assert.equal(formatSeatModelShort('pi · DeepSeek v4 flash'), 'DeepSeek v4');
+    assert.equal(formatSeatModelShort(''), null);
+    assert.match(formatEventTimeShort(1796813553.7), /^\d{2}:\d{2}$/);
+  });
+});
