@@ -508,7 +508,7 @@ export class TmpaMcpHandler {
             result: {
               protocolVersion: '2024-11-05',
               capabilities: { tools: {} },
-              serverInfo: { name: 'typepoint-tmpa', version: '0.1.5' },
+              serverInfo: { name: 'typepoint-tmpa', version: '0.1.6' },
             },
           };
         case 'ping':

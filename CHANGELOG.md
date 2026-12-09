@@ -4,24 +4,34 @@
 
 ---
 
-## [Unreleased]
+## [0.1.6] - 2026-12-09
 
-### 新增：Orca 运行底座（`--runtime orca`）
-- **`OrcaAdapter` 正式实现**（`src/runtime/orca.ts`）：取代原先抛 `orca_adapter_reserved` 的空壳，全部通过本机 `orca` CLI 的 `--json` 信封驱动：
-  - `splitPane` 解析项目根目录对应的 Orca 工作区（未登记时 `orca repo add`），返回待启动槽位；`startAgent` 用 `orca agent launch --surface terminal` 启动代理并回传真实终端句柄，角色 brief 随 `--prompt` 一并下发；
-  - `sendPrompt` 走 `orca orchestration send`（对话型代理走 `orca agent send`）；`getStatus` / `listPanes` 合并 `orca terminal show|list` 与 `orca agent list`（`waiting`/`blocked`→`blocked`，`done`→`idle`，启动菜单 `agentWait`→`blocked`）；
-  - `renamePane` → `orca terminal rename`；`closePane` → `orca terminal close --terminal`（只关单个终端）；`notify` → `orca worktree set --comment --unread`。
-  - 做不到的明确报错：未安装的代理（`agent_not_installed`）、往已有面板里再启动代理（`unsupported`）、对未启动槽位发消息/改名（`agent_not_started`）、关闭对话型代理（`unsupported`）；无法透传的 CLI 参数以警告返回。
-- **`RuntimeAdapter.startAgent` 扩展**：可选 `initialPrompt`，可返回 `{ paneId, promptDelivered, warnings }`；编排器据此持久化真实面板 ID，brief 已随启动送达时不再重复发送。
-- **编排链路去除 Orca 跳过逻辑**：`applyTeamProposal`、`continueSession`、`@deputy`、Web 收件箱唤醒均按普通底座处理 `orca` 成员。
-- **`tmpa doctor` 识别 Orca**：新增 `multiplexers.orca` 与 `hosts.orca`（是否运行在 Orca 会话内），在 Orca 会话内且 CLI 可用时推荐 `orca` 底座。
-- **CLI `tmpa dispatch` 唤醒成员面板**：与 MCP `tmpa_dispatch` 共用 `promptMemberForDispatch`，输出 `panePrompted` / `panePromptError`，可用 `--no-prompt` 关闭。
+### 新增与重大改进
 
-### 修复
-- `continueSession` 按适配器实例匹配实时面板，而 `selectRuntime()` 每次返回新实例，导致未注入适配器时 herdr / tmux / orca 成员一律被判为「面板丢失」；现按底座类型缓存适配器。
+#### 1. Orca 运行底座与实时成员路由同步
+- **`OrcaAdapter` 正式实现**（`src/runtime/orca.ts`）：完整接入本机 `orca` CLI（`splitPane` / `startAgent` / `sendPrompt` / `getStatus` / `listPanes` / `renamePane` / `closePane` / `notify`），支持终端型与对话型（`orca_session_id:`）代理。
+- **实时成员会话与模型同步**（`src/core/memberRouting.ts`、`src/core/config.ts`）：新增可选项目配置 `memberRoutingFile` 与 `memberNameAliases`，按文件变更自动同步轮换后的会话 ID 与最新模型标签，立即清理旧会话的缺失快照；`AgentKind` 扩展支持 `antigravity` / `agy` / `grok`。
+- **`observe` / `orchestrate` 双模式与 `tmpa init --attach`**：接入已有项目默认 `observe`（`autoDispatch: false`）绝不自动派单；支持一键挂载已有代码库并自动探测 Git 仓、图/原型、知识库与测试卡目录。
+
+#### 2. 首页性能、视觉与交互全面升级
+- **Halo 环形星图深度优化**：`HaloCoreCanvas` 网格分桶互斥物理、静止休眠降帧、认领动画并发排队、顶栏「动画 开/关」持久化开关，60 FPS 流畅运行；大尺寸分层任务气泡（已领/进行中按负责成员着色贴近环壁、未领排队居中外层），过滤已完成聚合球。
+- **底部八格与状态语义统一**：重构底部 8 个遥测格，支持 1280–2560 响应式布局；顶栏展示当前里程碑进度；任务按负责人分组并区分「待分派」；统一色彩语义——正常运行为绿，久未回报以独立琥珀黄徽章标明「X 分钟无回报」，红色仅保留给真正 `blocked` 或异常缺失会话；统一融合 9 个导航 Tab 到首页顶栏。
+- **盘活「聚焦任务 & Worktree」与「人类聚焦验收」**：Cell 3 支持智能聚焦排序、`‹ k/n ›` 切换与实时 Git Worktree 列表；Cell 4 混排验收任务、交互式现场测试卡与自动发现的确认稿。
+
+#### 3. 中枢内原型确认闭环 & 现场测试卡
+- **站内原型确认评审与深链接**：支持 `#/pages/proto/<filename>` 深链接直达、Mac/Windows 与浅/深色切换、自动识别页内 `.q` 逐题控件与就地提交；修复后台同步导致 iframe 刷新跳顶，以及服务重启后 `X-TMPA-Token` 过期自动刷新重试。
+- **确认意见可靠投递与转交回显**：提交确认/退回自动写入 `orchestrator_inbox` 并广播 SSE；新增拉取与签收转交全套接口（HTTP `GET /api/prototype-reviews?undelivered=1`、`POST /api/prototype-reviews/ack`、`POST /api/inbox/pull`；CLI `tmpa prototype pull|ack`、`tmpa inbox pull|reply`；MCP `tmpa_prototype_pull`、`tmpa_prototype_ack`）；页面实时显示「待总控签收 / 总控已签收 / 已转给 @面板」。
+- **交互式现场测试卡**：新增 `field_test_cards` 表与通用 Markdown 测试卡解析，支持逐步勾选、整卡判定与事件回写。
+
+#### 4. 多源配置、报告分页、知识库图谱与通用导入
+- **多源项目配置**：支持配置多个 `gitRepos`、`diagramDirs`、`prototypeDirs`（递归扫描与安全目录内软链）及 `kbRoots`；「原型」与「功能图」严格分栏，空页提供清晰的配置引导；重构 Git Graph 为多分支泳道与 `+N` 折叠提交视图。
+- **报告元数据分页 & 千亿级 Token 统计**：`/api/state` 不再内嵌报告正文，`/api/reports` 支持按五类（日报/周报/月报/项目进度/事件日报）分页与按需拉正文；BigInt 精度统计支持千亿/万亿级 Token 不溢出。
+- **知识库 Canvas 聚类图谱**：默认展示引用前 150 节点按类别分簇，支持搜索与点选邻居高亮。
+- **通用导入格式 `ImportBundleV1` & 接入文档**：覆盖计划、里程碑、任务、问题、事件、知识库、报告、Token、页面进度、测试卡、目标与数据源（见 `docs/IMPORT-FORMAT.md`），补充中英文《已有项目接入指南》，并提供 `examples/importers/typepoint-legacy/` 独立示例转换器。
+- **核心能力扩展**：并发上限提升至 32、成员名支持中文、计划编译负载均衡分配测试审查人、门禁路径可配置、计划页支持 `planItemId` 关联与配置写入项目目标。
 
 ### 验证
-- 新增 `test/orca.test.ts`（有状态的假 `orca` CLI，5 个用例），全量 19 suites / 70 tests 通过；并在本机 Orca 1.4.300 上完成 `init --runtime orca → team apply → dispatch` 真机冒烟。
+- 全量 23 suites / **132 tests** 全部通过（覆盖 Orca 适配器、并发/门禁/导入、报告分页、BigInt Token、原型评审与转交闭环、成员路由同步与卡片语义等）。
 
 ---
 
