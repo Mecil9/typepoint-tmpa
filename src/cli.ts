@@ -922,6 +922,30 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
           }
           return 0;
         }
+        if (sub === 'show') {
+          const target = positional[2] ?? (typeof flags.id === 'string' ? flags.id : typeof flags.file === 'string' ? flags.file : '');
+          if (!target) {
+            process.stderr.write('Usage: tmpa prototype show <id-or-filename> [--json]\n');
+            return 1;
+          }
+          const review = repo.findPrototypeReviewByIdOrFile(target);
+          if (!review) {
+            process.stderr.write(`Prototype review not found: ${target}\n`);
+            return 1;
+          }
+          if (asJson) {
+            process.stdout.write(JSON.stringify({ review }, null, 2) + '\n');
+          } else {
+            process.stdout.write(`${review.id} [${review.status}] ${review.title} (${review.filePath})\n`);
+            if (review.overallNote) process.stdout.write(`  Overall: ${review.overallNote}\n`);
+            for (const b of review.blockNotes) {
+              process.stdout.write(
+                `  - ${b.blockId} (${b.blockTitle}): ${b.decision === 'comment' ? '要改' : '照建议'}${b.note ? ` — ${b.note}` : ''}\n`,
+              );
+            }
+          }
+          return 0;
+        }
         if (sub === 'list') {
           let items = repo.listPrototypeReviews();
           if (typeof flags.status === 'string') {
@@ -936,7 +960,7 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
           }
           return 0;
         }
-        process.stderr.write('Usage: tmpa prototype <list|register> ...\n');
+        process.stderr.write('Usage: tmpa prototype <list|show|register> ...\n');
         return 1;
       } finally {
         repo.close();

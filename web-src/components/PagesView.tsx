@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { getPagesEmptyGuide } from '../../src/core/emptyGuides.js';
+import { buildProtoDeepHash } from '../../src/core/hashRoute.js';
 import type {
   DiagramItem,
   DiagramSourceMeta,
@@ -19,6 +20,8 @@ interface PagesViewProps {
   prototypeReviews?: PrototypeReview[];
   initialReviewId?: string | null;
   onConsumeInitialReviewId?: () => void;
+  initialProtoFile?: string | null;
+  onConsumeInitialProtoFile?: () => void;
   lang: Language;
   fetchPrototypes?: () => Promise<{ items: DiagramItem[]; sources: DiagramSourceMeta[]; configured: boolean }>;
   onSubmitPrototypeReview?: (payload: {
@@ -39,6 +42,17 @@ interface PagesViewProps {
 type ViewMode = 'reviews' | 'prototypes' | 'progress';
 type PreviewPlatform = 'mac' | 'windows';
 type PreviewTheme = 'light' | 'dark';
+
+interface NativeQuestionItem {
+  blockId: string;
+  blockTitle: string;
+  sectionId: string;
+  decision: 'approve' | 'comment';
+  explicitlyChosen: boolean;
+  note: string;
+}
+
+const CHANGE_VALUE_RE = /要改|有意见|修改|不同意|change|comment|reject|no/i;
 
 function formatLocalDeliveryTime(tsSec: number): string {
   if (!Number.isFinite(tsSec) || tsSec <= 0) return '—';
@@ -62,6 +76,12 @@ function protoStatusBadgeCls(status: PrototypeReviewStatus): string {
   return 'verify';
 }
 
+function pathBasename(p: string): string {
+  const clean = p.replace(/\\/g, '/').replace(/\/+$/, '');
+  const idx = clean.lastIndexOf('/');
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
+
 function buildAutoIdForPrototype(proto: DiagramItem): string {
   const stem = (proto.relPath ?? proto.name)
     .replace(/\.html?$/i, '')
@@ -69,6 +89,13 @@ function buildAutoIdForPrototype(proto: DiagramItem): string {
     .replace(/\//g, '__')
     .slice(0, 72);
   return `proto:${stem}`;
+}
+
+function matchesProtoFileTarget(candidatePath: string, target: string): boolean {
+  const c = candidatePath.trim().toLowerCase();
+  const t = target.trim().toLowerCase();
+  if (!c || !t) return false;
+  return c === t || pathBasename(c) === t || c.endsWith(`/${t}`);
 }
 
 /**
@@ -99,7 +126,6 @@ function applyPreviewEnvToIframe(
     root.classList.toggle('os-mac', platform === 'mac');
     root.classList.toggle('os-windows', platform === 'windows');
 
-    // Sync any native platform/theme toggle controls if the prototype exposes standard data attributes.
     const platBtn = doc.querySelector<HTMLElement>(
       `[data-platform-switch="${platform}"], [data-os-switch="${platform}"], button[data-platform="${platform}"]`,
     );
@@ -107,8 +133,6 @@ function applyPreviewEnvToIframe(
       platBtn.click();
     }
 
-    // Inject lightweight fallback theme variables only when the prototype relies solely on
-    // @media (prefers-color-scheme: dark) and does not explicitly handle [data-theme].
     let bridge = doc.getElementById('tmpa-preview-env-bridge') as HTMLStyleElement | null;
     if (!bridge) {
       bridge = doc.createElement('style');
@@ -124,6 +148,30 @@ function applyPreviewEnvToIframe(
       :root[data-platform="mac"] body { font-family: ${fontFamily}; }
       :root[data-theme="dark"] { color-scheme: dark; }
       :root[data-theme="light"] { color-scheme: light; }
+      .tmpa-hub-submit-box {
+        border: 1px solid rgba(31, 91, 255, 0.45);
+        background: rgba(31, 91, 255, 0.08);
+        border-radius: 8px;
+        padding: 14px 16px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .tmpa-hub-submit-box h3 { margin: 0 0 4px; font-size: 15px; }
+      .tmpa-hub-submit-box p { margin: 0; font-size: 12.5px; opacity: 0.82; }
+      .tmpa-hub-submit-btn {
+        font: inherit;
+        font-weight: 600;
+        padding: 8px 18px;
+        border-radius: 6px;
+        border: 0;
+        background: #1a9b4b;
+        color: #fff;
+        cursor: pointer;
+      }
+      .tmpa-hub-submit-btn:hover { filter: brightness(1.08); }
     `;
   } catch {
     // Ignore sandbox/cross-origin errors
@@ -131,8 +179,7 @@ function applyPreviewEnvToIframe(
 }
 
 /**
- * Auto-detect reviewable sections (blocks) inside a loaded confirmation HTML page
- * so users can leave per-block feedback without manual section registration.
+ * Auto-detect reviewable sections (blocks) inside a loaded confirmation HTML page.
  */
 function extractSectionsFromIframe(iframe: HTMLIFrameElement | null): PrototypeSectionRef[] {
   if (!iframe) return [];
@@ -151,16 +198,12 @@ function extractSectionsFromIframe(iframe: HTMLIFrameElement | null): PrototypeS
       out.push({ id: cleanId, title: cleanTitle.slice(0, 80) });
     };
 
-    // 1. Prefer explicit `section.sc[id]` or `section[id]` with `h2`
     const sections = doc.querySelectorAll<HTMLElement>('section.sc[id], main section[id], article[id]');
     for (const sec of Array.from(sections)) {
       const h = sec.querySelector('h2, h3');
-      if (h?.textContent) {
-        push(sec.id, h.textContent);
-      }
+      if (h?.textContent) push(sec.id, h.textContent);
     }
 
-    // 2. Fallback: navigation anchor pills (`.flow a[href^="#"]`)
     if (out.length === 0) {
       const links = doc.querySelectorAll<HTMLAnchorElement>('.flow a[href^="#"], nav a[href^="#"]');
       for (const a of Array.from(links)) {
@@ -170,19 +213,153 @@ function extractSectionsFromIframe(iframe: HTMLIFrameElement | null): PrototypeS
       }
     }
 
-    // 3. Fallback: top-level h2 elements inside main/body
     if (out.length === 0) {
       const headings = doc.querySelectorAll<HTMLElement>('main h2, body > h2');
       headings.forEach((h, idx) => {
         const id = h.id || h.closest('[id]')?.id || `sec-${idx + 1}`;
-        if (!h.id && !h.closest('[id]')) {
-          h.id = id;
-        }
+        if (!h.id && !h.closest('[id]')) h.id = id;
         if (h.textContent) push(id, h.textContent);
       });
     }
 
     return out.slice(0, 24);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Read live question widgets (`.q` / `[data-question]` with radio choices + textarea)
+ * directly from the loaded confirmation HTML iframe.
+ */
+function readNativeQuestionsFromDoc(doc: Document): NativeQuestionItem[] {
+  const nodes = Array.from(doc.querySelectorAll<HTMLElement>('.q, [data-question]')).filter(
+    (el) => el.querySelectorAll('input[type="radio"]').length >= 2,
+  );
+  if (nodes.length === 0) return [];
+
+  return nodes.map((el, idx) => {
+    const radios = Array.from(el.querySelectorAll<HTMLInputElement>('input[type="radio"]'));
+    const k = el.dataset.k || el.dataset.question || radios[0]?.name || `Q${idx + 1}`;
+    const section = el.closest<HTMLElement>('section[id], article[id]');
+    const sectionId = section?.id || '';
+    const promptText = el.querySelector('p')?.textContent?.replace(/\s+/g, ' ').trim() || '';
+    const shortPrompt = promptText.replace(/^[①②③④⑤⑥⑦⑧⑨⑩\d.\s]+/, '').slice(0, 56);
+    const blockTitle = shortPrompt ? `${k} · ${shortPrompt}` : k;
+
+    const checked = radios.find((r) => r.checked) ?? null;
+    const isChange = checked ? CHANGE_VALUE_RE.test(checked.value) : false;
+    const ta = el.querySelector<HTMLTextAreaElement>('textarea');
+    const note = (ta?.value ?? '').trim();
+
+    return {
+      blockId: k,
+      blockTitle,
+      sectionId,
+      decision: isChange ? 'comment' : 'approve',
+      explicitlyChosen: checked !== null,
+      note,
+    };
+  });
+}
+
+/**
+ * Hydrate saved DB answers back into the iframe's native `.q` radio controls & textareas,
+ * replace the obsolete "复制结果" section with an in-hub submit card, and attach live listeners.
+ */
+function bindNativeQuestionsInIframe(
+  iframe: HTMLIFrameElement | null,
+  savedBlocks: PrototypeBlockFeedback[],
+  onChange: (items: NativeQuestionItem[]) => void,
+  onRequestSubmit: () => void,
+  lang: Language,
+): NativeQuestionItem[] {
+  if (!iframe) return [];
+  try {
+    const doc = iframe.contentDocument;
+    if (!doc) return [];
+
+    const qNodes = Array.from(doc.querySelectorAll<HTMLElement>('.q, [data-question]')).filter(
+      (el) => el.querySelectorAll('input[type="radio"]').length >= 2,
+    );
+    if (qNodes.length === 0) return [];
+
+    const savedById = new Map(savedBlocks.map((b) => [b.blockId, b]));
+
+    // 1. Hydrate previously persisted answers from hub.db into the iframe DOM
+    for (let idx = 0; idx < qNodes.length; idx += 1) {
+      const el = qNodes[idx];
+      const radios = Array.from(el.querySelectorAll<HTMLInputElement>('input[type="radio"]'));
+      const k = el.dataset.k || el.dataset.question || radios[0]?.name || `Q${idx + 1}`;
+      const ta = el.querySelector<HTMLTextAreaElement>('textarea');
+      const saved = savedById.get(k);
+
+      if (saved) {
+        const targetRadio =
+          saved.decision === 'comment'
+            ? radios.find((r) => CHANGE_VALUE_RE.test(r.value)) ?? radios[1]
+            : radios.find((r) => !CHANGE_VALUE_RE.test(r.value)) ?? radios[0];
+        if (targetRadio) {
+          targetRadio.checked = true;
+        }
+        el.classList.toggle('change', saved.decision === 'comment');
+        if (ta) {
+          ta.value = saved.note ?? '';
+        }
+      }
+
+      // Bind live sync listeners (guard with dataset flag so we never double-bind)
+      if (!el.dataset.tmpaBound) {
+        el.dataset.tmpaBound = '1';
+        for (const r of radios) {
+          r.addEventListener('change', () => {
+            el.classList.toggle('change', CHANGE_VALUE_RE.test(r.value));
+            onChange(readNativeQuestionsFromDoc(doc));
+          });
+        }
+        if (ta) {
+          ta.addEventListener('input', () => {
+            onChange(readNativeQuestionsFromDoc(doc));
+          });
+        }
+      }
+    }
+
+    // 2. Replace the obsolete "复制结果，贴回中枢对话" section (#done / .done) with a direct In-Hub Submit card
+    const doneEl = doc.querySelector<HTMLElement>('#done, section.done');
+    if (doneEl && !doneEl.dataset.tmpaReplaced) {
+      doneEl.dataset.tmpaReplaced = '1';
+      doneEl.innerHTML = `
+        <div class="tmpa-hub-submit-box">
+          <div>
+            <h3>${lang === 'zh' ? '直接提交到中枢（无需复制粘贴）' : 'Submit Directly to Hub (No Copy/Paste)'}</h3>
+            <p>${
+              lang === 'zh'
+                ? '在上方每题选择「照建议」或「要改＋写一句」（未选默认按「照建议」），点右侧按钮即写入中枢数据库并通知总控，不自动派单。'
+                : 'Select your choices above (unselected default to Approve), then click Submit to save to hub DB & notify the lead without auto-dispatch.'
+            }</p>
+          </div>
+          <button type="button" class="tmpa-hub-submit-btn" id="tmpa-inline-submit-btn">
+            ✓ ${lang === 'zh' ? '提交回复到中枢' : 'Submit to Hub'}
+          </button>
+        </div>
+      `;
+      doneEl.querySelector('#tmpa-inline-submit-btn')?.addEventListener('click', () => {
+        onRequestSubmit();
+      });
+    }
+
+    // Update top nav link "#done" text from "复制结果" -> "提交到中枢"
+    const doneLinks = doc.querySelectorAll<HTMLAnchorElement>('.flow a[href="#done"], nav a[href="#done"]');
+    for (const a of Array.from(doneLinks)) {
+      if (/复制结果/.test(a.textContent ?? '')) {
+        a.textContent = lang === 'zh' ? '提交到中枢' : 'Submit';
+      }
+    }
+
+    const current = readNativeQuestionsFromDoc(doc);
+    onChange(current);
+    return current;
   } catch {
     return [];
   }
@@ -194,6 +371,8 @@ export function PagesView({
   prototypeReviews = [],
   initialReviewId = null,
   onConsumeInitialReviewId,
+  initialProtoFile = null,
+  onConsumeInitialProtoFile,
   lang,
   fetchPrototypes,
   onSubmitPrototypeReview,
@@ -206,7 +385,13 @@ export function PagesView({
   const [reviewStatusFilter, setReviewStatusFilter] = useState<'all' | PrototypeReviewStatus>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [viewMode, setViewMode] = useState<ViewMode>(
-    initialReviewId || prototypeReviews.length > 0 ? 'reviews' : pages.length > 0 ? 'progress' : 'prototypes',
+    initialProtoFile
+      ? 'prototypes'
+      : initialReviewId || prototypeReviews.length > 0
+      ? 'reviews'
+      : pages.length > 0
+      ? 'progress'
+      : 'prototypes',
   );
 
   // Preview toolbar & layout state
@@ -214,26 +399,69 @@ export function PagesView({
   const [previewTheme, setPreviewTheme] = useState<PreviewTheme>('light');
   const [listCollapsed, setListCollapsed] = useState<boolean>(false);
   const [reviewPanelOpen, setReviewPanelOpen] = useState<boolean>(true);
+  const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const overallInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingDeepProtoRef = useRef<string | null>(initialProtoFile);
 
-  // Active review form state
+  // Active review form state (shared between native iframe questions AND right-hand fallback panel)
   const [overallNote, setOverallNote] = useState<string>('');
   const [detectedSections, setDetectedSections] = useState<PrototypeSectionRef[]>([]);
+  const [nativeQuestions, setNativeQuestions] = useState<NativeQuestionItem[]>([]);
   const [blockMap, setBlockMap] = useState<Record<string, PrototypeBlockFeedback>>({});
   const [customBlockTitle, setCustomBlockTitle] = useState<string>('');
   const [saving, setSaving] = useState<boolean>(false);
   const [feedbackToast, setFeedbackToast] = useState<string | null>(null);
 
-  // Honor external jump from Homepage Cell 4 ("人类聚焦验收")
+  // Keep latest submit callback in a ref for the iframe inline submit button
+  const submitNativeRef = useRef<() => void>(() => {});
+
+  // Track incoming deep-link proto file target
+  useEffect(() => {
+    if (initialProtoFile) {
+      pendingDeepProtoRef.current = initialProtoFile;
+    }
+  }, [initialProtoFile]);
+
+  // Honor external jump by reviewId (Homepage Cell 4 or `#/pages/review/<id>`)
   useEffect(() => {
     if (initialReviewId) {
       setViewMode('reviews');
       setSelectedReviewId(initialReviewId);
-      setReviewPanelOpen(true);
       onConsumeInitialReviewId?.();
     }
   }, [initialReviewId]);
+
+  // Resolve deep link `#/pages/proto/<filename>` as soon as prototypeReviews or prototypes are loaded
+  useEffect(() => {
+    const target = pendingDeepProtoRef.current;
+    if (!target) return;
+
+    const matchedProto = prototypes.find(
+      (p) => matchesProtoFileTarget(p.name, target) || matchesProtoFileTarget(p.relPath ?? '', target),
+    );
+    const matchedReview = prototypeReviews.find(
+      (r) => r.id === target || matchesProtoFileTarget(r.filePath, target),
+    );
+
+    if (matchedProto) {
+      setSelectedProto(matchedProto.name);
+      if (matchedReview) {
+        setSelectedReviewId(matchedReview.id);
+      }
+      setViewMode('prototypes');
+      pendingDeepProtoRef.current = null;
+      onConsumeInitialProtoFile?.();
+      return;
+    }
+
+    if (matchedReview) {
+      setSelectedReviewId(matchedReview.id);
+      setViewMode('reviews');
+      pendingDeepProtoRef.current = null;
+      onConsumeInitialProtoFile?.();
+    }
+  }, [initialProtoFile, prototypes, prototypeReviews]);
 
   // Keep selectedReviewId valid when prototypeReviews updates
   useEffect(() => {
@@ -241,7 +469,7 @@ export function PagesView({
       if (!selectedReviewId || !prototypeReviews.some((r) => r.id === selectedReviewId)) {
         setSelectedReviewId(prototypeReviews[0].id);
       }
-      if (viewMode === 'progress' && pages.length === 0) {
+      if (!pendingDeepProtoRef.current && viewMode === 'progress' && pages.length === 0) {
         setViewMode('reviews');
       }
     }
@@ -252,23 +480,37 @@ export function PagesView({
     void fetchPrototypes().then((res) => {
       setPrototypes(res.items);
       setProtoSources(res.sources.filter((s) => s.category === 'prototype'));
-      if (res.items.length > 0 && !selectedProto) {
+      if (res.items.length > 0 && !selectedProto && !pendingDeepProtoRef.current) {
         setSelectedProto(res.items[0].name);
       }
-      if (!initialReviewId && prototypeReviews.length === 0 && pages.length === 0 && res.items.length > 0) {
+      if (!initialReviewId && !pendingDeepProtoRef.current && prototypeReviews.length === 0 && pages.length === 0 && res.items.length > 0) {
         setViewMode('prototypes');
       }
     });
   }, [pages.length]);
 
-  const reviewsByFileOrId = useMemo(() => {
+  // Lookup reviews by id, filePath, AND basename(filePath) so status always reflects across both tabs
+  const reviewsByKey = useMemo(() => {
     const map = new Map<string, PrototypeReview>();
     for (const r of prototypeReviews) {
       map.set(r.id, r);
       map.set(r.filePath, r);
+      map.set(r.filePath.toLowerCase(), r);
+      const base = pathBasename(r.filePath).toLowerCase();
+      if (base && !map.has(base)) map.set(base, r);
     }
     return map;
   }, [prototypeReviews]);
+
+  const findReviewForProto = (p: DiagramItem | null): PrototypeReview | null => {
+    if (!p) return null;
+    return (
+      reviewsByKey.get(buildAutoIdForPrototype(p)) ??
+      reviewsByKey.get((p.relPath ?? p.name).toLowerCase()) ??
+      reviewsByKey.get(pathBasename(p.relPath ?? p.name).toLowerCase()) ??
+      null
+    );
+  };
 
   const filteredReviews = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -298,20 +540,11 @@ export function PagesView({
       ? filteredPrototypes.find((p) => p.name === selectedProto) ?? filteredPrototypes[0] ?? null
       : null;
 
-  // Bind review record for the currently previewed item (works in BOTH 'reviews' and 'prototypes' tabs!)
   const boundReview: PrototypeReview | null = useMemo(() => {
     if (viewMode === 'reviews') return activeReview;
-    if (viewMode === 'prototypes' && activeProto) {
-      const autoId = buildAutoIdForPrototype(activeProto);
-      return (
-        reviewsByFileOrId.get(autoId) ??
-        reviewsByFileOrId.get(activeProto.relPath ?? activeProto.name) ??
-        reviewsByFileOrId.get(activeProto.name) ??
-        null
-      );
-    }
+    if (viewMode === 'prototypes') return findReviewForProto(activeProto);
     return null;
-  }, [viewMode, activeReview, activeProto, reviewsByFileOrId]);
+  }, [viewMode, activeReview, activeProto, reviewsByKey]);
 
   const activePreviewKey =
     viewMode === 'reviews'
@@ -327,8 +560,38 @@ export function PagesView({
       ? `${activeProto.path}?v=${activeProto.mtime}`
       : '';
 
-  // Reset form state whenever the user switches to another draft/prototype
+  const activeDeepFileName =
+    viewMode === 'prototypes' && activeProto
+      ? activeProto.relPath ?? activeProto.name
+      : viewMode === 'reviews' && activeReview
+      ? pathBasename(activeReview.filePath)
+      : '';
+
+  // Keep browser URL hash synced with the currently opened prototype so refresh stays on this draft!
   useEffect(() => {
+    if (!activeDeepFileName || pendingDeepProtoRef.current) return;
+    const nextHash = buildProtoDeepHash(activeDeepFileName);
+    try {
+      if (window.location.hash !== nextHash) {
+        window.history.replaceState(null, '', nextHash);
+      }
+    } catch {
+      // Ignore history API restrictions
+    }
+  }, [activeDeepFileName]);
+
+  // Auto-scroll selected card into view in the left list rail
+  useEffect(() => {
+    if (!activePreviewKey) return;
+    const el = document.querySelector<HTMLElement>('.proto-draft-card.is-selected-card');
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [activePreviewKey, viewMode]);
+
+  // Reset form state when switching drafts (do NOT reset when only submitting the same draft!)
+  const lastPreviewKeyRef = useRef<string>('');
+  useEffect(() => {
+    const keyChanged = lastPreviewKeyRef.current !== activePreviewKey;
+    lastPreviewKeyRef.current = activePreviewKey;
     setOverallNote(boundReview?.overallNote ?? '');
     const nextMap: Record<string, PrototypeBlockFeedback> = {};
     for (const s of boundReview?.sections ?? []) {
@@ -338,8 +601,11 @@ export function PagesView({
       nextMap[b.blockId] = { ...b };
     }
     setBlockMap(nextMap);
-    setDetectedSections(boundReview?.sections ?? []);
-    setFeedbackToast(null);
+    if (keyChanged) {
+      setDetectedSections(boundReview?.sections ?? []);
+      setNativeQuestions([]);
+      setFeedbackToast(null);
+    }
   }, [activePreviewKey, boundReview?.updatedAt]);
 
   // Push platform/theme changes immediately into the loaded iframe
@@ -349,6 +615,39 @@ export function PagesView({
 
   const handleIframeLoad = () => {
     applyPreviewEnvToIframe(iframeRef.current, previewPlatform, previewTheme);
+
+    // 1. Detect & bind native in-page `.q` question controls (照建议 / 要改 + textarea)
+    const detectedNative = bindNativeQuestionsInIframe(
+      iframeRef.current,
+      boundReview?.blockNotes ?? [],
+      (items) => {
+        setNativeQuestions(items);
+        setBlockMap((prev) => {
+          const next = { ...prev };
+          for (const it of items) {
+            next[it.blockId] = {
+              blockId: it.blockId,
+              blockTitle: it.blockTitle,
+              decision: it.decision,
+              note: it.note,
+            };
+          }
+          return next;
+        });
+      },
+      () => submitNativeRef.current(),
+      lang,
+    );
+
+    if (detectedNative.length > 0) {
+      // Prototype has native interactive questions: give preview maximum width by collapsing fallback right rail
+      setReviewPanelOpen(false);
+    } else {
+      // Unrecognized / static prototype: open right-hand fallback review panel automatically
+      setReviewPanelOpen(true);
+    }
+
+    // 2. Also scan top-level sections for block jumping / fallback panel
     const scanned = extractSectionsFromIframe(iframeRef.current);
     if (scanned.length > 0) {
       setDetectedSections((prev) => {
@@ -359,15 +658,17 @@ export function PagesView({
         }
         return Array.from(merged.values());
       });
-      setBlockMap((prev) => {
-        const next = { ...prev };
-        for (const s of scanned) {
-          if (!next[s.id]) {
-            next[s.id] = { blockId: s.id, blockTitle: s.title, decision: 'approve', note: '' };
+      if (detectedNative.length === 0) {
+        setBlockMap((prev) => {
+          const next = { ...prev };
+          for (const s of scanned) {
+            if (!next[s.id]) {
+              next[s.id] = { blockId: s.id, blockTitle: s.title, decision: 'approve', note: '' };
+            }
           }
-        }
-        return next;
-      });
+          return next;
+        });
+      }
     }
   };
 
@@ -375,16 +676,24 @@ export function PagesView({
     try {
       const doc = iframeRef.current?.contentDocument;
       if (!doc) return;
-      const el = doc.getElementById(blockId);
-      if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
+      const el =
+        doc.getElementById(blockId) ??
+        doc.querySelector<HTMLElement>(`.q[data-k="${CSS.escape(blockId)}"]`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     } catch {
       // Ignore cross-origin scroll errors
     }
   };
 
   const allBlocks = useMemo(() => {
+    if (nativeQuestions.length > 0) {
+      return nativeQuestions.map<PrototypeBlockFeedback>((q) => ({
+        blockId: q.blockId,
+        blockTitle: q.blockTitle,
+        decision: q.decision,
+        note: q.note,
+      }));
+    }
     const ordered: PrototypeBlockFeedback[] = [];
     const seen = new Set<string>();
     for (const s of detectedSections) {
@@ -398,8 +707,10 @@ export function PagesView({
       }
     }
     return ordered;
-  }, [detectedSections, blockMap]);
+  }, [nativeQuestions, detectedSections, blockMap]);
 
+  const nativeChangeCount = nativeQuestions.filter((q) => q.decision === 'comment').length;
+  const nativeApproveCount = nativeQuestions.length - nativeChangeCount;
   const commentedBlockCount = allBlocks.filter((b) => b.decision === 'comment' && b.note.trim().length > 0).length;
 
   const setBlockDecision = (blockId: string, blockTitle: string, decision: 'approve' | 'comment') => {
@@ -412,6 +723,23 @@ export function PagesView({
         note: prev[blockId]?.note ?? '',
       },
     }));
+    // Sync back to iframe native `.q` if present
+    try {
+      const doc = iframeRef.current?.contentDocument;
+      const qEl = doc?.querySelector<HTMLElement>(`.q[data-k="${CSS.escape(blockId)}"]`);
+      if (qEl) {
+        const radios = Array.from(qEl.querySelectorAll<HTMLInputElement>('input[type="radio"]'));
+        const target =
+          decision === 'comment'
+            ? radios.find((r) => CHANGE_VALUE_RE.test(r.value)) ?? radios[1]
+            : radios.find((r) => !CHANGE_VALUE_RE.test(r.value)) ?? radios[0];
+        if (target) target.checked = true;
+        qEl.classList.toggle('change', decision === 'comment');
+        setNativeQuestions(readNativeQuestionsFromDoc(doc!));
+      }
+    } catch {
+      // Ignore sync errors
+    }
   };
 
   const setBlockNote = (blockId: string, blockTitle: string, note: string) => {
@@ -424,6 +752,16 @@ export function PagesView({
         note,
       },
     }));
+    try {
+      const doc = iframeRef.current?.contentDocument;
+      const ta = doc?.querySelector<HTMLTextAreaElement>(`.q[data-k="${CSS.escape(blockId)}"] textarea`);
+      if (ta) {
+        ta.value = note;
+        setNativeQuestions(readNativeQuestionsFromDoc(doc!));
+      }
+    } catch {
+      // Ignore sync errors
+    }
   };
 
   const addCustomBlock = () => {
@@ -437,16 +775,7 @@ export function PagesView({
     setCustomBlockTitle('');
   };
 
-  const submitDecision = async (status: PrototypeReviewStatus) => {
-    if (!onSubmitPrototypeReview) return;
-    const cleanOverall = overallNote.trim();
-    const blockList = allBlocks.filter((b) => b.decision === 'comment' || b.note.trim().length > 0);
-    if (status === 'changes_requested' && !cleanOverall && commentedBlockCount === 0) {
-      setFeedbackToast(lang === 'zh' ? '请先在总体意见或逐块意见中写一句修改建议' : 'Please add a note or block comment first');
-      overallInputRef.current?.focus();
-      return;
-    }
-
+  const resolveSubmissionIdentity = () => {
     let id = boundReview?.id ?? '';
     let registerIfMissing:
       | { title: string; author?: string; filePath: string; summary?: string; deliveredAt?: number }
@@ -461,37 +790,87 @@ export function PagesView({
         deliveredAt: activeProto.mtime,
       };
     }
+    return { id, registerIfMissing };
+  };
+
+  const submitDecision = async (explicitStatus?: PrototypeReviewStatus, forceAllApprove = false) => {
+    if (!onSubmitPrototypeReview) return;
+    const { id, registerIfMissing } = resolveSubmissionIdentity();
     if (!id) return;
+
+    const cleanOverall = overallNote.trim();
+
+    // Always pull freshest live choices directly from iframe DOM if native questions exist
+    let finalBlocks: PrototypeBlockFeedback[];
+    if (nativeQuestions.length > 0 && iframeRef.current?.contentDocument) {
+      const freshNative = readNativeQuestionsFromDoc(iframeRef.current.contentDocument);
+      finalBlocks = freshNative.map((q) => ({
+        blockId: q.blockId,
+        blockTitle: q.blockTitle,
+        decision: forceAllApprove ? 'approve' : q.decision,
+        note: forceAllApprove ? '' : q.note,
+      }));
+    } else {
+      finalBlocks = allBlocks.filter((b) => b.decision === 'comment' || b.note.trim().length > 0);
+    }
+
+    const hasAnyChange = finalBlocks.some((b) => b.decision === 'comment');
+    const finalStatus: PrototypeReviewStatus =
+      explicitStatus ?? (hasAnyChange ? 'changes_requested' : 'approved');
+
+    if (finalStatus === 'changes_requested' && !cleanOverall && !hasAnyChange) {
+      setFeedbackToast(lang === 'zh' ? '请先选择「要改」或写一句总体意见' : 'Please mark a change or enter feedback first');
+      overallInputRef.current?.focus();
+      return;
+    }
 
     setSaving(true);
     setFeedbackToast(null);
     try {
       const saved = await onSubmitPrototypeReview({
         id,
-        status,
+        status: finalStatus,
         overallNote: cleanOverall,
-        blockNotes: blockList,
+        blockNotes: finalBlocks,
         registerIfMissing,
       });
       if (saved) {
+        const changeCnt = finalBlocks.filter((b) => b.decision === 'comment').length;
         setFeedbackToast(
-          status === 'approved'
+          finalStatus === 'approved'
             ? lang === 'zh'
-              ? '已保存「照建议」，已写入中枢事件供总控读取（不自动派单）'
-              : 'Saved as Approved & logged to hub events (no auto-dispatch)'
-            : status === 'changes_requested'
+              ? `已提交「已确认 · 照建议」${finalBlocks.length > 0 ? `（共 ${finalBlocks.length} 题）` : ''}，已写入中枢库与事件供总控读取（不自动派单）`
+              : `Submitted Approved (${finalBlocks.length} questions) to hub DB & events`
+            : finalStatus === 'changes_requested'
             ? lang === 'zh'
-              ? '已保存「有意见」，已写入中枢事件供总控读取（不自动派单）'
-              : 'Saved feedback & logged to hub events (no auto-dispatch)'
+              ? `已提交「有意见」（${changeCnt} 题要改），已写入中枢库与事件供总控读取（不自动派单）`
+              : `Submitted Changes Requested (${changeCnt} items) to hub DB & events`
             : lang === 'zh'
             ? '已重开为待确认'
             : 'Reopened as pending',
         );
       }
     } catch {
-      setFeedbackToast(lang === 'zh' ? '保存失败，请检查中枢连接' : 'Failed to save review');
+      setFeedbackToast(lang === 'zh' ? '提交失败，请检查中枢连接' : 'Failed to submit review');
     } finally {
       setSaving(false);
+    }
+  };
+
+  submitNativeRef.current = () => {
+    void submitDecision();
+  };
+
+  const copyDeepLink = async () => {
+    if (!activeDeepFileName) return;
+    const url = `${window.location.origin}/${buildProtoDeepHash(activeDeepFileName)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 1800);
+    } catch {
+      // Fallback: select prompt-free copy
+      setFeedbackToast(url);
     }
   };
 
@@ -509,7 +888,6 @@ export function PagesView({
 
   const guide = getPagesEmptyGuide(lang);
 
-  // D18: Explicit empty state when no confirmation drafts, no prototypes, and no page_progress exist
   if (prototypeReviews.length === 0 && pages.length === 0 && prototypes.length === 0) {
     return (
       <div class="scroll-page is-fill-page">
@@ -584,6 +962,7 @@ export function PagesView({
   const currentTitle = viewMode === 'reviews' ? activeReview?.title ?? '' : activeProto?.title ?? '';
   const currentAuthor = viewMode === 'reviews' ? activeReview?.author || '' : activeProto?.sourceLabel ?? '';
   const currentTime = viewMode === 'reviews' ? activeReview?.deliveredAt ?? 0 : activeProto?.mtime ?? 0;
+  const hasNativeQuestions = nativeQuestions.length > 0;
 
   return (
     <div class="scroll-page is-fill-page">
@@ -685,7 +1064,7 @@ export function PagesView({
         )}
       </section>
 
-      {/* Workspace: In-Hub Confirmation Drafts & Prototype Preview + Review */}
+      {/* Workspace: In-Hub Confirmation Drafts & Prototype Preview + Direct Submit */}
       {isPreviewWorkspace ? (
         <div
           class={`proto-review-shell ${listCollapsed ? 'is-list-collapsed' : ''} ${reviewPanelOpen ? '' : 'is-review-collapsed'}`}
@@ -712,25 +1091,21 @@ export function PagesView({
                       <p>
                         {prototypeReviews.length === 0
                           ? lang === 'zh'
-                            ? '当前还没有登记的待确认稿。总控或面板交稿后（经 POST /api/prototype-reviews 或 tpma prototype register）会立刻出现在这里和首页「人类聚焦验收」。'
-                            : 'No confirmation drafts registered yet. Register via POST /api/prototype-reviews or `tpma prototype register`.'
+                            ? '当前还没有登记的待确认稿。你可以直接切到「全部原型」打开任意确认稿并就地提交，或由总控经 API / CLI / MCP 登记。'
+                            : 'No confirmation drafts registered yet. Switch to All Prototypes or register via API/CLI/MCP.'
                           : lang === 'zh'
                           ? '当前筛选下没有匹配的确认稿。'
                           : 'No drafts match the current filter.'}
                       </p>
                       {prototypes.length > 0 && (
-                        <button
-                          type="button"
-                          class="btn"
-                          onClick={() => setViewMode('prototypes')}
-                        >
-                          {lang === 'zh' ? `先看全部原型 (${prototypes.length}) ▸` : `Browse All Prototypes (${prototypes.length}) ▸`}
+                        <button type="button" class="btn" onClick={() => setViewMode('prototypes')}>
+                          {lang === 'zh' ? `看全部原型 (${prototypes.length}) ▸` : `Browse All Prototypes (${prototypes.length}) ▸`}
                         </button>
                       )}
                     </div>
                   ) : (
                     filteredReviews.map((rev) => {
-                      const commentCnt = rev.blockNotes.filter((b) => b.decision === 'comment' && b.note.trim()).length;
+                      const commentCnt = rev.blockNotes.filter((b) => b.decision === 'comment').length;
                       return (
                         <div
                           key={rev.id}
@@ -741,14 +1116,16 @@ export function PagesView({
                             <span class={`badge ${protoStatusBadgeCls(rev.status)}`}>
                               {protoStatusLabel(rev.status, lang)}
                             </span>
-                            <span class="proto-draft-time">{formatLocalDeliveryTime(rev.deliveredAt)}</span>
+                            <span class="proto-draft-time">
+                              {rev.reviewedAt ? formatLocalDeliveryTime(rev.reviewedAt) : formatLocalDeliveryTime(rev.deliveredAt)}
+                            </span>
                           </div>
                           <div class="proto-draft-title">{rev.title}</div>
                           <div class="proto-draft-meta">
-                            <span>{rev.author ? `@${rev.author}` : '—'}</span>
+                            <span>{rev.author ? `@${rev.author}` : pathBasename(rev.filePath)}</span>
                             {commentCnt > 0 && (
                               <span class="proto-draft-comments">
-                                {lang === 'zh' ? `✎ ${commentCnt} 块意见` : `✎ ${commentCnt} notes`}
+                                {lang === 'zh' ? `✎ ${commentCnt} 题要改` : `✎ ${commentCnt} changes`}
                               </span>
                             )}
                           </div>
@@ -758,10 +1135,7 @@ export function PagesView({
                   )
                 ) : (
                   filteredPrototypes.map((p) => {
-                    const matched =
-                      reviewsByFileOrId.get(buildAutoIdForPrototype(p)) ??
-                      reviewsByFileOrId.get(p.relPath ?? p.name) ??
-                      null;
+                    const matched = findReviewForProto(p);
                     return (
                       <div
                         key={p.name}
@@ -776,7 +1150,11 @@ export function PagesView({
                           ) : (
                             <span class="badge">{p.sourceLabel || (lang === 'zh' ? '原型' : 'Proto')}</span>
                           )}
-                          <span class="proto-draft-time">{formatLocalDeliveryTime(p.mtime)}</span>
+                          <span class="proto-draft-time">
+                            {matched?.reviewedAt
+                              ? formatLocalDeliveryTime(matched.reviewedAt)
+                              : formatLocalDeliveryTime(p.mtime)}
+                          </span>
                         </div>
                         <div class="proto-draft-title">{p.title}</div>
                         <div class="proto-draft-meta">
@@ -790,7 +1168,7 @@ export function PagesView({
             </section>
           )}
 
-          {/* Center: Full-Page Inline Prototype Preview */}
+          {/* Center: Full-Page Inline Prototype Preview + Pinned Direct-Submit Footer when Native Questions Detected */}
           <section class="hud-panel is-fill-panel proto-preview-stage" style={{ overflow: 'hidden' }}>
             <div class="proto-preview-toolbar">
               <div class="proto-toolbar-left">
@@ -806,18 +1184,32 @@ export function PagesView({
                   <strong class="proto-toolbar-title" title={currentTitle}>
                     {currentTitle || (lang === 'zh' ? '请选择一份确认稿或原型' : 'Select a draft or prototype')}
                   </strong>
-                  {(currentAuthor || currentTime > 0) && (
+                  {(currentAuthor || currentTime > 0 || boundReview) && (
                     <small class="proto-toolbar-sub">
                       {currentAuthor ? `@${currentAuthor}` : ''}
                       {currentAuthor && currentTime > 0 ? ' · ' : ''}
                       {currentTime > 0 ? formatLocalDeliveryTime(currentTime) : ''}
+                      {boundReview && boundReview.status !== 'pending' && boundReview.reviewedAt
+                        ? ` · ${protoStatusLabel(boundReview.status, lang)} ${formatLocalDeliveryTime(boundReview.reviewedAt)}`
+                        : ''}
                     </small>
                   )}
                 </div>
               </div>
 
               <div class="proto-toolbar-controls">
-                {/* Platform Switcher: Mac / Windows */}
+                {activeDeepFileName && (
+                  <button
+                    type="button"
+                    data-testid="proto-copy-link"
+                    class={`btn btn-hud ${copiedLink ? 'is-on' : ''}`}
+                    title={`${window.location.origin}/${buildProtoDeepHash(activeDeepFileName)}`}
+                    onClick={() => void copyDeepLink()}
+                  >
+                    {copiedLink ? '✓ 已复制链接' : '🔗 深链接'}
+                  </button>
+                )}
+
                 <div class="seg-row" role="group" aria-label="Platform">
                   <button
                     type="button"
@@ -837,7 +1229,6 @@ export function PagesView({
                   </button>
                 </div>
 
-                {/* Theme Switcher: Light / Dark */}
                 <div class="seg-row" role="group" aria-label="Theme">
                   <button
                     type="button"
@@ -867,7 +1258,9 @@ export function PagesView({
                       ? '收起评审'
                       : 'Hide Review'
                     : lang === 'zh'
-                    ? '✎ 评审栏'
+                    ? hasNativeQuestions
+                      ? `✎ 逐题清单 (${nativeQuestions.length})`
+                      : '✎ 评审栏'
                     : '✎ Review'}
                 </button>
               </div>
@@ -887,18 +1280,83 @@ export function PagesView({
               ) : (
                 <div class="proto-stage-empty">
                   {lang === 'zh'
-                    ? '从左侧点选任意确认稿或原型，即可直接在中枢内整页预览并确认（无需另开浏览器窗口）。'
-                    : 'Select any confirmation draft or prototype on the left to preview and review in-place.'}
+                    ? '从左侧点选任意确认稿或原型，即可直接在中枢内整页预览并提交回复（无需复制粘贴或另开浏览器窗口）。'
+                    : 'Select any confirmation draft or prototype on the left to preview and submit feedback directly in the hub.'}
                 </div>
               )}
             </div>
+
+            {/* Pinned Direct In-Hub Submit Bar when native in-page questions (.q) are recognized */}
+            {activePreviewUrl && hasNativeQuestions && (
+              <div class="proto-native-submit-bar" data-testid="proto-native-submit-bar">
+                <div class="proto-native-summary">
+                  <span class={`badge ${boundReview ? protoStatusBadgeCls(boundReview.status) : 'verify'}`}>
+                    {boundReview ? protoStatusLabel(boundReview.status, lang) : lang === 'zh' ? '待确认' : 'Pending'}
+                  </span>
+                  <span class="proto-native-counts">
+                    {lang === 'zh'
+                      ? `已识别页内 ${nativeQuestions.length} 题 · 照建议 ${nativeApproveCount} · 要改 ${nativeChangeCount}（未选默认照建议）`
+                      : `${nativeQuestions.length} questions · Approve ${nativeApproveCount} · Changes ${nativeChangeCount}`}
+                  </span>
+                  {feedbackToast && <span class="proto-native-toast">{feedbackToast}</span>}
+                </div>
+
+                <div class="proto-native-controls">
+                  <input
+                    type="text"
+                    class="proto-native-overall-input"
+                    value={overallNote}
+                    placeholder={lang === 'zh' ? '总体补充一句（选填）...' : 'Optional overall note...'}
+                    onInput={(e) => setOverallNote((e.target as HTMLInputElement).value)}
+                  />
+                  {nativeChangeCount === 0 && (
+                    <button
+                      type="button"
+                      data-testid="proto-btn-approve-all"
+                      class="proto-btn proto-btn-approve"
+                      disabled={saving}
+                      onClick={() => void submitDecision('approved', true)}
+                    >
+                      ✓ {lang === 'zh' ? '全部照建议 · 提交' : 'Approve All'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="proto-btn-submit-native"
+                    class={`proto-btn ${nativeChangeCount > 0 ? 'proto-btn-changes' : 'proto-btn-approve'}`}
+                    disabled={saving}
+                    onClick={() => void submitDecision()}
+                  >
+                    {saving
+                      ? lang === 'zh'
+                        ? '提交中...'
+                        : 'Saving...'
+                      : nativeChangeCount > 0
+                      ? lang === 'zh'
+                        ? `✎ 提交意见（${nativeChangeCount} 题要改）`
+                        : `Submit (${nativeChangeCount} changes)`
+                      : lang === 'zh'
+                      ? '✓ 提交到中枢'
+                      : 'Submit to Hub'}
+                  </button>
+                </div>
+              </div>
+            )}
           </section>
 
-          {/* Right Docked Review Panel: 照建议 / 有意见 / 逐块意见 */}
+          {/* Right Docked Review Panel (Fallback for unrecognized pages, or expandable question navigator for native pages) */}
           {reviewPanelOpen && (
             <section class="hud-panel is-fill-panel proto-review-rail">
               <div class="panel-head">
-                <span>{lang === 'zh' ? '确认与逐块意见' : 'Review & Block Notes'}</span>
+                <span>
+                  {hasNativeQuestions
+                    ? lang === 'zh'
+                      ? `页内题汇总 (${nativeQuestions.length})`
+                      : `Questions (${nativeQuestions.length})`
+                    : lang === 'zh'
+                    ? '确认与逐块意见'
+                    : 'Review & Block Notes'}
+                </span>
                 {boundReview ? (
                   <span class={`badge ${protoStatusBadgeCls(boundReview.status)}`}>
                     {protoStatusLabel(boundReview.status, lang)}
@@ -915,7 +1373,6 @@ export function PagesView({
                   </div>
                 ) : (
                   <>
-                    {/* Saved metadata */}
                     <div class="proto-meta-box">
                       <div class="proto-meta-row">
                         <span>{lang === 'zh' ? '交付面板' : 'Author'}</span>
@@ -936,7 +1393,6 @@ export function PagesView({
                       )}
                     </div>
 
-                    {/* Overall Decision + Note */}
                     <div class="proto-overall-box">
                       <label class="proto-field-label">
                         {lang === 'zh' ? '总体意见（选填；点「有意见」时请写明）' : 'Overall feedback (optional)'}
@@ -990,19 +1446,18 @@ export function PagesView({
 
                       <div class="proto-safety-hint">
                         {lang === 'zh'
-                          ? '点击后仅写入中枢数据库并产生事件供总控读取，绝不自动派单。'
+                          ? '点击后写入中枢数据库并产生事件供总控读取，绝不自动派单。'
                           : 'Writes to hub DB & emits an event for the lead; never auto-dispatches.'}
                       </div>
                     </div>
 
-                    {/* Per-block Feedback */}
                     <div class="proto-blocks-section">
                       <div class="proto-blocks-head">
-                        <strong>{lang === 'zh' ? '逐块意见' : 'Block-by-Block Notes'}</strong>
+                        <strong>{hasNativeQuestions ? (lang === 'zh' ? '页内逐题（与左侧联动）' : 'Synced Questions') : lang === 'zh' ? '逐块意见' : 'Block-by-Block Notes'}</strong>
                         <small>
                           {lang === 'zh'
-                            ? `${allBlocks.length} 块${commentedBlockCount > 0 ? ` · ${commentedBlockCount} 块有意见` : ''}`
-                            : `${allBlocks.length} blocks`}
+                            ? `${allBlocks.length} 项${commentedBlockCount > 0 ? ` · ${commentedBlockCount} 项有意见` : ''}`
+                            : `${allBlocks.length} items`}
                         </small>
                       </div>
 
@@ -1015,7 +1470,7 @@ export function PagesView({
                                 <button
                                   type="button"
                                   class="proto-block-jump"
-                                  title={lang === 'zh' ? '点此定位到左侧对应模块' : 'Scroll preview to section'}
+                                  title={lang === 'zh' ? '点此定位到左侧对应位置' : 'Scroll preview to item'}
                                   onClick={() => scrollIframeToBlock(b.blockId)}
                                 >
                                   {b.blockTitle}
@@ -1033,7 +1488,7 @@ export function PagesView({
                                     class={`proto-chip ${isComment ? 'is-warn' : ''}`}
                                     onClick={() => setBlockDecision(b.blockId, b.blockTitle, 'comment')}
                                   >
-                                    {lang === 'zh' ? '有意见' : 'Note'}
+                                    {lang === 'zh' ? '要改' : 'Edit'}
                                   </button>
                                 </div>
                               </div>
@@ -1061,24 +1516,26 @@ export function PagesView({
                         )}
                       </div>
 
-                      <div class="proto-add-block-row">
-                        <input
-                          type="text"
-                          class="proto-add-block-input"
-                          value={customBlockTitle}
-                          placeholder={lang === 'zh' ? '新增分块名称（如：③ 下载态）' : 'Add custom block...'}
-                          onInput={(e) => setCustomBlockTitle((e.target as HTMLInputElement).value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              addCustomBlock();
-                            }
-                          }}
-                        />
-                        <button type="button" class="btn" onClick={addCustomBlock}>
-                          + {lang === 'zh' ? '加块' : 'Add'}
-                        </button>
-                      </div>
+                      {!hasNativeQuestions && (
+                        <div class="proto-add-block-row">
+                          <input
+                            type="text"
+                            class="proto-add-block-input"
+                            value={customBlockTitle}
+                            placeholder={lang === 'zh' ? '新增分块名称（如：③ 下载态）' : 'Add custom block...'}
+                            onInput={(e) => setCustomBlockTitle((e.target as HTMLInputElement).value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                addCustomBlock();
+                              }
+                            }}
+                          />
+                          <button type="button" class="btn" onClick={addCustomBlock}>
+                            + {lang === 'zh' ? '加块' : 'Add'}
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </>
                 )}

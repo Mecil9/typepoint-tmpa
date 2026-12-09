@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { buildProtoDeepHash, buildReviewDeepHash, parseHashRoute } from '../src/core/hashRoute.js';
 import { HubRepository } from '../src/db/repository.js';
 import { TmpaMcpHandler } from '../src/mcp/server.js';
 import { startTmpaServer } from '../src/server/http.js';
@@ -72,7 +73,12 @@ test('prototype reviews: register, submit approve/changes with blockNotes, emit 
       });
       assert.equal(approved.status, 'approved');
       assert.equal(ev2.kind, 'verify_pass');
-      assert.match(ev2.text, /原型确认·照建议/);
+      assert.match(ev2.text, /原型确认·已确认·照建议/);
+      assert.match(ev2.text, /asr-settings-confirm\.html/);
+
+      // Lookup by filename or id
+      const foundByFile = repo.findPrototypeReviewByIdOrFile('asr-settings-confirm.html');
+      assert.equal(foundByFile?.id, 'asr-confirm');
 
       // Verify zero tasks were auto-dispatched
       assert.equal(repo.getTasks().tasks.length, 0);
@@ -164,7 +170,7 @@ test('prototype reviews HTTP API: serves HTML + sibling assets, blocks traversal
       assert.equal(stateJson.prototypeReviews.length, 1);
       assert.equal(stateJson.prototypeReviews[0].status, 'approved');
       assert.equal(stateJson.prototypeReviews[0].overallNote, '照建议执行');
-      assert.ok(stateJson.events.some((e) => e.kind === 'verify_pass' && e.text.includes('原型确认·照建议')));
+      assert.ok(stateJson.events.some((e) => e.kind === 'verify_pass' && e.text.includes('原型确认·已确认·照建议')));
     } finally {
       await server.close();
     }
@@ -194,7 +200,31 @@ test('prototype reviews MCP tools: tmpa_prototype_register and tmpa_prototype_li
       items: Array<{ id: string }>;
     };
     assert.equal(listed.items.length, 1);
+
+    const fetched = (await handler.callTool('tmpa_prototype_get', { root, idOrFile: 'confirm.html' })) as {
+      review: { id: string; title: string } | null;
+    };
+    assert.equal(fetched.review?.id, 'mcp-1');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('hash deep links: parse and build #/pages/proto/<file> and #/pages/review/<id>', () => {
+  assert.deepEqual(parseHashRoute('#/pages/proto/assistant-node5-confirm.html'), {
+    tab: 'pages',
+    protoFile: 'assistant-node5-confirm.html',
+  });
+  assert.deepEqual(parseHashRoute('#/pages/proto/sub/%E7%A1%AE%E8%AE%A4%E7%A8%BF.html'), {
+    tab: 'pages',
+    protoFile: 'sub/确认稿.html',
+  });
+  assert.deepEqual(parseHashRoute('#/pages/review/asr-confirm'), {
+    tab: 'pages',
+    reviewId: 'asr-confirm',
+  });
+  assert.deepEqual(parseHashRoute('#/git'), { tab: 'git' });
+  assert.equal(parseHashRoute('#/unknown-tab'), null);
+  assert.equal(buildProtoDeepHash('assistant-node5-confirm.html'), '#/pages/proto/assistant-node5-confirm.html');
+  assert.equal(buildReviewDeepHash('asr-confirm'), '#/pages/review/asr-confirm');
 });

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { snapshotAt } from '../src/core/derive.js';
+import { buildProtoDeepHash, buildTabHash, parseHashRoute } from '../src/core/hashRoute.js';
 import { computeMilestoneProgress, countLiveWorkingSessions } from '../src/core/homeMetrics.js';
 import type {
   ChatAttachment,
@@ -110,14 +111,20 @@ export function App() {
   const initialStoredLang = useMemo(() => readStoredLang(), []);
   const hasStoredLangRef = useRef(initialStoredLang !== null);
 
+  const initialRoute = useMemo(
+    () => (typeof window !== 'undefined' ? parseHashRoute(window.location.hash) : null),
+    [],
+  );
+
   const [data, setData] = useState<DashboardPayload | null>(null);
   const [staticFallback, setStaticFallback] = useState(false);
-  const [tab, setTab] = useState<ActiveTab>('hub');
+  const [tab, setTab] = useState<ActiveTab>(initialRoute?.tab ?? 'hub');
   const [subView, setSubView] = useState<HubSubView>('halo');
   const [lang, setLang] = useState<Language>(initialStoredLang ?? 'en');
   const [selectedAgent, setSelectedAgent] = useState<string | null>(null);
   const [dossier, setDossier] = useState<DossierEntity | null>(null);
-  const [focusPrototypeReviewId, setFocusPrototypeReviewId] = useState<string | null>(null);
+  const [focusPrototypeReviewId, setFocusPrototypeReviewId] = useState<string | null>(initialRoute?.reviewId ?? null);
+  const [focusPrototypeFile, setFocusPrototypeFile] = useState<string | null>(initialRoute?.protoFile ?? null);
   const [chatPrefill, setChatPrefill] = useState<{
     text: string;
     seq: number;
@@ -136,6 +143,25 @@ export function App() {
   const [gitBranch, setGitBranch] = useState<string>('main');
   const [toast, setToast] = useState<string | null>(null);
   const [fx, setFx] = useState<TopBarFxConfig>(() => readStoredFx());
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const parsed = parseHashRoute(window.location.hash);
+      if (!parsed) return;
+      setTab(parsed.tab);
+      if (parsed.tab === 'hub') {
+        setSubView('halo');
+      }
+      if (parsed.protoFile) {
+        setFocusPrototypeFile(parsed.protoFile);
+      }
+      if (parsed.reviewId) {
+        setFocusPrototypeReviewId(parsed.reviewId);
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
 
   useEffect(() => {
     document.documentElement.dataset.preset = fx.preset;
@@ -806,7 +832,14 @@ export function App() {
 
   const openPrototypeReview = (review: PrototypeReview) => {
     setFocusPrototypeReviewId(review.id);
+    const fname = review.filePath.split('/').pop() || review.filePath;
+    setFocusPrototypeFile(fname);
     setTab('pages');
+    try {
+      window.history.replaceState(null, '', buildProtoDeepHash(fname));
+    } catch {
+      // Ignore history API restrictions
+    }
     soundFx.playClick();
   };
 
@@ -977,6 +1010,13 @@ export function App() {
                 if (nextTab === 'hub') {
                   setSubView('halo');
                 }
+                try {
+                  if (nextTab !== 'pages' || !window.location.hash.startsWith('#/pages/proto/')) {
+                    window.history.replaceState(null, '', buildTabHash(nextTab));
+                  }
+                } catch {
+                  // Ignore history API restrictions
+                }
               }}
               lang={lang}
               onToggleLang={toggleLang}
@@ -1115,6 +1155,8 @@ export function App() {
                   prototypeReviews={displayData.prototypeReviews ?? []}
                   initialReviewId={focusPrototypeReviewId}
                   onConsumeInitialReviewId={() => setFocusPrototypeReviewId(null)}
+                  initialProtoFile={focusPrototypeFile}
+                  onConsumeInitialProtoFile={() => setFocusPrototypeFile(null)}
                   lang={lang}
                   fetchPrototypes={
                     staticFallback

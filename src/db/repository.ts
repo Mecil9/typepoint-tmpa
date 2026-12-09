@@ -2704,17 +2704,27 @@ export class HubRepository {
         );
 
       const tag =
-        input.status === 'approved' ? '照建议' : input.status === 'changes_requested' ? '有意见' : '重开待确认';
+        input.status === 'approved' ? '已确认·照建议' : input.status === 'changes_requested' ? '有意见' : '重开待确认';
       const kind =
         input.status === 'approved' ? 'verify_pass' : input.status === 'changes_requested' ? 'verify_reject' : 'note';
-      const blockSummaries = cleanBlocks
-        .filter((b) => b.decision === 'comment' && b.note)
-        .map((b) => `[${b.blockTitle}] ${b.note}`);
+      const fileLabel = basename(existing.filePath) || existing.filePath;
+      const approveCount = cleanBlocks.filter((b) => b.decision === 'approve').length;
+      const commentBlocks = cleanBlocks.filter((b) => b.decision === 'comment');
+      const blockSummaries = commentBlocks.map((b) =>
+        b.note ? `[${b.blockId}] 要改：${b.note}` : `[${b.blockId}] 要改`,
+      );
       const parts: string[] = [
-        `[原型确认·${tag}] ${existing.title} (${existing.id})${existing.author ? ` · 交付:${existing.author}` : ''}`,
+        `[原型确认·${tag}] ${existing.title} (${fileLabel})${existing.author ? ` · 交付:${existing.author}` : ''}`,
       ];
+      if (cleanBlocks.length > 0) {
+        parts.push(
+          commentBlocks.length > 0
+            ? `共${cleanBlocks.length}题：${approveCount}照建议/${commentBlocks.length}要改`
+            : `共${cleanBlocks.length}题：全部照建议`,
+        );
+      }
       if (cleanOverall) parts.push(`总意见：${cleanOverall}`);
-      if (blockSummaries.length > 0) parts.push(`逐块意见：${blockSummaries.join('；')}`);
+      if (blockSummaries.length > 0) parts.push(`逐题答案：${blockSummaries.join('；')}`);
 
       const event = this.appendEventRow(
         normalizeEvent({
@@ -2729,6 +2739,23 @@ export class HubRepository {
       );
       return { review: this.getPrototypeReview(existing.id)!, event };
     });
+  }
+
+  findPrototypeReviewByIdOrFile(idOrFile: string): PrototypeReview | null {
+    const clean = idOrFile.trim();
+    if (!clean) return null;
+    const direct = this.getPrototypeReview(clean);
+    if (direct) return direct;
+    const all = this.listPrototypeReviews();
+    const lower = clean.toLowerCase();
+    return (
+      all.find(
+        (r) =>
+          r.filePath.toLowerCase() === lower ||
+          basename(r.filePath).toLowerCase() === lower ||
+          r.filePath.toLowerCase().endsWith(`/${lower}`),
+      ) ?? null
+    );
   }
 
   getProjectState(options: { includeReports?: boolean } = {}): ProjectState {

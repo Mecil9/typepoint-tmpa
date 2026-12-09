@@ -438,6 +438,18 @@ export const MCP_TOOLS: McpToolDef[] = [
       },
     },
   },
+  {
+    name: 'tmpa_prototype_get',
+    description: 'Read a single prototype confirmation review (status, overall note, and every question/block answer) by id or filename.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        root: { type: 'string' },
+        idOrFile: { type: 'string' },
+      },
+      required: ['idOrFile'],
+    },
+  },
 ];
 
 function resolveRepoRoot(args: Record<string, unknown>, defaultCwd: string): string {
@@ -956,6 +968,10 @@ export class TmpaMcpHandler {
             items = items.filter((r) => r.status === args.status);
           }
           return { items };
+        }
+        case 'tmpa_prototype_get': {
+          const review = repo.findPrototypeReviewByIdOrFile(String(args.idOrFile ?? ''));
+          return { review };
         }
         default:
           throw new Error(`Unknown tool: ${name}`);
