@@ -16,6 +16,7 @@ export interface DashboardPayload extends ProjectState {
   nextEvent: number;
   totalEvents?: number;
   latestEventN?: number;
+  reportsMeta?: { total: number; countsByKind: Record<string, number> };
   pipeline: ReturnType<typeof derivePipeline>;
   paneHealth: ReturnType<typeof derivePaneHealth>;
   matrix: ReturnType<typeof deriveFeatureMatrix>;

@@ -307,14 +307,30 @@ export interface KbDocRecord {
   citedCount: number;
 }
 
-export interface ReportRecord {
+export type ReportKind = 'daily' | 'weekly' | 'monthly' | 'progress' | 'event_daily' | 'event_weekly';
+
+export interface ReportSummary {
   id: string;
-  kind: 'daily' | 'weekly' | 'monthly' | 'progress' | 'event_daily' | 'event_weekly';
+  kind: ReportKind;
   title: string;
   period: string;
-  bodyMd: string;
+  summary?: string;
+  bodyBytes?: number;
   createdAt: number;
   dailyCounts?: Array<{ day: string; count: number }>;
+}
+
+export interface ReportRecord extends ReportSummary {
+  bodyMd: string;
+}
+
+export interface ReportListResponse {
+  items: ReportSummary[];
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+  countsByKind: Record<string, number>;
 }
 
 export interface TokenUsageBucket {
@@ -325,11 +341,14 @@ export interface TokenUsageBucket {
   cacheRead: number;
   cacheWrite: number;
   output: number;
+  total?: number;
 }
 
 export interface TokenUsageReport {
   generatedAt: number;
   total: TokenUsageBucket;
+  byDay?: TokenUsageBucket[];
+  byModel?: TokenUsageBucket[];
   byTool: TokenUsageBucket[];
   byAgent: TokenUsageBucket[];
 }

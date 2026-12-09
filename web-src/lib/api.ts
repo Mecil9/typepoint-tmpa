@@ -5,6 +5,7 @@ import type {
   InboxSource,
   OrchestratorInboxItem,
   PlanCheckRecord,
+  ReportListResponse,
   ReportRecord,
 } from '../../src/types.js';
 import type { DashboardPayload } from './demoClient.js';
@@ -182,14 +183,7 @@ export class TmpaApiClient {
     page?: number;
     limit?: number;
     q?: string;
-  } = {}): Promise<{
-    items: ReportRecord[];
-    total: number;
-    page: number;
-    limit: number;
-    totalPages: number;
-    countsByKind: Record<string, number>;
-  }> {
+  } = {}): Promise<ReportListResponse> {
     const params = new URLSearchParams();
     if (options.kind && options.kind !== 'all') params.set('kind', options.kind);
     if (options.page) params.set('page', String(options.page));
@@ -200,14 +194,7 @@ export class TmpaApiClient {
     if (!res.ok) {
       return { items: [], total: 0, page: 1, limit: options.limit ?? 20, totalPages: 1, countsByKind: {} };
     }
-    return (await res.json()) as {
-      items: ReportRecord[];
-      total: number;
-      page: number;
-      limit: number;
-      totalPages: number;
-      countsByKind: Record<string, number>;
-    };
+    return (await res.json()) as ReportListResponse;
   }
 
   async fetchReportDetail(id: string): Promise<ReportRecord | null> {

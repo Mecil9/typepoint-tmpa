@@ -44,7 +44,9 @@ import type {
   Priority,
   Project,
   ProjectState,
+  ReportListResponse,
   ReportRecord,
+  ReportSummary,
   RuntimeKind,
   Step,
   Task,
@@ -2002,9 +2004,127 @@ export class HubRepository {
       title: String(r.title),
       period: String(r.period),
       bodyMd: String(r.body_md),
+      bodyBytes: Buffer.byteLength(String(r.body_md), 'utf8'),
       createdAt: Number(r.created_at),
       dailyCounts: parseJson<Array<{ day: string; count: number }>>(String(r.stats_json), []),
     }));
+  }
+
+  /**
+   * D20: Lightweight report counts by category without reading `body_md`.
+   */
+  getReportStats(): { total: number; countsByKind: Record<string, number> } {
+    const rows = this.db
+      .prepare(`SELECT kind, COUNT(*) AS cnt FROM reports GROUP BY kind`)
+      .all() as Array<{ kind: string; cnt: number }>;
+    const countsByKind: Record<string, number> = {};
+    let total = 0;
+    for (const row of rows) {
+      const k = String(row.kind);
+      const c = Number(row.cnt ?? 0);
+      countsByKind[k] = c;
+      total += c;
+    }
+    return { total, countsByKind };
+  }
+
+  /**
+   * D20: Paginated metadata-only report list — NEVER returns full `body_md`.
+   */
+  listReportSummaries(options: {
+    kind?: string;
+    page?: number;
+    limit?: number;
+    q?: string;
+  } = {}): ReportListResponse {
+    const page = Math.max(1, Math.trunc(options.page ?? 1));
+    const limit = Math.min(100, Math.max(1, Math.trunc(options.limit ?? 20)));
+    const offset = (page - 1) * limit;
+    const kind = options.kind?.trim() || '';
+    const q = options.q?.trim() || '';
+
+    const stats = this.getReportStats();
+
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (kind && kind !== 'all') {
+      if (kind === 'event_daily') {
+        clauses.push(`kind IN ('event_daily', 'event_weekly')`);
+      } else {
+        clauses.push(`kind = ?`);
+        params.push(kind);
+      }
+    }
+
+    if (q) {
+      const like = `%${q.toLowerCase()}%`;
+      clauses.push(`(LOWER(title) LIKE ? OR LOWER(period) LIKE ? OR LOWER(id) LIKE ?)`);
+      params.push(like, like, like);
+    }
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM reports ${whereSql}`)
+      .get(...params) as { cnt?: number } | undefined;
+    const total = Number(countRow?.cnt ?? 0);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+
+    const rows = this.db
+      .prepare(
+        `SELECT id, kind, title, period, LENGTH(CAST(body_md AS BLOB)) AS body_bytes, SUBSTR(body_md, 1, 200) AS preview, stats_json, created_at
+         FROM reports ${whereSql}
+         ORDER BY created_at DESC, id DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset) as Array<Record<string, unknown>>;
+
+    const items: ReportSummary[] = rows.map((r) => {
+      const rawPreview = String(r.preview ?? '')
+        .replace(/^#+\s*/gm, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      return {
+        id: String(r.id),
+        kind: r.kind as ReportSummary['kind'],
+        title: String(r.title),
+        period: String(r.period),
+        summary: rawPreview.length > 140 ? `${rawPreview.slice(0, 140)}…` : rawPreview,
+        bodyBytes: Number(r.body_bytes ?? 0),
+        createdAt: Number(r.created_at),
+        dailyCounts: parseJson<Array<{ day: string; count: number }>>(String(r.stats_json), []),
+      };
+    });
+
+    return {
+      items,
+      total,
+      page,
+      limit,
+      totalPages,
+      countsByKind: stats.countsByKind,
+    };
+  }
+
+  /**
+   * D20: Fetch a single report's full body on demand.
+   */
+  getReport(id: string): ReportRecord | null {
+    const r = this.db
+      .prepare(`SELECT id, kind, title, period, body_md, stats_json, created_at FROM reports WHERE id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    const bodyMd = String(r.body_md ?? '');
+    return {
+      id: String(r.id),
+      kind: r.kind as ReportRecord['kind'],
+      title: String(r.title),
+      period: String(r.period),
+      bodyMd,
+      bodyBytes: Buffer.byteLength(bodyMd, 'utf8'),
+      createdAt: Number(r.created_at),
+      dailyCounts: parseJson<Array<{ day: string; count: number }>>(String(r.stats_json), []),
+    };
   }
 
   setTokenUsage(report: TokenUsageReport): void {
@@ -2023,6 +2143,8 @@ export class HubRepository {
   recordTokenDelta(input: {
     agent: string;
     tool?: string | null;
+    model?: string | null;
+    day?: string | null;
     input?: number;
     output?: number;
     cacheRead?: number;
@@ -2045,6 +2167,8 @@ export class HubRepository {
         ? {
             generatedAt: Math.round(Date.now() / 1000),
             total: { ...existing.total },
+            byDay: (existing.byDay ?? []).map((b) => ({ ...b })),
+            byModel: (existing.byModel ?? []).map((b) => ({ ...b })),
             byTool: existing.byTool.map((b) => ({ ...b })),
             byAgent: existing.byAgent.map((b) => ({ ...b })),
           }
@@ -2058,6 +2182,8 @@ export class HubRepository {
               cacheWrite: 0,
               output: 0,
             },
+            byDay: [],
+            byModel: [],
             byTool: [],
             byAgent: [],
           };
@@ -2070,6 +2196,8 @@ export class HubRepository {
       const allMembers = [...(team.orchestrator ? [team.orchestrator] : []), ...team.agents];
       const member = allMembers.find((m) => m.name === input.agent);
       const toolName = (input.tool && input.tool.trim()) || member?.kind || 'mcp';
+      const modelName = (input.model && input.model.trim()) || member?.model || toolName;
+      const dayKey = (input.day && input.day.trim()) || new Date().toISOString().slice(0, 10);
 
       const applyDelta = (bucket: TokenUsageBucket): void => {
         bucket.sessions += dSessions;
@@ -2095,11 +2223,16 @@ export class HubRepository {
         applyDelta(bucket);
       };
 
+      const bucketSum = (b: TokenUsageBucket) => b.input + b.cacheRead + b.cacheWrite + b.output;
       applyDelta(report.total);
+      upsertBucket(report.byDay!, dayKey);
+      upsertBucket(report.byModel!, modelName);
       upsertBucket(report.byAgent, input.agent);
       upsertBucket(report.byTool, toolName);
-      report.byAgent.sort((a, b) => b.input + b.output - (a.input + a.output));
-      report.byTool.sort((a, b) => b.input + b.output - (a.input + a.output));
+      report.byDay!.sort((a, b) => a.name.localeCompare(b.name));
+      report.byModel!.sort((a, b) => bucketSum(b) - bucketSum(a));
+      report.byAgent.sort((a, b) => bucketSum(b) - bucketSum(a));
+      report.byTool.sort((a, b) => bucketSum(b) - bucketSum(a));
 
       this.setTokenUsage(report);
       return report;
@@ -2148,7 +2281,8 @@ export class HubRepository {
     }));
   }
 
-  getProjectState(): ProjectState {
+  getProjectState(options: { includeReports?: boolean } = {}): ProjectState {
+    const includeReports = options.includeReports !== false;
     return {
       project: this.getProject(),
       plan: this.getPlan(),
@@ -2162,7 +2296,7 @@ export class HubRepository {
       planChecks: this.getPlanChecks(),
       issues: this.listIssues(),
       kbDocs: this.listKbDocs(),
-      reports: this.listReports(),
+      reports: includeReports ? this.listReports() : [],
       tokenUsage: this.getTokenUsage(),
       pageProgress: this.listPageProgress(),
       orchestratorInbox: this.listOrchestratorInbox({ limit: 50 }),

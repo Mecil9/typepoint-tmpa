@@ -1,3 +1,4 @@
+import { sumTokenBucketBigInt } from './reportMetrics.js';
 import type {
   Agent,
   AgentStatus,
@@ -337,10 +338,7 @@ export function deriveLiveTokenUsage(
   events: readonly Event[] = [],
   chat: readonly ChatMessage[] = [],
 ): TokenUsageReport | null {
-  if (
-    stored &&
-    stored.total.input + stored.total.cacheRead + stored.total.cacheWrite + stored.total.output > 0
-  ) {
+  if (stored && sumTokenBucketBigInt(stored.total) > 0n) {
     return stored;
   }
 

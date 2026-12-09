@@ -362,7 +362,8 @@ export async function startTmpaServer(
     const nowSec = Date.now() / 1000;
     lastDbPollAt = nowSec;
     repo.syncProjectConfig();
-    const state = repo.getProjectState();
+    const state = repo.getProjectState({ includeReports: false });
+    const reportsMeta = repo.getReportStats();
     const events = repo.readLatestEvents(500);
     const sources: FreshnessSource[] = [
       { key: 'sqlite', label: 'SQLite', updatedAt: lastDbPollAt },
@@ -372,6 +373,8 @@ export async function startTmpaServer(
     }
     return {
       ...state,
+      reports: [],
+      reportsMeta,
       events: events.items,
       nextEvent: events.next,
       totalEvents: events.total,
@@ -897,6 +900,34 @@ export async function startTmpaServer(
       writeFileSync(filePath, buf);
       repo.saveAttachment({ id, mime, size: buf.length, path: filePath });
       sendJson(res, 200, { id, mime, size: buf.length, url: `/api/attachment/${id}` });
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/reports') {
+      const kind = urlObj.searchParams.get('kind') ?? undefined;
+      const q = urlObj.searchParams.get('q') ?? undefined;
+      const pageRaw = Number(urlObj.searchParams.get('page') ?? '1');
+      const limitRaw = Number(urlObj.searchParams.get('limit') ?? '20');
+      const page = Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.trunc(pageRaw) : 1;
+      const limit = Number.isFinite(limitRaw) && limitRaw >= 1 ? Math.min(100, Math.trunc(limitRaw)) : 20;
+      sendJson(res, 200, repo.listReportSummaries({ kind, q, page, limit }));
+      return;
+    }
+
+    if (req.method === 'GET' && path.startsWith('/api/reports/')) {
+      const rawId = path.slice('/api/reports/'.length);
+      let id: string;
+      try {
+        id = decodeURIComponent(rawId);
+      } catch {
+        throw new HttpError(400, 'invalid_report_id');
+      }
+      if (!id) throw new HttpError(400, 'missing_report_id');
+      const report = repo.getReport(id);
+      if (!report) {
+        throw new HttpError(404, 'report_not_found');
+      }
+      sendJson(res, 200, report);
       return;
     }
 

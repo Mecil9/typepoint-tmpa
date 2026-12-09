@@ -956,8 +956,11 @@ export function App() {
               {tab === 'reports' && (
                 <ReportsView
                   reports={displayData.reports ?? []}
+                  reportsMeta={displayData.reportsMeta}
                   tokenUsage={displayData.tokenUsage}
                   lang={lang}
+                  fetchReports={staticFallback ? undefined : (opts) => clientRef.current.fetchReports(opts)}
+                  fetchReportDetail={staticFallback ? undefined : (id) => clientRef.current.fetchReportDetail(id)}
                   onCopyMd={handleCopyMd}
                   onAskLead={handleAskLead}
                 />
