@@ -98,24 +98,73 @@ tmpa install --lang zh --mcp
 
 `tmpa install` 只写入带管理标记（`tmpa:managed`）的入口文件，绝不覆盖用户原有配置，并在合并 MCP 配置前自动生成 `.bak` 备份；各平台配置模板也可在 [`plugins/`](plugins/) 目录查看。
 
-### 存量老项目无痛导入与导出
+### 已有项目怎么接入 tmpa
 
-```sh
-# 扫描 Markdown 清单并预览导入
-tmpa import TODO.md --dry-run
-tmpa import TODO.md
+`tmpa` 核心不绑定任何特定仓库的目录结构。已有项目按以下四步即可安全接入，且默认**只观测、不自动派单**（`autoDispatch: false`）：
 
-# 从 GitHub Issues 一键导入
-tmpa import github --dry-run
+1. **初始化项目目录**（可放在独立观察目录，不污染原代码仓）：
 
-# 迁移旧版 .tpma/*.json 项目
-tmpa import .tpma --type legacy
+   ```sh
+   mkdir my-project-hub && cd my-project-hub
+   tmpa init --name my-project --lang zh --runtime mcp
+   ```
 
-# 随时导出可读的 ROADMAP.md 与 REPORT.md
-tmpa export md
-```
+2. **配置 `.tmpa/config.json`（多仓 Git、原型/功能图目录、知识库、测试卡与流程门禁）**：
 
-更多多文件 Markdown 看板迁移示例见 [`examples/importers/markdown-board-migrator.mjs`](examples/importers/markdown-board-migrator.mjs)。
+   ```json
+   {
+     "goal": "本阶段目标一句话描述",
+     "currentMilestone": "m2",
+     "autoDispatch": false,
+     "gitRepos": [
+       { "id": "main", "name": "主仓", "path": "/abs/path/to/repo" }
+     ],
+     "diagramDirs": [
+       { "id": "arch", "label": "架构与流程图", "path": "/abs/path/to/diagrams" }
+     ],
+     "prototypeDirs": [
+       { "id": "ui", "label": "界面原型", "path": "/abs/path/to/prototypes" }
+     ],
+     "kbRoots": [
+       { "id": "docs", "label": "文档库", "path": "/abs/path/to/docs" }
+     ],
+     "testCardDirs": [
+       { "id": "cards", "label": "实测卡", "path": "docs/test-cards" }
+     ],
+     "workflowGates": {
+       "prdPaths": ["docs/PRD.md"],
+       "archPaths": ["docs/ARCHITECTURE.md", "/abs/path/to/diagrams"]
+     }
+   }
+   ```
+
+3. **用通用 JSON 导入包导入存量数据**（支持 `plan`、`milestones`、`tasks`、`issues`、`events`、`kb`、`reports`、`tokenUsage`、`pageProgress`、`fieldTestCards`、`prototypeReviews`、`sources`）：
+
+   ```sh
+   # 先 dry-run 预览，再幂等写入 .tmpa/hub.db
+   tmpa import ./bundle.json --dry-run
+   tmpa import ./bundle.json
+
+   # 也支持直接扫描 Markdown 清单 / GitHub Issues / 旧版 .tpma
+   tmpa import TODO.md --dry-run
+   tmpa import github --dry-run
+   tmpa import .tpma --type legacy
+   ```
+
+   - 完整字段规范见 [`docs/IMPORT-FORMAT.md`](docs/IMPORT-FORMAT.md)。
+   - 真实复杂项目转换参考实现见 [`examples/importers/typepoint-legacy/`](examples/importers/typepoint-legacy/)（含全量转 bundle、增量日报/Token 导入、实测卡导入）与 [`examples/importers/markdown-board-migrator.mjs`](examples/importers/markdown-board-migrator.mjs)。
+
+4. **启动中枢面板与日常协作**：
+
+   ```sh
+   tmpa serve --port 38546
+   # 登记待确认原型稿（支持深链接 #/pages/proto/<文件名> 与中枢内直接回复）
+   tmpa prototype register --title "设置页确认稿" --author design --file /abs/path/to/confirm.html
+   # 随时导出可读的 ROADMAP.md 与 REPORT.md
+   tmpa export md
+   ```
+
+> **安全说明**：接入已有项目或执行 `tmpa import` 时，系统默认写入 `autoDispatch: false`，不会主动向任何终端/面板发送派单指令；需要全自动编排时再显式开启。
 
 ---
 

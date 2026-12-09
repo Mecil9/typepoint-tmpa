@@ -98,22 +98,61 @@ tmpa install --mcp
 
 `tmpa install` safely writes managed playbooks (`tmpa:managed`) for Claude Code, Codex, Antigravity, DeepSeek, Gemini, pi, and OpenCode without overwriting existing user files, and merges `typepoint-tmpa` into detected MCP configs with `.bak` backups. Pre-built config templates are also available under [`plugins/`](plugins/).
 
-### Import Existing Repositories
+### Onboarding an Existing Project
 
-```sh
-# Preview importing from TODO.md / ROADMAP.md
-tmpa import TODO.md --dry-run
-tmpa import TODO.md
+`tmpa` core is completely project-agnostic. Any existing codebase or multi-agent workflow can connect safely in 4 steps with **`autoDispatch: false`** by default (observe-only until you opt in):
 
-# Import open GitHub issues via gh CLI
-tmpa import github --dry-run
+1. **Initialize a hub directory** (inside your repo or in a separate hub workspace):
 
-# Migrate legacy .tpma/*.json projects
-tmpa import .tpma --type legacy
+   ```sh
+   mkdir my-project-hub && cd my-project-hub
+   tmpa init --name my-project --runtime mcp
+   ```
 
-# Export clean Markdown back to your repo
-tmpa export md
-```
+2. **Configure `.tmpa/config.json`** (multi-repo Git, diagram & prototype folders, KB roots, test cards, and custom gate paths):
+
+   ```json
+   {
+     "goal": "Ship v1.0 release",
+     "currentMilestone": "m2",
+     "autoDispatch": false,
+     "gitRepos": [{ "id": "main", "name": "App Repo", "path": "/abs/path/to/repo" }],
+     "diagramDirs": [{ "id": "arch", "label": "Architecture", "path": "/abs/path/to/diagrams" }],
+     "prototypeDirs": [{ "id": "ui", "label": "UI Prototypes", "path": "/abs/path/to/prototypes" }],
+     "kbRoots": [{ "id": "docs", "label": "Docs", "path": "/abs/path/to/docs" }],
+     "testCardDirs": [{ "id": "cards", "label": "Test Cards", "path": "docs/test-cards" }],
+     "workflowGates": {
+       "prdPaths": ["docs/PRD.md"],
+       "archPaths": ["docs/ARCHITECTURE.md", "/abs/path/to/diagrams"]
+     }
+   }
+   ```
+
+3. **Import existing project data via the Universal JSON Bundle** (`plan`, `milestones`, `tasks`, `issues`, `events`, `kb`, `reports`, `tokenUsage`, `pageProgress`, `fieldTestCards`, `prototypeReviews`, `sources`):
+
+   ```sh
+   # Preview and apply a universal ImportBundleV1 JSON idempotently
+   tmpa import ./bundle.json --dry-run
+   tmpa import ./bundle.json
+
+   # Or import directly from Markdown checklists, GitHub issues, or legacy .tpma
+   tmpa import TODO.md --dry-run
+   tmpa import github --dry-run
+   tmpa import .tpma --type legacy
+   ```
+
+   - Full bundle specification: [`docs/IMPORT-FORMAT.md`](docs/IMPORT-FORMAT.md)
+   - Reference converters: [`examples/importers/typepoint-legacy/`](examples/importers/typepoint-legacy/) and [`examples/importers/markdown-board-migrator.mjs`](examples/importers/markdown-board-migrator.mjs)
+
+4. **Serve & review in-hub**:
+
+   ```sh
+   tmpa serve --port 38546
+   # Register an HTML prototype for in-hub review (supports #/pages/proto/<filename> deep links)
+   tmpa prototype register --title "Settings Confirm" --author design --file /abs/path/to/confirm.html
+   # Export readable Markdown anytime
+   tmpa export md
+   ```
 
 ---
 
