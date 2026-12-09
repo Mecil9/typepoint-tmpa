@@ -246,7 +246,7 @@ export function KnowledgeView({ docs, lang, onInspectDoc, onAskLead }: Knowledge
       ctx.restore();
     }
 
-    // 4. Draw crisp non-cluttered labels (selected + neighbors, hover, search hits, or top hubs)
+    // 4. Draw crisp non-overlapping labels (selected + hovered first, then neighbors / search / top hubs with bbox collision check)
     const shouldLabel = (node: KbGraphNode) => {
       if (node.id === selectedId || node.id === hoveredId) return true;
       if (hasSelection) return activeNeighborhood.has(node.id);
@@ -254,23 +254,45 @@ export function KnowledgeView({ docs, lang, onInspectDoc, onAskLead }: Knowledge
       return topLabelIds.has(node.id);
     };
 
+    const labelCandidates = layout.nodes
+      .filter(shouldLabel)
+      .sort((a, b) => {
+        const aPrio = a.id === selectedId ? 3 : a.id === hoveredId ? 2 : 0;
+        const bPrio = b.id === selectedId ? 3 : b.id === hoveredId ? 2 : 0;
+        if (bPrio !== aPrio) return bPrio - aPrio;
+        return b.doc.citedCount - a.doc.citedCount;
+      });
+
+    const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
     ctx.font = '600 9.5px "JetBrains Mono", monospace';
     ctx.textAlign = 'center';
-    for (const node of layout.nodes) {
-      if (!shouldLabel(node)) continue;
+    for (const node of labelCandidates) {
       const isSelected = node.id === selectedId;
+      const isHovered = node.id === hoveredId;
       const label = isSelected
         ? `${node.id} · ${node.doc.title.slice(0, 18)}${node.doc.title.length > 18 ? '…' : ''}`
         : node.id;
 
-      ctx.save();
       const textW = ctx.measureText(label).width;
-      const pillX = node.x - textW / 2 - 4;
-      const pillY = node.y + node.radius + 3;
-      ctx.fillStyle = isSelected ? 'rgba(15, 23, 42, 0.92)' : 'rgba(5, 9, 20, 0.72)';
-      ctx.fillRect(pillX, pillY, textW + 8, 13);
+      const boxW = textW + 8;
+      const boxH = 13;
+      const pillX = Math.max(4, Math.min(w - boxW - 4, node.x - boxW / 2));
+      const pillY = Math.max(4, Math.min(h - boxH - 4, node.y + node.radius + 3));
+      const box = { x1: pillX - 2, y1: pillY - 2, x2: pillX + boxW + 2, y2: pillY + boxH + 2 };
+
+      if (!isSelected && !isHovered) {
+        const collides = placedBoxes.some(
+          (b) => !(box.x2 < b.x1 || box.x1 > b.x2 || box.y2 < b.y1 || box.y1 > b.y2),
+        );
+        if (collides) continue;
+      }
+      placedBoxes.push(box);
+
+      ctx.save();
+      ctx.fillStyle = isSelected ? 'rgba(15, 23, 42, 0.94)' : 'rgba(5, 9, 20, 0.78)';
+      ctx.fillRect(pillX, pillY, boxW, boxH);
       ctx.fillStyle = isSelected ? '#ffffff' : '#e2e8f0';
-      ctx.fillText(label, node.x, pillY + 9.5);
+      ctx.fillText(label, pillX + boxW / 2, pillY + 9.5);
       ctx.restore();
     }
   }, [layout, canvasSize, selectedId, activeNeighborhood, hoveredNode, q, graphSelection.matchIds, lang]);
