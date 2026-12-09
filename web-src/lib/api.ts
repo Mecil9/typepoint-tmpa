@@ -4,6 +4,7 @@ import type {
   FieldTestCard,
   GitGraphPayload,
   InboxSource,
+  IssueRecord,
   OrchestratorInboxItem,
   PlanCheckRecord,
   PrototypeBlockFeedback,
@@ -283,5 +284,12 @@ export class TmpaApiClient {
     };
   }) {
     return this.postJson<{ ok: boolean; review: PrototypeReview }>('/api/prototype-reviews/review', payload);
+  }
+
+  closeIssue(payload: { id: string; note?: string; notifyTarget?: string | null; by?: string }) {
+    return this.postJson<{ ok: boolean; issue: IssueRecord; inboxItem: OrchestratorInboxItem }>(
+      '/api/issues/close',
+      payload,
+    );
   }
 }

@@ -217,6 +217,8 @@ export interface PaneSnapshot {
   interrupted: string | null;
   since: number | null;
   lastHeartbeatAt: number;
+  /** Unix timestamp (seconds) of the pane's last real message/output activity (e.g., Orca updatedAt). */
+  lastActivityAt?: number | null;
 }
 
 export interface ServerState {

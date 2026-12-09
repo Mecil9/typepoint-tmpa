@@ -1150,6 +1150,66 @@ export async function startTmpaServer(
       return;
     }
 
+    if (req.method === 'POST' && path === '/api/issues/close') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      if (!id) {
+        throw new HttpError(400, 'missing_issue_id');
+      }
+      const note = typeof body.note === 'string' ? body.note : '';
+      const notifyTarget =
+        typeof body.notifyTarget === 'string' && body.notifyTarget.trim()
+          ? body.notifyTarget.trim()
+          : null;
+      const by = typeof body.by === 'string' && body.by.trim() ? body.by.trim() : 'user';
+      const closedRes = repo.closeIssueManually({ id, note, notifyTarget, by });
+      broadcast('inbox', closedRes.inboxItem);
+      broadcast('event', [closedRes.event]);
+      broadcast('state', buildFullPayload());
+
+      if (!demoMode) {
+        const project = repo.getProject();
+        const cfg = repo.getProjectConfig();
+        const canNotifyRuntime = repo.isAutoDispatchEnabled() || cfg.notifyOrchestratorOnReview === true;
+        const adapter = canNotifyRuntime
+          ? options.adapter === undefined
+            ? selectRuntime(project.runtime, env)
+            : options.adapter
+          : null;
+        void dispatchNotification(
+          {
+            source: 'typepoint-tmpa',
+            kind: 'alert',
+            project: project.name,
+            taskId: closedRes.issue.taskId ?? null,
+            verifyId: null,
+            title: `Issue Closed: ${closedRes.issue.id}`,
+            summary: closedRes.inboxItem.text,
+            urgency: 'normal',
+            replyEndpoint: `http://127.0.0.1:${actualPort}/api/inbox/reply`,
+            ts: closedRes.inboxItem.ts,
+          },
+          project.notifications,
+          { adapter, env },
+        );
+        if (canNotifyRuntime && adapter) {
+          const team = repo.getTeam();
+          const targetName = notifyTarget?.replace(/^@/, '') ?? null;
+          const targetMember = targetName
+            ? [team.orchestrator, ...team.agents].find((m) => m && m.name === targetName)
+            : null;
+          const notifyPane = targetMember?.pane ?? team.orchestrator?.pane ?? null;
+          if (notifyPane) {
+            void adapter.sendPrompt(notifyPane, closedRes.inboxItem.text, env).catch(() => {
+              // Read-only or unavailable runtime pane never fails manual issue closure.
+            });
+          }
+        }
+      }
+      sendJson(res, 200, { ok: true, ...closedRes });
+      return;
+    }
+
     if (req.method === 'POST' && path === '/api/prototype-reviews/ack') {
       const body = (await readJsonBody(req)) as Record<string, unknown>;
       const idOrFile =
@@ -1547,6 +1607,7 @@ export async function startTmpaServer(
               interrupted: m.pane && !p ? `Pane ${m.pane} missing` : null,
               since: lastRuntimePollAt,
               lastHeartbeatAt: lastRuntimePollAt!,
+              lastActivityAt: p?.lastActivityAt ?? null,
             };
           });
           repo.upsertPaneSnapshots(snaps);

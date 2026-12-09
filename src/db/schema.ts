@@ -133,7 +133,8 @@ CREATE TABLE IF NOT EXISTS pane_snapshots (
   status TEXT NOT NULL,
   interrupted TEXT,
   since REAL,
-  last_heartbeat_at REAL NOT NULL
+  last_heartbeat_at REAL NOT NULL,
+  last_activity_at REAL
 );
 
 CREATE TABLE IF NOT EXISTS attachments (
@@ -412,6 +413,7 @@ export function applySchema(db: DatabaseSync): void {
   ensureColumn(db, 'issues', 'effect', 'TEXT');
   ensureColumn(db, 'issues', 'kb_doc_id', 'TEXT');
   ensureColumn(db, 'issues', 'task_id', 'INTEGER');
+  ensureColumn(db, 'pane_snapshots', 'last_activity_at', 'REAL');
   ensureColumn(db, 'prototype_reviews', 'inbox_id', 'INTEGER');
   ensureColumn(db, 'prototype_reviews', 'delivery_status', "TEXT NOT NULL DEFAULT 'none'");
   ensureColumn(db, 'prototype_reviews', 'delivered_to', 'TEXT');

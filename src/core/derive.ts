@@ -97,6 +97,57 @@ function activeReviewerName(task: Task): string | null {
   return null;
 }
 
+function escapeRegexLiteral(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function eventMentionsMemberRelay(text: string, memberName: string): boolean {
+  if (!text || !memberName) return false;
+  const escaped = escapeRegexLiteral(memberName);
+  // Matches structured relay prefixes like "deepseek→deputy:", "core-web -> lead:", or "（core-web）："
+  const relayRe = new RegExp(
+    `(?:^|[\\s：:（(])(?:${escaped})(?:\\s*(?:→|->)|[）)]\\s*[：:])`,
+    'i',
+  );
+  return relayRe.test(text);
+}
+
+function cleanDispatchEventSummary(text: string): string {
+  const cleaned = text
+    .replace(/^\[(?:通知|裁定|dispatch|note|ruling)\]\s*/i, '')
+    .replace(/^(?:通知|裁定)\s+[^\s：:]+[：:]\s*/, '')
+    .replace(/^【[^】]+】\s*/, '')
+    .replace(/^[a-zA-Z0-9_\u4e00-\u9fff-]+\s*(?:→|->)\s*[a-zA-Z0-9_\u4e00-\u9fff-]+[：:]\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= 72) return cleaned;
+  return `${cleaned.slice(0, 71)}…`;
+}
+
+function extractTaskCodeFromTask(task: Task): string | null {
+  if (task.externalId) {
+    const cleaned = task.externalId.replace(/^[a-z]+:/i, '').trim();
+    if (/^[A-Z]{2,6}-\d+$/i.test(cleaned)) return cleaned.toUpperCase();
+  }
+  if (task.planItemId) {
+    const cleaned = task.planItemId.replace(/^[a-z]+:/i, '').trim();
+    if (/^[A-Z]{2,6}-\d+$/i.test(cleaned)) return cleaned.toUpperCase();
+  }
+  const lead = /^([A-Z]{2,6}-\d+)\b/.exec(task.title.trim());
+  return lead ? lead[1].toUpperCase() : null;
+}
+
+function eventMentionsTask(ev: Event, task: Task): boolean {
+  if (ev.task === task.id) return true;
+  if (ev.text.includes(`#${task.id}`)) return true;
+  const code = extractTaskCodeFromTask(task);
+  if (code) {
+    const re = new RegExp(`(?<![A-Z0-9_-])${escapeRegexLiteral(code)}(?![A-Z0-9_-])`, 'i');
+    if (re.test(ev.text)) return true;
+  }
+  return false;
+}
+
 export function derivePaneHealth(
   team: TeamState,
   tasks: readonly Task[],
@@ -107,34 +158,121 @@ export function derivePaneHealth(
   const members = teamMembersList(team);
   const snapMap = new Map(snapshots.map((s) => [s.name, s]));
 
+  // Build quick lookup of non-done tasks by ID and uppercase feature code for live dispatch sync.
+  const openTasksById = new Map<number, Task>();
+  const openTasksByCode = new Map<string, Task>();
+  for (const t of tasks) {
+    if (t.step === 'done') continue;
+    openTasksById.set(t.id, t);
+    const code = extractTaskCodeFromTask(t);
+    if (code && !openTasksByCode.has(code)) {
+      openTasksByCode.set(code, t);
+    }
+  }
+
   return members.map((member) => {
     const snap = snapMap.get(member.name);
     const ownEvents = events.filter((e) => e.who === member.name);
-    const lastEvent = ownEvents.at(-1);
+    const activityEvents = events.filter(
+      (e) => e.who === member.name || e.to === member.name || eventMentionsMemberRelay(e.text, member.name),
+    );
+    const directedEvents = events.filter((e) => e.to === member.name);
+    const memberWorkEvents = events.filter(
+      (e) =>
+        e.to === member.name ||
+        (e.who === member.name && e.kind !== 'dispatch' && (!e.to || e.to === member.name)) ||
+        eventMentionsMemberRelay(e.text, member.name),
+    );
+    const lastOwnEvent = ownEvents.at(-1);
+    const lastActivityEvent = activityEvents.at(-1);
+    const lastDirectedEvent = directedEvents.at(-1);
+    const lastMemberWorkEvent = memberWorkEvents.at(-1);
     const lastDeliver = ownEvents.filter((e) => e.kind === 'deliver').at(-1);
 
-    const activeTask =
+    const dbActiveTask =
       tasks.find((t) => t.step === 'in_review' && activeReviewerName(t) === member.name) ??
       tasks.find((t) => (t.step === 'working' || t.step === 'dispatched') && t.agent === member.name) ??
       tasks.find((t) => t.step === 'blocked' && (activeReviewerName(t) ?? t.agent) === member.name) ??
       null;
 
+    // Sync current task from newer dispatch/activity events directed to or reported by this member
+    // (never assigning a controller's outgoing dispatch event back onto the controller).
+    let activeTask: Task | null = dbActiveTask;
+    let liveActivityTitle: string | null = null;
+    let dbTaskSuperseded = false;
+
+    const latestRelevantEvent = lastDirectedEvent ?? lastMemberWorkEvent ?? null;
+    if (latestRelevantEvent) {
+      const newerThanDbTask = !dbActiveTask || latestRelevantEvent.ts > dbActiveTask.since + 60;
+      if (newerThanDbTask) {
+        // 1. Check if the newer event references a known open task in `tasks`
+        let matchedNewTask: Task | null = null;
+        if (latestRelevantEvent.task != null && openTasksById.has(latestRelevantEvent.task)) {
+          matchedNewTask = openTasksById.get(latestRelevantEvent.task)!;
+        } else {
+          const hashMatches = latestRelevantEvent.text.matchAll(/#(\d{1,6})\b/g);
+          for (const hm of hashMatches) {
+            const tid = Number(hm[1]);
+            if (openTasksById.has(tid)) {
+              matchedNewTask = openTasksById.get(tid)!;
+              break;
+            }
+          }
+          if (!matchedNewTask) {
+            const codeMatches = latestRelevantEvent.text.matchAll(/\b([A-Z]{2,6}-\d+)\b/g);
+            for (const cm of codeMatches) {
+              const found = openTasksByCode.get(cm[1].toUpperCase());
+              if (found) {
+                matchedNewTask = found;
+                break;
+              }
+            }
+          }
+        }
+
+        if (matchedNewTask && (!dbActiveTask || matchedNewTask.id !== dbActiveTask.id)) {
+          activeTask = matchedNewTask;
+          dbTaskSuperseded = true;
+        } else if (dbActiveTask && !eventMentionsTask(latestRelevantEvent, dbActiveTask)) {
+          // Newer dispatch/activity is clearly about different work than the old imported dbActiveTask.
+          dbTaskSuperseded = true;
+          activeTask = null;
+          if (snap?.status === 'working') {
+            liveActivityTitle = cleanDispatchEventSummary(latestRelevantEvent.text) || null;
+          }
+        } else if (!dbActiveTask && snap?.status === 'working' && nowSec - latestRelevantEvent.ts <= 6 * 3600) {
+          liveActivityTitle = cleanDispatchEventSummary(latestRelevantEvent.text) || null;
+        }
+      }
+    }
+
+    const effectiveActive = activeTask !== null || liveActivityTitle !== null;
     const status: AgentStatus =
       snap?.status === 'blocked' || activeTask?.step === 'blocked'
         ? 'blocked'
-        : snap?.status === 'working' || activeTask !== null
+        : snap?.status === 'working' || (activeTask !== null && !(dbTaskSuperseded && snap?.status === 'idle'))
         ? 'working'
         : snap?.status === 'unknown'
         ? 'unknown'
         : 'idle';
+
+    // Real activity timestamp: max of runtime session activity (e.g. Orca updatedAt), own/directed/relay events, and activeTask.since.
+    const activityCandidates: number[] = [];
+    if (typeof snap?.lastActivityAt === 'number' && Number.isFinite(snap.lastActivityAt) && snap.lastActivityAt > 0) {
+      activityCandidates.push(snap.lastActivityAt);
+    }
+    if (lastOwnEvent) activityCandidates.push(lastOwnEvent.ts);
+    if (lastActivityEvent) activityCandidates.push(lastActivityEvent.ts);
+    if (activeTask) activityCandidates.push(activeTask.since);
+
     const lastTs =
-      activeTask !== null
-        ? Math.max(lastEvent?.ts ?? 0, activeTask.since)
-        : lastEvent?.ts ?? snap?.since ?? null;
+      activityCandidates.length > 0
+        ? Math.max(...activityCandidates)
+        : snap?.since ?? null;
     const quietMinutes = lastTs !== null ? Math.max(0, Math.round((nowSec - lastTs) / 60)) : null;
 
     let quietLevel: 'ok' | 'warn' | 'bad' = 'ok';
-    if (activeTask && quietMinutes !== null) {
+    if ((effectiveActive || status === 'working') && quietMinutes !== null) {
       if (quietMinutes >= QUIET_BAD_MINUTES) quietLevel = 'bad';
       else if (quietMinutes >= QUIET_WARN_MINUTES) quietLevel = 'warn';
     }
@@ -156,9 +294,9 @@ export function derivePaneHealth(
       quietLevel,
       interrupted: snap?.interrupted ?? null,
       currentTaskId: activeTask?.id ?? null,
-      currentTaskTitle: activeTask?.title ?? null,
+      currentTaskTitle: activeTask?.title ?? liveActivityTitle,
       lastDeliveredAt: lastDeliver?.ts ?? null,
-      lastEventAt: lastEvent?.ts ?? null,
+      lastEventAt: lastActivityEvent?.ts ?? lastOwnEvent?.ts ?? snap?.lastActivityAt ?? null,
       ...(member.groupName !== undefined ? { groupName: member.groupName } : {}),
       ...(member.groupColor !== undefined ? { groupColor: member.groupColor } : {}),
       ...(member.deliverable !== undefined ? { deliverable: member.deliverable } : {}),

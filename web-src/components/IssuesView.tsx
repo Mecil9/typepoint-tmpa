@@ -4,24 +4,87 @@ import { uiIssueStatus, uiT } from '../lib/i18n.js';
 
 interface IssuesViewProps {
   issues: IssueRecord[];
+  teamMembers?: string[];
   lang: Language;
   onInspectIssue: (issue: IssueRecord) => void;
   onAskLead: (prefill: string) => void;
+  onCloseIssue?: (payload: {
+    id: string;
+    note?: string;
+    notifyTarget?: string | null;
+  }) => Promise<{ issue: IssueRecord; inboxId: number | null } | null>;
   onOpenKbDoc?: (kbDocId: string) => void;
   onOpenTask?: (taskId: number) => void;
 }
 
 export function IssuesView({
   issues,
+  teamMembers = [],
   lang,
   onInspectIssue,
   onAskLead,
+  onCloseIssue,
   onOpenKbDoc,
   onOpenTask,
 }: IssuesViewProps) {
   const [showSolved, setShowSolved] = useState(false);
   const [severity, setSeverity] = useState<'all' | IssueRecord['severity']>('all');
   const [search, setSearch] = useState('');
+  const [closingId, setClosingId] = useState<string | null>(null);
+  const [closeTarget, setCloseTarget] = useState<string>('');
+  const [closeNote, setCloseNote] = useState<string>('');
+  const [submittingClose, setSubmittingClose] = useState(false);
+  const [closeToast, setCloseToast] = useState<{ text: string; isError?: boolean } | null>(null);
+
+  const openCloseDrawer = (iss: IssueRecord) => {
+    if (closingId === iss.id) {
+      setClosingId(null);
+      return;
+    }
+    setClosingId(iss.id);
+    setCloseTarget(iss.owner ?? '');
+    setCloseNote('');
+    setCloseToast(null);
+  };
+
+  const confirmCloseIssue = async (iss: IssueRecord) => {
+    if (!onCloseIssue || submittingClose) return;
+    setSubmittingClose(true);
+    setCloseToast(null);
+    try {
+      const target = closeTarget.trim() || null;
+      const res = await onCloseIssue({
+        id: iss.id,
+        note: closeNote.trim(),
+        notifyTarget: target,
+      });
+      if (res) {
+        const whoLabel = target
+          ? lang === 'zh'
+            ? `并通知 @${target}`
+            : `and notified @${target}`
+          : lang === 'zh'
+          ? '并写入总控收件箱'
+          : 'and notified orchestrator';
+        setCloseToast({
+          text:
+            lang === 'zh'
+              ? `已关闭 ${iss.id} ${whoLabel}${res.inboxId ? `（收件箱 #${res.inboxId}）` : ''}`
+              : `Closed ${iss.id} ${whoLabel}${res.inboxId ? ` (inbox #${res.inboxId})` : ''}`,
+        });
+        setClosingId(null);
+        setCloseNote('');
+      }
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? `（${err.message}）` : '';
+      setCloseToast({
+        text: lang === 'zh' ? `关闭失败${msg}` : `Failed to close issue${msg}`,
+        isError: true,
+      });
+    } finally {
+      setSubmittingClose(false);
+    }
+  };
 
   const q = search.trim().toLowerCase();
   const visible = issues.filter((i) => {
@@ -96,6 +159,15 @@ export function IssuesView({
           placeholder={uiT(lang, 'searchPlaceholder')}
         />
       </section>
+
+      {closeToast && (
+        <div class={`issue-close-toast ${closeToast.isError ? 'is-error' : ''}`} style={{ flexShrink: 0 }}>
+          <span>{closeToast.text}</span>
+          <button type="button" class="issue-close-toast-x" onClick={() => setCloseToast(null)}>
+            ×
+          </button>
+        </div>
+      )}
 
       <div style={{ flex: '1 1 0', minHeight: 0, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '12px' }}>
         {groupEntries.length === 0 ? (
@@ -187,7 +259,81 @@ export function IssuesView({
                             {uiT(lang, 'dispatchBtn')}
                           </button>
                         )}
+                        {!iss.closed && onCloseIssue && (
+                          <button
+                            type="button"
+                            data-testid={`issue-close-btn-${iss.id}`}
+                            class={`btn issue-close-trigger ${closingId === iss.id ? 'is-active' : ''}`}
+                            onClick={() => openCloseDrawer(iss)}
+                          >
+                            {lang === 'zh' ? '✓ 关闭并通知' : '✓ Close & Notify'}
+                          </button>
+                        )}
                       </div>
+                      {closingId === iss.id && !iss.closed && (
+                        <div class="issue-close-drawer" onClick={(e) => e.stopPropagation()}>
+                          <label class="issue-close-field">
+                            <span>{lang === 'zh' ? '通知智能体' : 'Notify'}</span>
+                            <select
+                              class="issue-close-select"
+                              value={closeTarget}
+                              onChange={(e) => setCloseTarget((e.target as HTMLSelectElement).value)}
+                            >
+                              <option value="">
+                                {lang === 'zh' ? '总控收件箱（默认）' : 'Orchestrator inbox (default)'}
+                              </option>
+                              {Array.from(
+                                new Set([
+                                  ...(iss.owner ? [iss.owner] : []),
+                                  ...teamMembers,
+                                ]),
+                              ).map((m) => (
+                                <option key={m} value={m}>
+                                  @{m}
+                                  {iss.owner === m ? (lang === 'zh' ? '（负责人）' : ' (owner)') : ''}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <input
+                            type="text"
+                            class="issue-close-note"
+                            value={closeNote}
+                            placeholder={lang === 'zh' ? '关闭说明（选填，例如：已实测通过 / 重复问题）...' : 'Close reason (optional)...'}
+                            onInput={(e) => setCloseNote((e.target as HTMLInputElement).value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void confirmCloseIssue(iss);
+                              }
+                            }}
+                          />
+                          <div class="issue-close-btns">
+                            <button
+                              type="button"
+                              class="proto-btn proto-btn-approve"
+                              disabled={submittingClose}
+                              onClick={() => void confirmCloseIssue(iss)}
+                            >
+                              {submittingClose
+                                ? lang === 'zh'
+                                  ? '提交中...'
+                                  : 'Closing...'
+                                : lang === 'zh'
+                                ? '确认关闭并通知'
+                                : 'Confirm Close'}
+                            </button>
+                            <button
+                              type="button"
+                              class="btn"
+                              disabled={submittingClose}
+                              onClick={() => setClosingId(null)}
+                            >
+                              {lang === 'zh' ? '取消' : 'Cancel'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>

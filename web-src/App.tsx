@@ -11,6 +11,7 @@ import type {
   ChatAttachment,
   FieldTestCard,
   InboxSource,
+  IssueRecord,
   Language,
   PaneHealthRow,
   PrototypeBlockFeedback,
@@ -857,6 +858,25 @@ export function App() {
     pendingFieldCardsCount +
     (activePipeline ? Math.max(rawVerifyQueueCount, activePipeline.you, activePipeline.verify) : rawVerifyQueueCount);
 
+  const handleCloseIssue = async (payload: {
+    id: string;
+    note?: string;
+    notifyTarget?: string | null;
+  }): Promise<{ issue: IssueRecord; inboxId: number | null } | null> => {
+    if (staticFallback) return null;
+    const res = await clientRef.current.closeIssue(payload);
+    if (res?.issue) {
+      setData((prev) => {
+        if (!prev) return prev;
+        const nextIssues = (prev.issues ?? []).map((it) => (it.id === res.issue.id ? res.issue : it));
+        return { ...prev, issues: nextIssues };
+      });
+      soundFx.playClick();
+      return { issue: res.issue, inboxId: res.inboxItem?.id ?? null };
+    }
+    return null;
+  };
+
   const openPrototypeReview = (review: PrototypeReview) => {
     setFocusPrototypeReviewId(review.id);
     const fname = review.filePath.split('/').pop() || review.filePath;
@@ -1151,9 +1171,11 @@ export function App() {
               {tab === 'issues' && (
                 <IssuesView
                   issues={displayData.issues ?? []}
+                  teamMembers={displayData.paneHealth.map((p) => p.name)}
                   lang={lang}
                   onInspectIssue={(issue) => setDossier({ kind: 'issue', issue })}
                   onAskLead={(p) => handleAskLead(p, 'issue')}
+                  onCloseIssue={handleCloseIssue}
                   onOpenKbDoc={openKbDocById}
                   onOpenTask={openTaskById}
                 />

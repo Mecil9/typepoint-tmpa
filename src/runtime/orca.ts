@@ -66,6 +66,11 @@ function str(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
+function toEpochSec(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+  return value > 1e12 ? Math.round((value / 1000) * 10) / 10 : Math.round(value * 10) / 10;
+}
+
 export function isOrcaTerminalHandle(paneId: string): boolean {
   return paneId.startsWith('term_');
 }
@@ -460,6 +465,7 @@ export class OrcaAdapter implements RuntimeAdapter {
         status: t.connected === false ? 'unknown' : agent ? mapOrcaAgentState(agent.state) : 'unknown',
         cwd: str(t.worktreePath),
         currentCommand: str(t.agentIdentity),
+        lastActivityAt: agent ? toEpochSec(agent.updatedAt) : null,
       });
     }
     for (const a of agents) {
@@ -472,6 +478,7 @@ export class OrcaAdapter implements RuntimeAdapter {
         status: mapOrcaAgentState(a.state),
         cwd: null,
         currentCommand: null,
+        lastActivityAt: toEpochSec(a.updatedAt),
       });
     }
     return panes;

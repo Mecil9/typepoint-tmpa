@@ -12,6 +12,8 @@ export interface RuntimePane {
   status: AgentStatus;
   cwd?: string | null;
   currentCommand?: string | null;
+  /** Unix timestamp (seconds) of the session's last real message/output activity reported by the runtime. */
+  lastActivityAt?: number | null;
 }
 
 export class RuntimeError extends Error {

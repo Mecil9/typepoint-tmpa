@@ -1588,8 +1588,8 @@ export class HubRepository {
   upsertPaneSnapshots(snapshots: readonly PaneSnapshot[]): void {
     this.transaction(() => {
       const stmt = this.db.prepare(
-        `INSERT INTO pane_snapshots (name, pane_id, runtime, kind, status, interrupted, since, last_heartbeat_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO pane_snapshots (name, pane_id, runtime, kind, status, interrupted, since, last_heartbeat_at, last_activity_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(name) DO UPDATE SET
            pane_id = excluded.pane_id,
            runtime = excluded.runtime,
@@ -1597,10 +1597,21 @@ export class HubRepository {
            status = excluded.status,
            interrupted = excluded.interrupted,
            since = excluded.since,
-           last_heartbeat_at = excluded.last_heartbeat_at`,
+           last_heartbeat_at = excluded.last_heartbeat_at,
+           last_activity_at = excluded.last_activity_at`,
       );
       for (const s of snapshots) {
-        stmt.run(s.name, s.paneId, s.runtime, s.kind, s.status, s.interrupted, s.since, s.lastHeartbeatAt);
+        stmt.run(
+          s.name,
+          s.paneId,
+          s.runtime,
+          s.kind,
+          s.status,
+          s.interrupted,
+          s.since,
+          s.lastHeartbeatAt,
+          s.lastActivityAt ?? null,
+        );
       }
     });
   }
@@ -1618,6 +1629,7 @@ export class HubRepository {
       interrupted: r.interrupted == null ? null : String(r.interrupted),
       since: r.since == null ? null : Number(r.since),
       lastHeartbeatAt: Number(r.last_heartbeat_at),
+      lastActivityAt: r.last_activity_at == null ? null : Number(r.last_activity_at),
     }));
   }
 
@@ -1874,6 +1886,68 @@ export class HubRepository {
     return this.transaction(() => {
       this.getProject();
       return this.writeIssueRow(input);
+    });
+  }
+
+  /**
+   * Human-initiated manual issue closure from the Hub UI: marks the issue closed,
+   * records an event, and enqueues an orchestrator_inbox notice so the orchestrator
+   * and target agent are reliably notified.
+   */
+  closeIssueManually(input: {
+    id: string;
+    note?: string;
+    notifyTarget?: string | null;
+    by?: string;
+  }): { issue: IssueRecord; event: Event; inboxItem: OrchestratorInboxItem } {
+    return this.transaction(() => {
+      this.getProject();
+      const existing = this.getIssue(input.id.trim());
+      if (!existing) {
+        throw new RepositoryError('unknown_issue', `Unknown issue id: ${input.id}`);
+      }
+      const nowSec = Math.round((Date.now() / 1000) * 10) / 10;
+      const actor = input.by?.trim() || 'user';
+      const cleanNote = (input.note ?? '').trim();
+      const rawTarget = input.notifyTarget?.trim() ? input.notifyTarget.trim().replace(/^@/, '') : null;
+      const effectiveTarget = rawTarget || existing.owner || null;
+
+      const updated = this.writeIssueRow({
+        ...existing,
+        id: existing.id,
+        title: existing.title,
+        status: 'closed',
+        closed: true,
+        resolution: existing.resolution || (cleanNote ? cleanNote : null),
+        effect: existing.effect || (cleanNote ? `手动关闭：${cleanNote}` : '用户在中枢手动关闭'),
+      });
+
+      const targetPhrase = effectiveTarget ? ` · 通知 @${effectiveTarget}` : '';
+      const notePhrase = cleanNote ? ` | 说明：${cleanNote}` : '';
+      const summaryText = `[问题关闭] ${updated.id} ${updated.title}${targetPhrase}${notePhrase}`;
+
+      const inboxItem = this.enqueueOrchestratorInbox({
+        source: 'issue',
+        fromActor: actor,
+        targetController: 'lead',
+        text: summaryText,
+        contextRef: `issue:${updated.id}`,
+        ts: nowSec,
+      });
+
+      const event = this.appendEventRow(
+        normalizeEvent({
+          ts: nowSec,
+          who: actor,
+          kind: 'note',
+          to: effectiveTarget,
+          task: updated.taskId ?? null,
+          file: null,
+          text: summaryText,
+        }),
+      );
+
+      return { issue: updated, event, inboxItem };
     });
   }
 
