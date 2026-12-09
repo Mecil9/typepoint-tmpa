@@ -37,8 +37,22 @@ import {
   provisionTaskWorktreeForDispatch,
   verifyAndMergeTask,
 } from '../runtime/orchestrator.js';
-import type { FreshnessSource, GrillQuestionCard, InboxSource, InboxStatus, MailboxKind, PaneSnapshot } from '../types.js';
-import { listDiagrams, resolveDiagramFile } from './diagrams.js';
+import type {
+  FreshnessSource,
+  GrillQuestionCard,
+  InboxSource,
+  InboxStatus,
+  MailboxKind,
+  PaneSnapshot,
+  PrototypeBlockFeedback,
+  PrototypeSectionRef,
+} from '../types.js';
+import {
+  listDiagrams,
+  mimeTypeForPreviewAsset,
+  resolveDiagramFile,
+  resolveRegisteredPrototypeAsset,
+} from './diagrams.js';
 import {
   createDemoCommitDetail,
   createDemoGitGraph,
@@ -954,6 +968,153 @@ export async function startTmpaServer(
       return;
     }
 
+    if (req.method === 'GET' && path === '/api/prototype-reviews') {
+      sendJson(res, 200, { items: repo.listPrototypeReviews() });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/prototype-reviews') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const filePathRaw = typeof body.filePath === 'string' ? body.filePath.trim() : '';
+      const titleRaw = typeof body.title === 'string' ? body.title.trim() : '';
+      if (!filePathRaw) {
+        throw new HttpError(400, 'missing_file_path');
+      }
+      const author = typeof body.author === 'string' ? body.author.trim() : '';
+      const summary = typeof body.summary === 'string' ? body.summary.trim() : '';
+      const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : undefined;
+      const deliveredAt =
+        typeof body.deliveredAt === 'number' && Number.isFinite(body.deliveredAt) ? body.deliveredAt : undefined;
+      const resetReview = body.resetReview === true;
+      const sections: PrototypeSectionRef[] | undefined = Array.isArray(body.sections)
+        ? body.sections
+            .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+            .map((s) => ({
+              id: typeof s.id === 'string' ? s.id.trim() : '',
+              title: typeof s.title === 'string' ? s.title.trim() : '',
+            }))
+            .filter((s) => s.id && s.title)
+        : undefined;
+      const review = repo.upsertPrototypeReview({
+        id,
+        title: titleRaw,
+        author,
+        filePath: filePathRaw,
+        summary,
+        deliveredAt,
+        sections,
+        resetReview,
+      });
+      broadcast('state', buildFullPayload());
+      sendJson(res, 200, { ok: true, review });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/prototype-reviews/review') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const status =
+        body.status === 'approved' || body.status === 'changes_requested' || body.status === 'pending'
+          ? body.status
+          : null;
+      if (!id || !status) {
+        throw new HttpError(400, 'invalid_prototype_review');
+      }
+      if (!repo.getPrototypeReview(id) && body.registerIfMissing && typeof body.registerIfMissing === 'object') {
+        const reg = body.registerIfMissing as Record<string, unknown>;
+        const fp = typeof reg.filePath === 'string' ? reg.filePath.trim() : '';
+        if (fp) {
+          repo.upsertPrototypeReview({
+            id,
+            title: typeof reg.title === 'string' ? reg.title : id,
+            author: typeof reg.author === 'string' ? reg.author : '',
+            filePath: fp,
+            summary: typeof reg.summary === 'string' ? reg.summary : '',
+            deliveredAt:
+              typeof reg.deliveredAt === 'number' && Number.isFinite(reg.deliveredAt) ? reg.deliveredAt : undefined,
+          });
+        }
+      }
+      const overallNote = typeof body.overallNote === 'string' ? body.overallNote : '';
+      const reviewedBy =
+        typeof body.reviewedBy === 'string' && body.reviewedBy.trim() ? body.reviewedBy.trim() : 'user';
+      const blockNotes: PrototypeBlockFeedback[] | undefined = Array.isArray(body.blockNotes)
+        ? body.blockNotes
+            .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === 'object'))
+            .map((b) => ({
+              blockId: typeof b.blockId === 'string' ? b.blockId : '',
+              blockTitle: typeof b.blockTitle === 'string' ? b.blockTitle : '',
+              decision: (b.decision === 'comment' ? 'comment' : 'approve') as 'approve' | 'comment',
+              note: typeof b.note === 'string' ? b.note : '',
+            }))
+            .filter((b) => b.blockId.trim().length > 0)
+        : undefined;
+      const resData = repo.submitPrototypeReview({
+        id,
+        status,
+        overallNote,
+        blockNotes,
+        reviewedBy,
+      });
+      broadcast('event', [resData.event]);
+      broadcast('state', buildFullPayload());
+      sendJson(res, 200, { ok: true, ...resData });
+      return;
+    }
+
+    if (req.method === 'GET' && path.startsWith('/api/prototype-reviews/')) {
+      const rest = path.slice('/api/prototype-reviews/'.length);
+      const viewMarker = '/view/';
+      const idx = rest.indexOf(viewMarker);
+      if (idx > 0) {
+        let reviewId: string;
+        try {
+          reviewId = decodeURIComponent(rest.slice(0, idx));
+        } catch {
+          throw new HttpError(400, 'invalid_prototype_id');
+        }
+        const relAsset = rest.slice(idx + viewMarker.length);
+        const review = repo.getPrototypeReview(reviewId);
+        if (!review) {
+          throw new HttpError(404, 'prototype_review_not_found');
+        }
+        // Resolve the registered HTML path: absolute path, project-relative path, or configured prototypeDirs path.
+        let resolvedHtml: string | null = null;
+        if (isAbsolute(review.filePath) && existsSync(review.filePath)) {
+          resolvedHtml = review.filePath;
+        } else {
+          const fromRoot = resolve(repo.root, review.filePath);
+          if (existsSync(fromRoot)) {
+            resolvedHtml = fromRoot;
+          } else {
+            const cfg = repo.getProjectConfig();
+            const { sources } = resolveConfiguredDiagramSources(
+              repo.root,
+              cfg,
+              demoMode ? [packageDocsDir()] : [],
+            );
+            resolvedHtml = resolveDiagramFile(sources, review.filePath);
+          }
+        }
+        if (!resolvedHtml) {
+          throw new HttpError(404, 'prototype_file_not_found');
+        }
+        const target = resolveRegisteredPrototypeAsset(resolvedHtml, relAsset);
+        if (!target) {
+          throw new HttpError(404, 'prototype_asset_not_found');
+        }
+        const bytes = readFileSync(target);
+        res.writeHead(200, {
+          'Content-Type': mimeTypeForPreviewAsset(target),
+          'Content-Length': bytes.length,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(bytes);
+        return;
+      }
+    }
+
     if (req.method === 'GET' && path === '/api/reports') {
       const kind = urlObj.searchParams.get('kind') ?? undefined;
       const q = urlObj.searchParams.get('q') ?? undefined;
@@ -1020,7 +1181,7 @@ export async function startTmpaServer(
       }
       const bytes = readFileSync(file);
       res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Type': mimeTypeForPreviewAsset(file),
         'Content-Length': bytes.length,
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',

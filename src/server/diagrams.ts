@@ -1,6 +1,34 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import type { DiagramItem } from '../types.js';
+
+const PREVIEW_ASSET_MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+};
+
+export function mimeTypeForPreviewAsset(filePath: string): string {
+  const ext = extname(filePath).toLowerCase();
+  return PREVIEW_ASSET_MIME[ext] ?? 'application/octet-stream';
+}
+
+export function isAllowedPreviewAsset(filePath: string): boolean {
+  const ext = extname(filePath).toLowerCase();
+  return Object.prototype.hasOwnProperty.call(PREVIEW_ASSET_MIME, ext);
+}
 
 export interface DiagramSourceInput {
   id: string;
@@ -249,7 +277,7 @@ export function resolveDiagramFile(
   }
 
   const lastSeg = decodedSegments.at(-1)!;
-  if (!lastSeg.toLowerCase().endsWith('.html')) return null;
+  if (!isAllowedPreviewAsset(lastSeg)) return null;
 
   const sources = normalizeSources(dirsOrSources);
 
@@ -284,5 +312,51 @@ export function resolveDiagramFile(
     if (hit) return hit;
   }
 
+  return null;
+}
+
+/**
+ * Safely resolve the registered prototype HTML file or a relative sibling asset (images/CSS/JS)
+ * strictly within the registered HTML file's parent directory.
+ */
+export function resolveRegisteredPrototypeAsset(
+  registeredHtmlPath: string,
+  requestedRelPath: string,
+): string | null {
+  if (!registeredHtmlPath || !requestedRelPath || requestedRelPath.includes('\0') || requestedRelPath.includes('\\')) {
+    return null;
+  }
+  if (!existsSync(registeredHtmlPath)) return null;
+
+  let decodedSegments: string[];
+  try {
+    decodedSegments = requestedRelPath
+      .split('/')
+      .filter((s) => s.length > 0)
+      .map((s) => decodeURIComponent(s));
+  } catch {
+    return null;
+  }
+  if (decodedSegments.length === 0) return null;
+  for (const seg of decodedSegments) {
+    if (!seg || seg === '.' || seg === '..' || seg.includes('/') || seg.includes('\\') || seg.includes('\0')) {
+      return null;
+    }
+  }
+  const lastSeg = decodedSegments.at(-1)!;
+  if (!isAllowedPreviewAsset(lastSeg)) return null;
+
+  try {
+    const htmlReal = realpathSync(registeredHtmlPath);
+    if (!statSync(htmlReal).isFile()) return null;
+    const parentReal = dirname(htmlReal);
+    const candidate = resolve(parentReal, ...decodedSegments);
+    const targetReal = realpathSync(candidate);
+    if (isInsideRoot(parentReal, targetReal) && statSync(targetReal).isFile()) {
+      return targetReal;
+    }
+  } catch {
+    return null;
+  }
   return null;
 }

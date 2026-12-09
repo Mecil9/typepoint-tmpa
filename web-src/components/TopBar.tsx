@@ -48,6 +48,7 @@ interface TopBarProps {
   openIssues: number;
   blockerCount?: number;
   verifyCount: number;
+  pendingPrototypeCount?: number;
   deliveryPct: number;
   hotIssuesCount: number;
   totalTokens?: number | null;
@@ -98,6 +99,7 @@ export function TopBar(props: TopBarProps) {
     openIssues,
     blockerCount = 0,
     verifyCount,
+    pendingPrototypeCount = 0,
     deliveryPct,
     hotIssuesCount,
     totalTokens = null,
@@ -138,7 +140,12 @@ export function TopBar(props: TopBarProps) {
     { id: 'issues', label: uiT(lang, 'tabIssues'), badge: hotIssuesCount > 0 ? hotIssuesCount : undefined, tone: 'bad' },
     { id: 'kb', label: uiT(lang, 'tabKb') },
     { id: 'reports', label: uiT(lang, 'tabReports') },
-    { id: 'pages', label: uiT(lang, 'tabPages') },
+    {
+      id: 'pages',
+      label: uiT(lang, 'tabPages'),
+      badge: pendingPrototypeCount > 0 ? pendingPrototypeCount : undefined,
+      tone: 'warn',
+    },
     { id: 'diagrams', label: uiT(lang, 'tabDiagrams') },
     { id: 'git', label: uiT(lang, 'tabGit') },
   ];

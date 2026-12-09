@@ -1,7 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { snapshotAt } from '../src/core/derive.js';
 import { computeMilestoneProgress, countLiveWorkingSessions } from '../src/core/homeMetrics.js';
-import type { ChatAttachment, FieldTestCard, InboxSource, Language, PaneHealthRow, Task, VerifyItem } from '../src/types.js';
+import type {
+  ChatAttachment,
+  FieldTestCard,
+  InboxSource,
+  Language,
+  PaneHealthRow,
+  PrototypeBlockFeedback,
+  PrototypeReview,
+  PrototypeReviewStatus,
+  Task,
+  VerifyItem,
+} from '../src/types.js';
 import { HaloCoreCanvas } from './canvas/HaloCoreCanvas.js';
 import { CommandChat } from './components/CommandChat.js';
 import { DiagramsView } from './components/DiagramsView.js';
@@ -106,6 +117,7 @@ export function App() {
   const [lang, setLang] = useState<Language>(initialStoredLang ?? 'en');
   const [selectedAgent, setSelectedAgent] = useState<string | null>(null);
   const [dossier, setDossier] = useState<DossierEntity | null>(null);
+  const [focusPrototypeReviewId, setFocusPrototypeReviewId] = useState<string | null>(null);
   const [chatPrefill, setChatPrefill] = useState<{
     text: string;
     seq: number;
@@ -785,9 +797,49 @@ export function App() {
   const rawVerifyQueueCount = displayData?.verifyQueue.filter((v) => v.status === 'pending').length ?? 0;
   const pendingFieldCardsCount =
     displayData?.fieldTestCards?.filter((c) => c.status === 'pending' && !c.hidden).length ?? 0;
+  const pendingPrototypeReviewsCount =
+    displayData?.prototypeReviews?.filter((r) => r.status === 'pending').length ?? 0;
   const verifyPendingCount =
+    pendingPrototypeReviewsCount +
     pendingFieldCardsCount +
     (activePipeline ? Math.max(rawVerifyQueueCount, activePipeline.you, activePipeline.verify) : rawVerifyQueueCount);
+
+  const openPrototypeReview = (review: PrototypeReview) => {
+    setFocusPrototypeReviewId(review.id);
+    setTab('pages');
+    soundFx.playClick();
+  };
+
+  const handleSubmitPrototypeReview = async (payload: {
+    id: string;
+    status: PrototypeReviewStatus;
+    overallNote?: string;
+    blockNotes?: PrototypeBlockFeedback[];
+    registerIfMissing?: {
+      title: string;
+      author?: string;
+      filePath: string;
+      summary?: string;
+      deliveredAt?: number;
+    };
+  }): Promise<PrototypeReview | null> => {
+    if (staticFallback) return null;
+    const res = await clientRef.current.submitPrototypeReview(payload);
+    if (res?.review) {
+      setData((prev) => {
+        if (!prev) return prev;
+        const list = prev.prototypeReviews ?? [];
+        const exists = list.some((r) => r.id === res.review.id);
+        const nextList = exists
+          ? list.map((r) => (r.id === res.review.id ? res.review : r))
+          : [res.review, ...list];
+        return { ...prev, prototypeReviews: nextList };
+      });
+      soundFx.playClick();
+      return res.review;
+    }
+    return null;
+  };
   const visibleTasksForKpi = replaySnapshot ? replaySnapshot.tasks : displayData?.tasks.tasks ?? [];
   const planItemsForKpi = displayData?.plan.items ?? [];
   const milestonesForKpi = displayData?.plan.milestones ?? [];
@@ -867,6 +919,7 @@ export function App() {
               openIssues={openIssuesTotal}
               blockerCount={blockerCountKpi}
               verifyCount={verifyPendingCount}
+              pendingPrototypeCount={pendingPrototypeReviewsCount}
               deliveryPct={deliveryPctKpi}
               hotIssuesCount={hotIssuesCount}
               totalTokens={totalTokensKpi}
@@ -884,6 +937,11 @@ export function App() {
                 }
               }}
               onOpenVerify={() => {
+                const pendingProto = displayData.prototypeReviews?.find((r) => r.status === 'pending');
+                if (pendingProto) {
+                  openPrototypeReview(pendingProto);
+                  return;
+                }
                 const pendingCard = displayData.fieldTestCards?.find((c) => c.status === 'pending' && !c.hidden);
                 if (pendingCard) {
                   openFieldTestDossier(pendingCard);
@@ -947,6 +1005,7 @@ export function App() {
                   paneHealth={displayData.paneHealth}
                   verifyQueue={displayData.verifyQueue}
                   fieldTestCards={displayData.fieldTestCards ?? []}
+                  prototypeReviews={displayData.prototypeReviews ?? []}
                   events={displayData.events}
                   totalEvents={displayData.totalEvents}
                   latestEventN={displayData.latestEventN}
@@ -983,6 +1042,7 @@ export function App() {
                   onOpenAgentDossier={openAgentDossier}
                   onOpenVerifyDossier={openVerifyDossier}
                   onOpenFieldTestDossier={openFieldTestDossier}
+                  onOpenPrototypeReview={openPrototypeReview}
                   onVerifySubmit={handleVerifySubmit}
                 />
               )}
@@ -1052,12 +1112,16 @@ export function App() {
                 <PagesView
                   pages={displayData.pageProgress ?? []}
                   paneHealth={displayData.paneHealth}
+                  prototypeReviews={displayData.prototypeReviews ?? []}
+                  initialReviewId={focusPrototypeReviewId}
+                  onConsumeInitialReviewId={() => setFocusPrototypeReviewId(null)}
                   lang={lang}
                   fetchPrototypes={
                     staticFallback
                       ? undefined
                       : () => clientRef.current.fetchDiagrams('prototype')
                   }
+                  onSubmitPrototypeReview={staticFallback ? undefined : handleSubmitPrototypeReview}
                 />
               )}
 

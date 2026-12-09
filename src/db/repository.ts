@@ -53,6 +53,10 @@ import type {
   Priority,
   Project,
   ProjectState,
+  PrototypeBlockFeedback,
+  PrototypeReview,
+  PrototypeReviewStatus,
+  PrototypeSectionRef,
   ReportListResponse,
   ReportRecord,
   ReportSummary,
@@ -2534,6 +2538,199 @@ export class HubRepository {
     });
   }
 
+  private rowToPrototypeReview(r: Record<string, unknown>): PrototypeReview {
+    const id = String(r.id);
+    const filePath = String(r.file_path);
+    const fileName = basename(filePath) || 'index.html';
+    return {
+      id,
+      title: String(r.title),
+      author: String(r.author ?? ''),
+      filePath,
+      previewUrl: `/api/prototype-reviews/${encodeURIComponent(id)}/view/${encodeURIComponent(fileName)}`,
+      summary: String(r.summary ?? ''),
+      deliveredAt: Number(r.delivered_at),
+      status: r.status as PrototypeReviewStatus,
+      overallNote: String(r.overall_note ?? ''),
+      blockNotes: parseJson<PrototypeBlockFeedback[]>(String(r.block_notes_json ?? '[]'), []),
+      sections: parseJson<PrototypeSectionRef[]>(String(r.sections_json ?? '[]'), []),
+      reviewedBy: r.reviewed_by ? String(r.reviewed_by) : null,
+      reviewedAt: r.reviewed_at == null ? null : Number(r.reviewed_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  listPrototypeReviews(): PrototypeReview[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM prototype_reviews
+         ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'changes_requested' THEN 1 ELSE 2 END,
+                  delivered_at DESC, updated_at DESC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.rowToPrototypeReview(r));
+  }
+
+  getPrototypeReview(id: string): PrototypeReview | null {
+    const r = this.db.prepare(`SELECT * FROM prototype_reviews WHERE id = ?`).get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return r ? this.rowToPrototypeReview(r) : null;
+  }
+
+  /**
+   * Register or update a prototype confirmation draft in hub.db.
+   * Preserves existing user review decisions unless `resetReview` is true.
+   */
+  upsertPrototypeReview(input: {
+    id?: string;
+    title: string;
+    author?: string;
+    filePath: string;
+    summary?: string;
+    deliveredAt?: number;
+    status?: PrototypeReviewStatus;
+    overallNote?: string;
+    blockNotes?: PrototypeBlockFeedback[];
+    sections?: PrototypeSectionRef[];
+    resetReview?: boolean;
+  }): PrototypeReview {
+    const filePath = input.filePath.trim();
+    if (!filePath) {
+      throw new RepositoryError('invalid_file_path', 'Prototype filePath is required.');
+    }
+    const rawId =
+      input.id?.trim() ||
+      `proto:${basename(filePath)
+        .replace(/\.html?$/i, '')
+        .replace(/[^a-zA-Z0-9_\u4e00-\u9fff.-]+/g, '-')
+        .slice(0, 64)}`;
+    const nowSec = Math.round((Date.now() / 1000) * 10) / 10;
+    let deliveredAt = input.deliveredAt;
+    if (!deliveredAt || !Number.isFinite(deliveredAt)) {
+      try {
+        const resolved = existsSync(filePath) ? filePath : resolve(this.root, filePath);
+        if (existsSync(resolved)) {
+          deliveredAt = Math.round(statSync(resolved).mtimeMs / 1000);
+        }
+      } catch {
+        // Fallback to now
+      }
+    }
+    const finalDeliveredAt = deliveredAt && Number.isFinite(deliveredAt) ? deliveredAt : nowSec;
+
+    return this.transaction(() => {
+      const existing = this.getPrototypeReview(rawId);
+      const keepReview = existing && !input.resetReview && existing.status !== 'pending';
+      const status: PrototypeReviewStatus = keepReview
+        ? existing.status
+        : input.status ?? existing?.status ?? 'pending';
+      const overallNote = keepReview ? existing.overallNote : input.overallNote ?? existing?.overallNote ?? '';
+      const blockNotes = keepReview ? existing.blockNotes : input.blockNotes ?? existing?.blockNotes ?? [];
+      const sections = input.sections && input.sections.length > 0 ? input.sections : existing?.sections ?? [];
+      const reviewedBy = keepReview ? existing.reviewedBy : existing?.reviewedBy ?? null;
+      const reviewedAt = keepReview ? existing.reviewedAt : existing?.reviewedAt ?? null;
+
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO prototype_reviews
+             (id, title, author, file_path, summary, delivered_at, status, overall_note, block_notes_json, sections_json, reviewed_by, reviewed_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          rawId,
+          input.title.trim() || basename(filePath),
+          (input.author ?? existing?.author ?? '').trim(),
+          filePath,
+          (input.summary ?? existing?.summary ?? '').trim(),
+          finalDeliveredAt,
+          status,
+          overallNote,
+          JSON.stringify(blockNotes),
+          JSON.stringify(sections),
+          reviewedBy,
+          reviewedAt,
+          nowSec,
+        );
+
+      return this.getPrototypeReview(rawId)!;
+    });
+  }
+
+  /**
+   * Persist user's confirmation decision ("照建议" / "有意见" + optional block-by-block comments)
+   * and emit a structured hub event readable by the orchestrator. Never auto-dispatches.
+   */
+  submitPrototypeReview(input: {
+    id: string;
+    status: PrototypeReviewStatus;
+    overallNote?: string;
+    blockNotes?: PrototypeBlockFeedback[];
+    reviewedBy?: string;
+  }): { review: PrototypeReview; event: Event } {
+    return this.transaction(() => {
+      const existing = this.getPrototypeReview(input.id.trim());
+      if (!existing) {
+        throw new RepositoryError('not_found', `Unknown prototype review: ${input.id}`);
+      }
+      const nowSec = Math.round((Date.now() / 1000) * 10) / 10;
+      const actor = input.reviewedBy?.trim() || 'user';
+      const cleanOverall = (input.overallNote ?? '').trim();
+      const cleanBlocks: PrototypeBlockFeedback[] = Array.isArray(input.blockNotes)
+        ? input.blockNotes
+            .filter((b) => b && typeof b.blockId === 'string' && b.blockId.trim().length > 0)
+            .map((b) => ({
+              blockId: b.blockId.trim(),
+              blockTitle: (b.blockTitle || b.blockId).trim(),
+              decision: b.decision === 'comment' ? 'comment' : 'approve',
+              note: (b.note ?? '').trim(),
+            }))
+        : existing.blockNotes;
+
+      this.db
+        .prepare(
+          `UPDATE prototype_reviews
+           SET status = ?, overall_note = ?, block_notes_json = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.status,
+          cleanOverall,
+          JSON.stringify(cleanBlocks),
+          input.status === 'pending' ? null : actor,
+          input.status === 'pending' ? null : nowSec,
+          nowSec,
+          existing.id,
+        );
+
+      const tag =
+        input.status === 'approved' ? '照建议' : input.status === 'changes_requested' ? '有意见' : '重开待确认';
+      const kind =
+        input.status === 'approved' ? 'verify_pass' : input.status === 'changes_requested' ? 'verify_reject' : 'note';
+      const blockSummaries = cleanBlocks
+        .filter((b) => b.decision === 'comment' && b.note)
+        .map((b) => `[${b.blockTitle}] ${b.note}`);
+      const parts: string[] = [
+        `[原型确认·${tag}] ${existing.title} (${existing.id})${existing.author ? ` · 交付:${existing.author}` : ''}`,
+      ];
+      if (cleanOverall) parts.push(`总意见：${cleanOverall}`);
+      if (blockSummaries.length > 0) parts.push(`逐块意见：${blockSummaries.join('；')}`);
+
+      const event = this.appendEventRow(
+        normalizeEvent({
+          ts: nowSec,
+          who: actor,
+          kind,
+          to: existing.author || null,
+          file: existing.filePath,
+          text: parts.join(' | '),
+          task: null,
+        }),
+      );
+      return { review: this.getPrototypeReview(existing.id)!, event };
+    });
+  }
+
   getProjectState(options: { includeReports?: boolean } = {}): ProjectState {
     const includeReports = options.includeReports !== false;
     return {
@@ -2543,6 +2740,7 @@ export class HubRepository {
       tasks: this.getTasks(),
       verifyQueue: this.listVerifyQueue(),
       fieldTestCards: this.listFieldTestCards(),
+      prototypeReviews: this.listPrototypeReviews(),
       panes: this.listPaneSnapshots(),
       chat: this.listChat(100),
       activeController: this.getActiveController(),
@@ -2724,6 +2922,12 @@ export class HubRepository {
 
       if (!dryRun && (bundle.fieldTestCards?.length ?? 0) > 0) {
         this.upsertFieldTestCards(bundle.fieldTestCards!);
+      }
+
+      if (!dryRun && (bundle.prototypeReviews?.length ?? 0) > 0) {
+        for (const pr of bundle.prototypeReviews!) {
+          this.upsertPrototypeReview(pr);
+        }
       }
 
       if ((bundle.events?.length ?? 0) > 0) {

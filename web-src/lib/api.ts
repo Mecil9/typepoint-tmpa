@@ -6,6 +6,9 @@ import type {
   InboxSource,
   OrchestratorInboxItem,
   PlanCheckRecord,
+  PrototypeBlockFeedback,
+  PrototypeReview,
+  PrototypeReviewStatus,
   ReportListResponse,
   ReportRecord,
 } from '../../src/types.js';
@@ -220,5 +223,33 @@ export class TmpaApiClient {
     const res = await fetch(`/api/reports/${encodeURIComponent(id)}`, { cache: 'no-store' });
     if (!res.ok) return null;
     return (await res.json()) as ReportRecord;
+  }
+
+  registerPrototypeReview(payload: {
+    id?: string;
+    title: string;
+    author?: string;
+    filePath: string;
+    summary?: string;
+    deliveredAt?: number;
+  }) {
+    return this.postJson<{ ok: boolean; review: PrototypeReview }>('/api/prototype-reviews', payload);
+  }
+
+  submitPrototypeReview(payload: {
+    id: string;
+    status: PrototypeReviewStatus;
+    overallNote?: string;
+    blockNotes?: PrototypeBlockFeedback[];
+    reviewedBy?: string;
+    registerIfMissing?: {
+      title: string;
+      author?: string;
+      filePath: string;
+      summary?: string;
+      deliveredAt?: number;
+    };
+  }) {
+    return this.postJson<{ ok: boolean; review: PrototypeReview }>('/api/prototype-reviews/review', payload);
   }
 }

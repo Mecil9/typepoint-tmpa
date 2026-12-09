@@ -441,6 +441,37 @@ export interface FieldTestCard {
   updatedAt: number;
 }
 
+export type PrototypeReviewStatus = 'pending' | 'approved' | 'changes_requested';
+
+export interface PrototypeSectionRef {
+  id: string;
+  title: string;
+}
+
+export interface PrototypeBlockFeedback {
+  blockId: string;
+  blockTitle: string;
+  decision: 'approve' | 'comment';
+  note: string;
+}
+
+export interface PrototypeReview {
+  id: string;
+  title: string;
+  author: string;
+  filePath: string;
+  previewUrl?: string;
+  summary: string;
+  deliveredAt: number;
+  status: PrototypeReviewStatus;
+  overallNote: string;
+  blockNotes: PrototypeBlockFeedback[];
+  sections: PrototypeSectionRef[];
+  reviewedBy: string | null;
+  reviewedAt: number | null;
+  updatedAt: number;
+}
+
 export interface ProjectState {
   project: Project;
   plan: Plan;
@@ -448,6 +479,7 @@ export interface ProjectState {
   tasks: TaskState;
   verifyQueue: VerifyItem[];
   fieldTestCards?: FieldTestCard[];
+  prototypeReviews?: PrototypeReview[];
   panes: PaneSnapshot[];
   chat: ChatMessage[];
   activeController?: 'lead' | 'deputy';
@@ -520,6 +552,18 @@ export interface ImportBundleV1 {
     note?: string | null;
     refPath?: string | null;
     updatedAt?: number;
+  }>;
+  prototypeReviews?: Array<{
+    id?: string;
+    title: string;
+    author?: string;
+    filePath: string;
+    summary?: string;
+    deliveredAt?: number;
+    status?: PrototypeReviewStatus;
+    overallNote?: string;
+    blockNotes?: PrototypeBlockFeedback[];
+    sections?: PrototypeSectionRef[];
   }>;
   events?: Array<{
     ts: number;

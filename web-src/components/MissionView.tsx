@@ -11,6 +11,7 @@ import type {
   PaneHealthRow,
   PipelineCounts,
   PlanItem,
+  PrototypeReview,
   ReplaySnapshot,
   Task,
   TokenUsageReport,
@@ -48,6 +49,7 @@ interface MissionViewProps {
   paneHealth: PaneHealthRow[];
   verifyQueue: VerifyItem[];
   fieldTestCards?: FieldTestCard[];
+  prototypeReviews?: PrototypeReview[];
   events: Event[];
   totalEvents?: number;
   latestEventN?: number;
@@ -71,6 +73,7 @@ interface MissionViewProps {
   onOpenAgentDossier: (agent: PaneHealthRow) => void;
   onOpenVerifyDossier?: (item: VerifyItem) => void;
   onOpenFieldTestDossier?: (card: FieldTestCard) => void;
+  onOpenPrototypeReview?: (review: PrototypeReview) => void;
   onVerifySubmit: (id: number, decision: 'pass' | 'reject' | 'skip', note?: string) => Promise<void>;
 }
 
@@ -93,6 +96,7 @@ export function MissionView(props: MissionViewProps) {
     paneHealth,
     verifyQueue,
     fieldTestCards = [],
+    prototypeReviews = [],
     events,
     totalEvents,
     latestEventN,
@@ -116,6 +120,7 @@ export function MissionView(props: MissionViewProps) {
     onOpenAgentDossier,
     onOpenVerifyDossier,
     onOpenFieldTestDossier,
+    onOpenPrototypeReview,
     onVerifySubmit,
   } = props;
 
@@ -906,16 +911,27 @@ export function MissionView(props: MissionViewProps) {
           </div>
         </div>
 
-        {/* Cell 4: Human Focus Verify Queue (Field Test Cards + Task Verify Queue mixed) + 5-Stage Strip */}
+        {/* Cell 4: Human Focus Verify Queue (Prototype Confirm Drafts + Field Test Cards + Verify Queue) */}
         {(() => {
+          const pendingProtoReviews = prototypeReviews.filter((r) => r.status === 'pending');
           const pendingFieldCards = fieldTestCards.filter((c) => c.status === 'pending' && !c.hidden);
-          const totalHumanPending = pendingFieldCards.length + pendingVerify.length;
+          const totalHumanPending = pendingProtoReviews.length + pendingFieldCards.length + pendingVerify.length;
+          const formatShortTime = (tsSec: number) => {
+            if (!Number.isFinite(tsSec) || tsSec <= 0) return '';
+            const d = new Date(tsSec * 1000);
+            return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+          };
           return (
             <div class="tcell" style={{ ['--stagger' as string]: 3 }}>
               <div class="tcell-head">
                 <span class="tcell-title">{uiT(lang, 'gridVerify')}</span>
                 <small class="tcell-meta">
                   <span>{totalHumanPending} {lang === 'zh' ? '待办' : 'PEND'}</span>
+                  {pendingProtoReviews.length > 0 && (
+                    <span style={{ color: '#60a5fa', marginLeft: '4px' }}>
+                      · {pendingProtoReviews.length} {lang === 'zh' ? '确认稿' : 'DRAFTS'}
+                    </span>
+                  )}
                   {pendingFieldCards.length > 0 && (
                     <span style={{ color: 'var(--ok)', marginLeft: '4px' }}>
                       · {pendingFieldCards.length} {lang === 'zh' ? '实测卡' : 'CARDS'}
@@ -935,6 +951,63 @@ export function MissionView(props: MissionViewProps) {
                       paddingRight: '2px',
                     }}
                   >
+                    {pendingProtoReviews.map((rev) => (
+                      <div
+                        key={rev.id}
+                        class="route-row is-clickable"
+                        title={`${rev.title}${rev.author ? ` · @${rev.author}` : ''} · ${formatShortTime(rev.deliveredAt)}`}
+                        style={{
+                          gridTemplateColumns: 'auto minmax(0, 1fr) auto auto',
+                          gap: '6px',
+                          padding: '4px 6px',
+                          borderRadius: '4px',
+                          background: 'rgba(96, 165, 250, 0.08)',
+                          border: '1px solid rgba(96, 165, 250, 0.28)',
+                        }}
+                        onClick={() => onOpenPrototypeReview?.(rev)}
+                      >
+                        <span
+                          class="badge"
+                          style={{
+                            fontSize: '9.5px',
+                            padding: '1px 5px',
+                            borderColor: 'rgba(96, 165, 250, 0.55)',
+                            color: '#93c5fd',
+                          }}
+                        >
+                          {lang === 'zh' ? '确认稿' : 'DRAFT'}
+                        </span>
+                        <span class="route-title" style={{ color: 'var(--text-primary)', fontWeight: 500 }}>
+                          {rev.title}
+                        </span>
+                        {rev.author && (
+                          <span
+                            style={{
+                              fontSize: '10px',
+                              fontFamily: 'var(--font-mono)',
+                              color: '#93c5fd',
+                              maxWidth: '88px',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            @{rev.author}
+                          </span>
+                        )}
+                        <span
+                          style={{
+                            fontSize: '10px',
+                            fontFamily: 'var(--font-mono)',
+                            color: 'var(--text-muted)',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {formatShortTime(rev.deliveredAt)}
+                        </span>
+                      </div>
+                    ))}
+
                     {pendingFieldCards.map((card) => {
                       const doneSteps = card.steps.filter((s) => s.checked).length;
                       const totalSteps = card.steps.length;

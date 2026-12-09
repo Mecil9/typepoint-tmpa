@@ -409,6 +409,35 @@ export const MCP_TOOLS: McpToolDef[] = [
       },
     },
   },
+  {
+    name: 'tmpa_prototype_register',
+    description: 'Register or update an HTML prototype / confirmation draft for in-hub human review.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        root: { type: 'string' },
+        id: { type: 'string' },
+        title: { type: 'string' },
+        author: { type: 'string' },
+        filePath: { type: 'string' },
+        summary: { type: 'string' },
+        deliveredAt: { type: 'number' },
+        resetReview: { type: 'boolean' },
+      },
+      required: ['title', 'filePath'],
+    },
+  },
+  {
+    name: 'tmpa_prototype_list',
+    description: 'List registered prototype confirmation drafts and their user review statuses/comments.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        root: { type: 'string' },
+        status: { type: 'string', enum: ['pending', 'approved', 'changes_requested'] },
+      },
+    },
+  },
 ];
 
 function resolveRepoRoot(args: Record<string, unknown>, defaultCwd: string): string {
@@ -908,6 +937,25 @@ export class TmpaMcpHandler {
             );
           }
           return { docs };
+        }
+        case 'tmpa_prototype_register': {
+          const review = repo.upsertPrototypeReview({
+            id: typeof args.id === 'string' ? args.id : undefined,
+            title: String(args.title ?? ''),
+            author: typeof args.author === 'string' ? args.author : '',
+            filePath: String(args.filePath ?? ''),
+            summary: typeof args.summary === 'string' ? args.summary : '',
+            deliveredAt: typeof args.deliveredAt === 'number' ? args.deliveredAt : undefined,
+            resetReview: args.resetReview === true,
+          });
+          return { review };
+        }
+        case 'tmpa_prototype_list': {
+          let items = repo.listPrototypeReviews();
+          if (typeof args.status === 'string') {
+            items = items.filter((r) => r.status === args.status);
+          }
+          return { items };
         }
         default:
           throw new Error(`Unknown tool: ${name}`);

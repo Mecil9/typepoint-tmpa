@@ -893,6 +893,56 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
       return 0;
     }
 
+    case 'prototype': {
+      const sub = positional[1] ?? 'list';
+      const root = requireRoot(cwd);
+      const repo = HubRepository.open(root);
+      try {
+        if (sub === 'register') {
+          const title = typeof flags.title === 'string' ? flags.title.trim() : '';
+          const filePath = typeof flags.file === 'string' ? flags.file.trim() : '';
+          if (!title || !filePath) {
+            process.stderr.write(
+              'Usage: tmpa prototype register --title "Title" --file /path/to/confirm.html [--author pane] [--id ID] [--summary TEXT] [--reset] [--json]\n',
+            );
+            return 1;
+          }
+          const review = repo.upsertPrototypeReview({
+            id: typeof flags.id === 'string' ? flags.id : undefined,
+            title,
+            author: typeof flags.author === 'string' ? flags.author : '',
+            filePath,
+            summary: typeof flags.summary === 'string' ? flags.summary : '',
+            resetReview: flags.reset === true,
+          });
+          if (asJson) {
+            process.stdout.write(JSON.stringify({ review }, null, 2) + '\n');
+          } else {
+            process.stdout.write(`Registered prototype review ${review.id} (${review.status}): ${review.title}\n`);
+          }
+          return 0;
+        }
+        if (sub === 'list') {
+          let items = repo.listPrototypeReviews();
+          if (typeof flags.status === 'string') {
+            items = items.filter((r) => r.status === flags.status);
+          }
+          if (asJson) {
+            process.stdout.write(JSON.stringify({ items }, null, 2) + '\n');
+          } else {
+            for (const r of items) {
+              process.stdout.write(`${r.id} [${r.status}] ${r.title} (${r.author || '—'}) ${r.filePath}\n`);
+            }
+          }
+          return 0;
+        }
+        process.stderr.write('Usage: tmpa prototype <list|register> ...\n');
+        return 1;
+      } finally {
+        repo.close();
+      }
+    }
+
     default:
       process.stderr.write(`Unknown command: ${cmd}\n`);
       printHelp();

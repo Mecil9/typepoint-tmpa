@@ -269,6 +269,24 @@ CREATE TABLE IF NOT EXISTS field_test_cards (
 );
 
 CREATE INDEX IF NOT EXISTS idx_field_test_cards_status ON field_test_cards(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS prototype_reviews (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  author TEXT NOT NULL DEFAULT '',
+  file_path TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  delivered_at REAL NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'changes_requested')),
+  overall_note TEXT NOT NULL DEFAULT '',
+  block_notes_json TEXT NOT NULL DEFAULT '[]',
+  sections_json TEXT NOT NULL DEFAULT '[]',
+  reviewed_by TEXT,
+  reviewed_at REAL,
+  updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_prototype_reviews_status ON prototype_reviews(status, delivered_at DESC);
 `;
 
 function ensureColumn(db: DatabaseSync, table: string, column: string, ddl: string): void {
