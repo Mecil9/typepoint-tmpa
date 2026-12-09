@@ -197,7 +197,10 @@ export function GitGraphView({ lang, fetchGitGraph, onInspectCommit }: GitGraphV
 
       <section class="hud-panel is-fill-panel">
         <div class="panel-body" style={{ padding: '8px 12px', overflow: 'auto' }}>
-          <svg viewBox={`0 0 980 ${svgH}`} style={{ width: '100%', minWidth: '720px', height: `${svgH}px` }}>
+          <svg
+            viewBox={`0 0 980 ${svgH}`}
+            style={{ width: '100%', minWidth: '720px', height: `${svgH}px`, flexShrink: 0, display: 'block' }}
+          >
             {limitCommits.map(([sha, parents, ts, author, subject], rowIdx) => {
               const isMerge = parents.length > 1;
               const lane = isMerge ? 0 : rowIdx % 3 === 0 ? 0 : 1 + (parseInt(sha.slice(0, 2), 16) % 3);

@@ -21,7 +21,7 @@ export function DiagramsView({ lang, fetchDiagrams, onRedraw }: DiagramsViewProp
   const [configured, setConfigured] = useState(false);
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<string>('');
-  const [category, setCategory] = useState<'all' | 'diagram' | 'prototype'>('all');
+  const [category, setCategory] = useState<'all' | 'diagram' | 'prototype'>('diagram');
   const [search, setSearch] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -32,8 +32,14 @@ export function DiagramsView({ lang, fetchDiagrams, onRedraw }: DiagramsViewProp
       setItems(payload.items);
       setSources(payload.sources);
       setConfigured(payload.configured);
-      if (payload.items.length > 0 && !payload.items.some((d) => d.name === selected)) {
-        setSelected(payload.items[0].name);
+      const hasDiagrams = payload.items.some((d) => (d.category ?? 'diagram') === 'diagram');
+      const initialCat = hasDiagrams ? 'diagram' : 'all';
+      setCategory((prev) => (prev === 'diagram' && !hasDiagrams ? 'all' : prev));
+      const candidates = initialCat === 'diagram'
+        ? payload.items.filter((d) => (d.category ?? 'diagram') === 'diagram')
+        : payload.items;
+      if (candidates.length > 0 && !candidates.some((d) => d.name === selected)) {
+        setSelected(candidates[0].name);
       }
     } finally {
       setLoading(false);
