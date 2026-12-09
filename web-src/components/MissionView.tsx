@@ -24,8 +24,10 @@ import {
   deriveFocusTaskDisplay,
   formatEventTimeShort,
   partitionTasksByAssignee,
+  rankFocusTasks,
   resolveConcurrencyTone,
   resolveTaskStepTone,
+  type LiveGitWorktree,
 } from '../../src/core/homeMetrics.js';
 import { formatLargeTokenCount } from '../../src/core/reportMetrics.js';
 import { buildAgentColorMap, isDeputyAgent, isOrchestratorAgent } from '../lib/agentColors.js';
@@ -69,6 +71,9 @@ interface MissionViewProps {
   lang: Language;
   selectedAgent: string | null;
   onSelectAgent: (name: string | null) => void;
+  focusedTaskId?: number | null;
+  onFocusTaskId?: (taskId: number | null) => void;
+  gitWorktrees?: LiveGitWorktree[];
   onOpenTaskDossier: (task: Task) => void;
   onOpenAgentDossier: (agent: PaneHealthRow) => void;
   onOpenVerifyDossier?: (item: VerifyItem) => void;
@@ -116,6 +121,9 @@ export function MissionView(props: MissionViewProps) {
     lang,
     selectedAgent,
     onSelectAgent,
+    focusedTaskId = null,
+    onFocusTaskId,
+    gitWorktrees = [],
     onOpenTaskDossier,
     onOpenAgentDossier,
     onOpenVerifyDossier,
@@ -125,13 +133,19 @@ export function MissionView(props: MissionViewProps) {
   } = props;
 
   const [selectedPipeStage, setSelectedPipeStage] = useState<PipeStageKey | null>(null);
+  const [focusMode, setFocusMode] = useState<'task' | 'worktrees'>('task');
+  const [focusIndex, setFocusIndex] = useState<number>(0);
+  const [verifyTab, setVerifyTab] = useState<'pending' | 'history'>('pending');
   const visibleTasks = replay ? replay.tasks : tasks;
   const openTasks = visibleTasks.filter((t) => t.step !== 'done');
 
   const pendingVerify = verifyQueue.filter((v) => v.status === 'pending');
-  const focusVerify = pendingVerify[0] ?? null;
 
-  // Prioritize active tasks for Cell 3 focus task and Cell 5 route list
+  // Prioritize active tasks for Cell 3 focus task (ranked by live owner/worktree/events) and Cell 5 route list
+  const rankedFocusTasks = rankFocusTasks(visibleTasks, events, paneHealth, gitWorktrees, selectedAgent);
+  const activeFocusPool = rankedFocusTasks.filter((t) => t.step !== 'queued' && t.step !== 'done');
+  const focusPool = activeFocusPool.length > 0 ? activeFocusPool : rankedFocusTasks.slice(0, 12);
+
   const prioritizedRouteTasks = [...visibleTasks].sort((a, b) => {
     const rank = (step: Task['step']) => {
       if (step === 'working') return 0;
@@ -147,11 +161,20 @@ export function MissionView(props: MissionViewProps) {
     return a.id - b.id;
   });
 
+  const pinnedTask =
+    focusedTaskId != null ? visibleTasks.find((t) => t.id === focusedTaskId && t.step !== 'done') ?? null : null;
+  const safeFocusIdx = focusPool.length > 0 ? ((focusIndex % focusPool.length) + focusPool.length) % focusPool.length : 0;
   const activeTask =
-    (selectedAgent && prioritizedRouteTasks.find((t) => t.agent === selectedAgent && t.step !== 'done')) ||
-    prioritizedRouteTasks.find((t) => t.step !== 'done') ||
-    prioritizedRouteTasks[0] ||
+    pinnedTask ??
+    (selectedAgent && rankedFocusTasks.find((t) => t.agent === selectedAgent && t.step !== 'done')) ??
+    focusPool[safeFocusIdx] ??
+    rankedFocusTasks[0] ??
     null;
+  const displayedFocusPos = activeTask
+    ? Math.max(0, focusPool.findIndex((t) => t.id === activeTask.id))
+    : 0;
+  const liveNonMainWorktrees = gitWorktrees.filter((w) => w.branch && w.branch !== 'main' && w.branch !== 'master');
+  const displayWorktrees = liveNonMainWorktrees.length > 0 ? liveNonMainWorktrees : gitWorktrees;
 
   const workingAgents = countLiveWorkingSessions(paneHealth);
   const workingAgentNames = paneHealth.filter((p) => p.status === 'working').map((p) => p.name);
@@ -178,7 +201,7 @@ export function MissionView(props: MissionViewProps) {
   const singleModelIsolation = uniqueCliCount === 1 && reviewerCount >= 1;
 
   // D11: Strictly authentic focus task fields — never fabricate default worktree/owner/files/log.
-  const focusDisplay = deriveFocusTaskDisplay(activeTask, milestones, events, paneHealth, teamAgents);
+  const focusDisplay = deriveFocusTaskDisplay(activeTask, milestones, events, paneHealth, teamAgents, gitWorktrees);
 
   // D12: Only show reported token totals (empty when unreported).
   const tokBuckets = (tokenUsage?.byTool ?? [])
@@ -843,79 +866,197 @@ export function MissionView(props: MissionViewProps) {
           </div>
         </div>
 
-        {/* Cell 3: Active Task & Worktree Live Context (D11 — no fabricated defaults) */}
+        {/* Cell 3: Active Task & Live Git Worktree Context (D11 — authentic + interactive switcher) */}
         <div
-          class="tcell is-clickable"
+          class="tcell"
           style={{ ['--stagger' as string]: 2 }}
-          onClick={() => {
-            if (activeTask) onOpenTaskDossier(activeTask);
-          }}
         >
           <div class="tcell-head">
             <span class="tcell-title">{uiT(lang, 'gridWorkspace')}</span>
-            <small class="tcell-meta">
-              {activeTask ? (
+            <small class="tcell-meta" style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+              {displayWorktrees.length > 0 && (
+                <button
+                  type="button"
+                  class={`btn-mono ${focusMode === 'worktrees' ? 'is-mint' : ''}`}
+                  style={{ padding: '0px 5px', fontSize: '9.5px', lineHeight: '16px' }}
+                  onClick={() => setFocusMode((m) => (m === 'task' ? 'worktrees' : 'task'))}
+                  title={lang === 'zh' ? '切换查看实时 Git Worktree 列表' : 'Toggle live Git worktrees list'}
+                >
+                  WT {displayWorktrees.length}
+                </button>
+              )}
+              {focusMode === 'task' && focusPool.length > 1 && (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '2px' }}>
+                  <button
+                    type="button"
+                    class="btn-mono"
+                    style={{ padding: '0px 4px', fontSize: '10px', lineHeight: '15px' }}
+                    onClick={() => {
+                      onFocusTaskId?.(null);
+                      setFocusIndex((idx) => (idx - 1 + focusPool.length) % focusPool.length);
+                    }}
+                    title={lang === 'zh' ? '上一条活跃任务' : 'Previous active task'}
+                  >
+                    ‹
+                  </button>
+                  <span style={{ fontSize: '9.5px', color: 'var(--text-muted)' }}>
+                    {displayedFocusPos + 1}/{focusPool.length}
+                  </span>
+                  <button
+                    type="button"
+                    class="btn-mono"
+                    style={{ padding: '0px 4px', fontSize: '10px', lineHeight: '15px' }}
+                    onClick={() => {
+                      onFocusTaskId?.(null);
+                      setFocusIndex((idx) => (idx + 1) % focusPool.length);
+                    }}
+                    title={lang === 'zh' ? '下一条活跃任务' : 'Next active task'}
+                  >
+                    ›
+                  </button>
+                </span>
+              )}
+              {focusMode === 'task' && activeTask ? (
                 <>
                   <span>#{activeTask.id}</span>
                   <span class={`focus-step-pill ${toneToCls(resolveTaskStepTone(activeTask.step))}`}>
                     {uiStep(lang, activeTask.step)}
                   </span>
                 </>
-              ) : (
+              ) : focusMode === 'task' ? (
                 'IDLE'
-              )}
+              ) : null}
             </small>
           </div>
           <div class="tcell-body tcell-focus">
-            <div class="focus-spec">
-              <div class="focus-task-title" title={activeTask?.title ?? ''}>
-                {activeTask ? activeTask.title : lang === 'zh' ? '等待立项派单' : 'Awaiting kickoff'}
-              </div>
-              <div class="spec-grid">
-                <span class="spec-k">Worktree</span>
-                <span
-                  class={`spec-v ${focusDisplay.worktree ? 'is-mint' : 'is-empty'}`}
-                  title={focusDisplay.worktree ?? (lang === 'zh' ? '未关联 worktree' : 'No worktree bound')}
+            {focusMode === 'worktrees' ? (
+              <>
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '4px',
+                    overflowY: 'auto',
+                    maxHeight: '116px',
+                    paddingRight: '2px',
+                  }}
                 >
-                  {focusDisplay.worktree ?? '—'}
-                </span>
-                <span class="spec-k">{lang === 'zh' ? '负责人' : 'Owner'}</span>
-                <span
-                  class={`spec-v ${focusDisplay.owner ? '' : 'is-empty'}`}
-                  title={focusDisplay.owner ? `@${focusDisplay.owner}` : lang === 'zh' ? '未分配负责人' : 'Unassigned'}
+                  {displayWorktrees.slice(0, 8).map((wt) => (
+                    <div
+                      key={`${wt.path}:${wt.sha}`}
+                      class="route-row is-clickable"
+                      style={{
+                        gridTemplateColumns: 'minmax(0, 1fr) auto',
+                        gap: '6px',
+                        padding: '3px 6px',
+                        borderRadius: '4px',
+                        background: 'rgba(52, 211, 153, 0.05)',
+                        border: '1px solid rgba(52, 211, 153, 0.16)',
+                      }}
+                      title={`${wt.branch ?? 'detached'} · ${wt.path}${wt.subject ? `\n${wt.sha.slice(0, 7)} ${wt.subject}` : ''}`}
+                      onClick={() => onJumpTab?.('git')}
+                    >
+                      <span
+                        class="route-title"
+                        style={{ color: 'var(--ok)', fontFamily: 'var(--font-mono)', fontSize: '10.5px' }}
+                      >
+                        {wt.branch ?? wt.path.split('/').pop()}
+                      </span>
+                      <span style={{ fontSize: '10px', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
+                        {wt.sha.slice(0, 7)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                <div class="tcell-foot">
+                  <span>
+                    {lang === 'zh' ? `共 ${displayWorktrees.length} 个活跃 Worktree` : `${displayWorktrees.length} LIVE WORKTREES`}
+                  </span>
+                  <span class="is-clickable" onClick={() => onJumpTab?.('git')}>
+                    {lang === 'zh' ? 'GIT 拓扑 ▸' : 'GIT GRAPH ▸'}
+                  </span>
+                </div>
+              </>
+            ) : (
+              <>
+                <div
+                  class="focus-spec is-clickable"
+                  onClick={() => {
+                    if (activeTask) onOpenTaskDossier(activeTask);
+                  }}
                 >
-                  {focusDisplay.owner ? `@${focusDisplay.owner}` : '—'}
-                </span>
-                <span class="spec-k">{lang === 'zh' ? '关联文件' : 'Files'}</span>
-                <span
-                  class={`spec-v ${focusDisplay.latestFile ? '' : 'is-empty'}`}
-                  title={focusDisplay.latestFile ?? (lang === 'zh' ? '暂无关联变更文件' : 'No linked files')}
-                >
-                  {focusDisplay.latestFile ?? '—'}
-                </span>
-                <span class="spec-k">{lang === 'zh' ? '最新日志' : 'Log'}</span>
-                <span
-                  class={`spec-v ${focusDisplay.latestLog ? '' : 'is-empty'}`}
-                  title={focusDisplay.latestLog ?? (lang === 'zh' ? '暂无该任务日志' : 'No task event yet')}
-                >
-                  {focusDisplay.latestLog ?? '—'}
-                </span>
-              </div>
-            </div>
-            <div class="tcell-foot">
-              <span class="foot-ellipsis" title={focusDisplay.milestoneTitle ?? ''}>
-                {activeTask ? `${activeTask.priority}${focusDisplay.milestoneTitle ? ` · ${focusDisplay.milestoneTitle}` : ''}` : '—'}
-              </span>
-              <span>{uiT(lang, 'dossierTitle').toUpperCase()} ▸</span>
-            </div>
+                  <div class="focus-task-title" title={activeTask?.title ?? ''}>
+                    {activeTask ? activeTask.title : lang === 'zh' ? '等待立项派单' : 'Awaiting kickoff'}
+                  </div>
+                  <div class="spec-grid">
+                    <span class="spec-k">Worktree</span>
+                    <span
+                      class={`spec-v ${focusDisplay.worktree ? 'is-mint is-clickable' : 'is-empty'}`}
+                      title={
+                        focusDisplay.worktree
+                          ? `${focusDisplay.worktree}${focusDisplay.worktreePath ? `\n${focusDisplay.worktreePath}` : ''}`
+                          : lang === 'zh'
+                          ? '未关联 worktree'
+                          : 'No worktree bound'
+                      }
+                      onClick={(e) => {
+                        if (focusDisplay.worktree) {
+                          e.stopPropagation();
+                          onJumpTab?.('git');
+                        }
+                      }}
+                    >
+                      {focusDisplay.worktree ?? '—'}
+                    </span>
+                    <span class="spec-k">{lang === 'zh' ? '负责人' : 'Owner'}</span>
+                    <span
+                      class={`spec-v ${focusDisplay.owner ? '' : 'is-empty'}`}
+                      title={focusDisplay.owner ? `@${focusDisplay.owner}` : lang === 'zh' ? '未分配负责人' : 'Unassigned'}
+                    >
+                      {focusDisplay.owner ? `@${focusDisplay.owner}` : '—'}
+                    </span>
+                    <span class="spec-k">{lang === 'zh' ? '关联提交' : 'Files / Ref'}</span>
+                    <span
+                      class={`spec-v ${focusDisplay.latestFile ? '' : 'is-empty'}`}
+                      title={focusDisplay.latestFile ?? (lang === 'zh' ? '暂无关联文件或提交' : 'No linked files')}
+                    >
+                      {focusDisplay.latestFile ?? '—'}
+                    </span>
+                    <span class="spec-k">{lang === 'zh' ? '最新日志' : 'Log'}</span>
+                    <span
+                      class={`spec-v ${focusDisplay.latestLog ? '' : 'is-empty'}`}
+                      title={focusDisplay.latestLog ?? (lang === 'zh' ? '暂无该任务日志' : 'No task event yet')}
+                    >
+                      {focusDisplay.latestLog ?? '—'}
+                    </span>
+                  </div>
+                </div>
+                <div class="tcell-foot">
+                  <span class="foot-ellipsis" title={focusDisplay.milestoneTitle ?? ''}>
+                    {activeTask ? `${activeTask.priority}${focusDisplay.milestoneTitle ? ` · ${focusDisplay.milestoneTitle}` : ''}` : '—'}
+                  </span>
+                  <span
+                    class="is-clickable"
+                    onClick={() => {
+                      if (activeTask) onOpenTaskDossier(activeTask);
+                    }}
+                  >
+                    {uiT(lang, 'dossierTitle').toUpperCase()} ▸
+                  </span>
+                </div>
+              </>
+            )}
           </div>
         </div>
 
-        {/* Cell 4: Human Focus Verify Queue (Prototype Confirm Drafts + Field Test Cards + Verify Queue) */}
+        {/* Cell 4: Human Focus Verify Queue (Prototype Confirm Drafts + Field Test Cards + Verify Queue + Reviewed History) */}
         {(() => {
           const pendingProtoReviews = prototypeReviews.filter((r) => r.status === 'pending');
+          const reviewedProtoReviews = prototypeReviews.filter((r) => r.status !== 'pending');
           const pendingFieldCards = fieldTestCards.filter((c) => c.status === 'pending' && !c.hidden);
+          const reviewedFieldCards = fieldTestCards.filter((c) => c.status !== 'pending' && !c.hidden);
           const totalHumanPending = pendingProtoReviews.length + pendingFieldCards.length + pendingVerify.length;
+          const totalHumanReviewed = reviewedProtoReviews.length + reviewedFieldCards.length;
           const formatShortTime = (tsSec: number) => {
             if (!Number.isFinite(tsSec) || tsSec <= 0) return '';
             const d = new Date(tsSec * 1000);
@@ -925,22 +1066,107 @@ export function MissionView(props: MissionViewProps) {
             <div class="tcell" style={{ ['--stagger' as string]: 3 }}>
               <div class="tcell-head">
                 <span class="tcell-title">{uiT(lang, 'gridVerify')}</span>
-                <small class="tcell-meta">
+                <small class="tcell-meta" style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
                   <span>{totalHumanPending} {lang === 'zh' ? '待办' : 'PEND'}</span>
                   {pendingProtoReviews.length > 0 && (
-                    <span style={{ color: '#60a5fa', marginLeft: '4px' }}>
+                    <span style={{ color: '#60a5fa' }}>
                       · {pendingProtoReviews.length} {lang === 'zh' ? '确认稿' : 'DRAFTS'}
                     </span>
                   )}
                   {pendingFieldCards.length > 0 && (
-                    <span style={{ color: 'var(--ok)', marginLeft: '4px' }}>
+                    <span style={{ color: 'var(--ok)' }}>
                       · {pendingFieldCards.length} {lang === 'zh' ? '实测卡' : 'CARDS'}
                     </span>
+                  )}
+                  {totalHumanReviewed > 0 && (
+                    <button
+                      type="button"
+                      class={`btn-mono ${verifyTab === 'history' ? 'is-mint' : ''}`}
+                      style={{ padding: '0px 5px', fontSize: '9.5px', lineHeight: '16px' }}
+                      onClick={() => setVerifyTab((v) => (v === 'pending' ? 'history' : 'pending'))}
+                    >
+                      {verifyTab === 'history'
+                        ? lang === 'zh'
+                          ? '回待办'
+                          : 'Pending'
+                        : lang === 'zh'
+                        ? `已审 ${totalHumanReviewed}`
+                        : `Done ${totalHumanReviewed}`}
+                    </button>
                   )}
                 </small>
               </div>
               <div class="tcell-body tcell-verify">
-                {totalHumanPending > 0 ? (
+                {verifyTab === 'history' && totalHumanReviewed > 0 ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '5px',
+                      overflowY: 'auto',
+                      maxHeight: '112px',
+                      paddingRight: '2px',
+                    }}
+                  >
+                    {reviewedProtoReviews.map((rev) => (
+                      <div
+                        key={rev.id}
+                        class="route-row is-clickable"
+                        title={`${rev.title}${rev.overallNote ? `\n${rev.overallNote}` : ''}`}
+                        style={{
+                          gridTemplateColumns: 'auto minmax(0, 1fr) auto',
+                          gap: '6px',
+                          padding: '4px 6px',
+                          borderRadius: '4px',
+                          background: 'rgba(148, 163, 184, 0.06)',
+                          border: '1px solid rgba(148, 163, 184, 0.2)',
+                        }}
+                        onClick={() => onOpenPrototypeReview?.(rev)}
+                      >
+                        <span
+                          class={`badge ${rev.status === 'approved' ? 'done' : 'blocked'}`}
+                          style={{ fontSize: '9.5px', padding: '1px 5px' }}
+                        >
+                          {rev.status === 'approved' ? (lang === 'zh' ? '已确认' : 'OK') : lang === 'zh' ? '有意见' : 'CHG'}
+                        </span>
+                        <span class="route-title" style={{ color: 'var(--text-primary)' }}>
+                          {rev.title}
+                        </span>
+                        <span style={{ fontSize: '10px', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
+                          {formatShortTime(rev.reviewedAt ?? rev.updatedAt)}
+                        </span>
+                      </div>
+                    ))}
+                    {reviewedFieldCards.map((card) => (
+                      <div
+                        key={card.id}
+                        class="route-row is-clickable"
+                        style={{
+                          gridTemplateColumns: 'auto minmax(0, 1fr) auto',
+                          gap: '6px',
+                          padding: '4px 6px',
+                          borderRadius: '4px',
+                          background: 'rgba(148, 163, 184, 0.06)',
+                          border: '1px solid rgba(148, 163, 184, 0.2)',
+                        }}
+                        onClick={() => onOpenFieldTestDossier?.(card)}
+                      >
+                        <span
+                          class={`badge ${card.status === 'passed' ? 'done' : 'blocked'}`}
+                          style={{ fontSize: '9.5px', padding: '1px 5px' }}
+                        >
+                          {card.status === 'passed' ? (lang === 'zh' ? '实测过' : 'PASS') : lang === 'zh' ? '有问题' : 'FAIL'}
+                        </span>
+                        <span class="route-title" style={{ color: 'var(--text-primary)' }}>
+                          {card.title}
+                        </span>
+                        <span style={{ fontSize: '10px', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
+                          {formatShortTime(card.resultAt ?? card.updatedAt)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : totalHumanPending > 0 ? (
                   <div
                     style={{
                       display: 'flex',
@@ -1110,7 +1336,17 @@ export function MissionView(props: MissionViewProps) {
                     ))}
                   </div>
                 ) : (
-                  <div class="verify-inline-empty">{uiT(lang, 'verifyEmpty')}</div>
+                  <div class="verify-inline-empty" style={{ display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'flex-start' }}>
+                    <span>{uiT(lang, 'verifyEmpty')}</span>
+                    <button
+                      type="button"
+                      class="btn-mono"
+                      style={{ fontSize: '10.5px', padding: '2px 8px' }}
+                      onClick={() => onJumpTab?.('pages')}
+                    >
+                      {lang === 'zh' ? '查看原型与确认稿 ▸' : 'Open Prototypes & Drafts ▸'}
+                    </button>
+                  </div>
                 )}
                 {(() => {
                   const pipeDoneTotal = Math.max(overallProgress.done, pipeline.done);

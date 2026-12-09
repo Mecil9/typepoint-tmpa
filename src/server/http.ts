@@ -351,6 +351,7 @@ export async function startTmpaServer(
   const activeResponders = new Set<ChildProcess>();
   let lastDbPollAt: number | null = Date.now() / 1000;
   let lastRuntimePollAt: number | null = Date.now() / 1000;
+  let lastProtoSyncAt = 0;
   let wakeState: WakeState | null = null;
 
   const broadcast = (event: string, data: unknown) => {
@@ -379,6 +380,10 @@ export async function startTmpaServer(
     repo.syncProjectConfig();
     if (!demoMode) {
       repo.syncFieldTestCardsFromConfigDirs();
+      if (nowSec - lastProtoSyncAt >= 15) {
+        lastProtoSyncAt = nowSec;
+        repo.syncPrototypeReviewsFromConfigDirs();
+      }
     }
     const state = repo.getProjectState({ includeReports: false });
     const reportsMeta = repo.getReportStats();
@@ -969,6 +974,9 @@ export async function startTmpaServer(
     }
 
     if (req.method === 'GET' && path === '/api/prototype-reviews') {
+      if (!demoMode) {
+        repo.syncPrototypeReviewsFromConfigDirs();
+      }
       sendJson(res, 200, { items: repo.listPrototypeReviews() });
       return;
     }

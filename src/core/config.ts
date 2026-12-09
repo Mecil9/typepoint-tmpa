@@ -20,15 +20,20 @@ export interface ProjectSourcesConfig {
   testCardDirs?: PathSourceEntry[];
 }
 
+export type HubOperationMode = 'observe' | 'orchestrate';
+
 export interface WorkflowGatesConfig {
   prdPaths?: string[];
   archPaths?: string[];
 }
 
 export interface ProjectConfig {
+  mode?: HubOperationMode;
   goal?: string;
   autoDispatch?: boolean;
   currentMilestone?: string;
+  autoDiscoverPrototypeReviews?: boolean;
+  prototypeReviewPattern?: string;
   gitRepos?: PathSourceEntry[];
   diagramDirs?: PathSourceEntry[];
   prototypeDirs?: PathSourceEntry[];
@@ -280,6 +285,12 @@ export function resolveAutoDispatch(ctx: AutoDispatchContext): boolean {
   if (typeof ctx.config?.autoDispatch === 'boolean') {
     return ctx.config.autoDispatch;
   }
+  if (ctx.config?.mode === 'observe') {
+    return false;
+  }
+  if (ctx.config?.mode === 'orchestrate') {
+    return true;
+  }
   if ((ctx.project?.importSources?.length ?? 0) > 0) {
     return false;
   }
@@ -287,6 +298,55 @@ export function resolveAutoDispatch(ctx: AutoDispatchContext): boolean {
     return false;
   }
   return true;
+}
+
+export function resolveHubMode(ctx: AutoDispatchContext): HubOperationMode {
+  if (ctx.config?.mode === 'observe' || ctx.config?.mode === 'orchestrate') {
+    return ctx.config.mode;
+  }
+  return resolveAutoDispatch(ctx) ? 'orchestrate' : 'observe';
+}
+
+/**
+ * Generic auto-detector for `tmpa init --attach <dir>` to scaffold `.tmpa/config.json`
+ * for an existing project safely in `observe` mode (`autoDispatch: false`).
+ */
+export function detectAttachProjectSources(targetDir: string): Partial<ProjectConfig> {
+  const abs = resolve(targetDir);
+  const patch: Partial<ProjectConfig> = {
+    mode: 'observe',
+    autoDispatch: false,
+  };
+
+  if (existsSync(join(abs, '.git'))) {
+    patch.gitRepos = [{ id: 'main', name: basename(abs) || 'main', path: abs }];
+  }
+
+  const pickExisting = (candidates: readonly string[]): NamedPathConfig[] => {
+    const out: NamedPathConfig[] = [];
+    const seen = new Set<string>();
+    for (const rel of candidates) {
+      const full = resolve(abs, rel);
+      if (!existsSync(full) || seen.has(full)) continue;
+      seen.add(full);
+      out.push({ id: slugifyId(rel, out.length), label: rel, path: full });
+    }
+    return out;
+  };
+
+  const diagramDirs = pickExisting(['diagrams', 'docs/diagrams', 'architecture']);
+  if (diagramDirs.length > 0) patch.diagramDirs = diagramDirs;
+
+  const prototypeDirs = pickExisting(['prototypes', 'ui-prototype', 'docs/prototypes', 'mockups']);
+  if (prototypeDirs.length > 0) patch.prototypeDirs = prototypeDirs;
+
+  const kbRoots = pickExisting(['docs', 'kb', 'wiki']);
+  if (kbRoots.length > 0) patch.kbRoots = kbRoots;
+
+  const testCardDirs = pickExisting(['docs/test-cards', 'test-cards']);
+  if (testCardDirs.length > 0) patch.testCardDirs = testCardDirs;
+
+  return patch;
 }
 
 function safeReadJsonObject(filePath: string): ProjectConfig | null {

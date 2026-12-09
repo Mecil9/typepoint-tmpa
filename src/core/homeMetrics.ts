@@ -261,12 +261,127 @@ export function computeMilestoneProgress(
   };
 }
 
+export interface LiveGitWorktree {
+  path: string;
+  branch: string | null;
+  sha: string;
+  subject?: string | null;
+  author?: string | null;
+  ts?: number | null;
+}
+
 export interface FocusTaskDisplay {
   worktree: string | null;
+  worktreePath: string | null;
+  worktreeCommit: string | null;
   owner: string | null;
   latestFile: string | null;
   latestLog: string | null;
   milestoneTitle: string | null;
+}
+
+const FEATURE_CODE_RE = /\b([A-Z]{2,6}-\d{2,4})\b/;
+
+/**
+ * Authentically match a live Git worktree to a task/owner using real branch/path tokens.
+ * Never fabricates a worktree when no real match exists.
+ */
+export function matchWorktreeForTask(
+  task: Task | null,
+  owner: string | null,
+  worktrees: readonly LiveGitWorktree[] = [],
+): LiveGitWorktree | null {
+  if (!task || worktrees.length === 0) return null;
+
+  if (task.worktreeBranch || task.worktreePath) {
+    const exact = worktrees.find(
+      (w) =>
+        (task.worktreeBranch && w.branch === task.worktreeBranch) ||
+        (task.worktreePath && w.path === task.worktreePath),
+    );
+    if (exact) return exact;
+  }
+
+  const nonMain = worktrees.filter((w) => w.branch && w.branch !== 'main' && w.branch !== 'master');
+  const pool = nonMain.length > 0 ? nonMain : worktrees;
+
+  const codeMatch = FEATURE_CODE_RE.exec(task.title)?.[1]?.toLowerCase() ?? null;
+  if (codeMatch) {
+    const byCode = pool.find((w) => `${w.branch ?? ''} ${w.path}`.toLowerCase().includes(codeMatch));
+    if (byCode) return byCode;
+  }
+
+  if (owner) {
+    const ownerLow = owner.trim().toLowerCase();
+    if (ownerLow.length >= 2) {
+      const byOwner = pool.find((w) => {
+        const hay = `${w.branch ?? ''} ${w.path}`.toLowerCase();
+        return hay.includes(ownerLow);
+      });
+      if (byOwner) return byOwner;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Rank tasks for Cell 3 focus selection: prioritize tasks that have real live context
+ * (selected agent, live working owner, matched worktree, recent events) instead of picking smallest ID.
+ */
+export function rankFocusTasks(
+  tasks: readonly Task[],
+  events: readonly Event[],
+  paneHealth: readonly PaneHealthRow[],
+  worktrees: readonly LiveGitWorktree[] = [],
+  selectedAgent: string | null = null,
+): Task[] {
+  const workingOwners = new Set(paneHealth.filter((p) => p.status === 'working').map((p) => p.name));
+  const recentOwnerEventTs = new Map<string, number>();
+  const recentTaskEventTs = new Map<number, number>();
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (ev.task != null && !recentTaskEventTs.has(ev.task)) {
+      recentTaskEventTs.set(ev.task, ev.ts);
+    }
+    if (ev.to && !recentOwnerEventTs.has(ev.to)) {
+      recentOwnerEventTs.set(ev.to, ev.ts);
+    }
+    if (ev.who && !recentOwnerEventTs.has(ev.who)) {
+      recentOwnerEventTs.set(ev.who, ev.ts);
+    }
+  }
+
+  const scoreTask = (t: Task): number => {
+    let score = 0;
+    if (t.step === 'done') return -1000;
+    if (selectedAgent && t.agent === selectedAgent) score += 120;
+    if (t.step === 'working') score += 45;
+    else if (t.step === 'verify' || t.step === 'blocked') score += 38;
+    else if (t.step === 'in_review' || t.step === 'dispatched') score += 32;
+    else if (t.step === 'delivered' || t.step === 'reviewed') score += 24;
+    else if (t.step === 'queued') score += 5;
+
+    const owner = t.agent?.trim() || null;
+    if (owner) {
+      score += 30;
+      if (workingOwners.has(owner)) score += 35;
+      if (recentOwnerEventTs.has(owner)) score += 15;
+    }
+    if (t.worktreeBranch || t.worktreePath || matchWorktreeForTask(t, owner, worktrees)) {
+      score += 25;
+    }
+    if (recentTaskEventTs.has(t.id)) score += 22;
+    return score;
+  };
+
+  const open = tasks.filter((t) => t.step !== 'done');
+  const source = open.length > 0 ? open : [...tasks];
+  return [...source].sort((a, b) => {
+    const diff = scoreTask(b) - scoreTask(a);
+    if (diff !== 0) return diff;
+    return a.id - b.id;
+  });
 }
 
 /**
@@ -279,42 +394,76 @@ export function deriveFocusTaskDisplay(
   events: readonly Event[],
   paneHealth: readonly PaneHealthRow[],
   teamAgents: readonly Agent[],
+  worktrees: readonly LiveGitWorktree[] = [],
 ): FocusTaskDisplay {
   if (!activeTask) {
-    return { worktree: null, owner: null, latestFile: null, latestLog: null, milestoneTitle: null };
+    return {
+      worktree: null,
+      worktreePath: null,
+      worktreeCommit: null,
+      owner: null,
+      latestFile: null,
+      latestLog: null,
+      milestoneTitle: null,
+    };
   }
   const owner = activeTask.agent?.trim() || null;
   const ownerPane = owner ? paneHealth.find((p) => p.name === owner) : undefined;
   const ownerAgent = owner ? teamAgents.find((a) => a.name === owner) : undefined;
+  const matchedWt = matchWorktreeForTask(activeTask, owner, worktrees);
 
   const worktree =
     activeTask.worktreeBranch?.trim() ||
     activeTask.worktreePath?.trim() ||
     ownerPane?.worktree?.trim() ||
     ownerAgent?.worktree?.trim() ||
+    matchedWt?.branch?.trim() ||
     null;
+  const worktreePath = activeTask.worktreePath?.trim() || matchedWt?.path?.trim() || null;
+  const worktreeCommit = matchedWt?.subject
+    ? `${matchedWt.sha.slice(0, 7)} ${matchedWt.subject}`
+    : matchedWt?.sha
+    ? matchedWt.sha.slice(0, 7)
+    : null;
 
+  const featureCode = FEATURE_CODE_RE.exec(activeTask.title)?.[1] ?? null;
   let latestTaskEvent: Event | null = null;
   let latestTaskFile: string | null = null;
+  let latestOwnerEvent: Event | null = null;
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const ev = events[i];
-    if (ev.task !== activeTask.id) continue;
-    if (!latestTaskEvent) latestTaskEvent = ev;
-    if (!latestTaskFile && ev.file?.trim()) {
-      latestTaskFile = ev.file.trim();
+    const matchesTask =
+      ev.task === activeTask.id ||
+      (featureCode !== null && ev.text.includes(featureCode));
+    if (matchesTask) {
+      if (!latestTaskEvent) latestTaskEvent = ev;
+      if (!latestTaskFile && ev.file?.trim()) {
+        latestTaskFile = ev.file.trim();
+      }
+      if (latestTaskEvent && latestTaskFile) break;
+    } else if (owner && !latestOwnerEvent && (ev.who === owner || ev.to === owner)) {
+      latestOwnerEvent = ev;
+      if (!latestTaskFile && ev.file?.trim()) {
+        latestTaskFile = ev.file.trim();
+      }
     }
-    if (latestTaskEvent && latestTaskFile) break;
   }
 
   const latestFile =
-    latestTaskFile || ownerPane?.deliverable?.trim() || ownerAgent?.deliverable?.trim() || null;
-  const latestLog = latestTaskEvent?.text?.trim() || null;
+    latestTaskFile ||
+    ownerPane?.deliverable?.trim() ||
+    ownerAgent?.deliverable?.trim() ||
+    worktreeCommit ||
+    null;
+  const latestLog = latestTaskEvent?.text?.trim() || latestOwnerEvent?.text?.trim() || null;
   const milestoneTitle = activeTask.milestoneId
     ? milestones.find((m) => m.id === activeTask.milestoneId)?.title?.trim() || activeTask.milestoneId
     : null;
 
   return {
     worktree,
+    worktreePath,
+    worktreeCommit,
     owner,
     latestFile,
     latestLog,

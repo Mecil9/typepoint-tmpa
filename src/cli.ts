@@ -2,6 +2,12 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import {
+  detectAttachProjectSources,
+  resolveHubMode,
+  writeProjectConfig,
+  type HubOperationMode,
+} from './core/config.js';
 import { derivePipeline } from './core/derive.js';
 import { formatDoctorReport, runDoctor } from './core/doctor.js';
 import { normalizeLanguage } from './core/i18n.js';
@@ -188,7 +194,18 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
     case 'init': {
       const maxWorkersRaw = flags['max-workers'] ?? flags.maxConcurrentWorkers;
       const maxConcurrentWorkers = typeof maxWorkersRaw === 'string' ? Number(maxWorkersRaw) : undefined;
-      const autoDispatch = parseBooleanFlag(flags['auto-dispatch'] ?? flags.autoDispatch, flags['no-auto-dispatch']);
+      const rawAttach = flags.attach;
+      const isAttach = Boolean(rawAttach);
+      const attachTarget = typeof rawAttach === 'string' && rawAttach.trim() ? resolve(cwd, rawAttach.trim()) : cwd;
+      const requestedMode: HubOperationMode | undefined =
+        flags.mode === 'observe' || flags.mode === 'orchestrate'
+          ? flags.mode
+          : isAttach
+          ? 'observe'
+          : undefined;
+      const autoDispatch =
+        parseBooleanFlag(flags['auto-dispatch'] ?? flags.autoDispatch, flags['no-auto-dispatch']) ??
+        (requestedMode === 'observe' ? false : requestedMode === 'orchestrate' ? true : undefined);
       const repo = HubRepository.init(cwd, {
         name: typeof flags.name === 'string' ? flags.name : undefined,
         lang: flags.lang ? normalizeLanguage(flags.lang) : 'en',
@@ -198,9 +215,25 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
         goal: typeof flags.goal === 'string' ? flags.goal : undefined,
         autoDispatch,
       });
+      let attachedConfig = null;
+      if (isAttach) {
+        const detected = detectAttachProjectSources(attachTarget);
+        attachedConfig = writeProjectConfig(cwd, {
+          ...detected,
+          ...(requestedMode ? { mode: requestedMode } : {}),
+          ...(typeof autoDispatch === 'boolean' ? { autoDispatch } : {}),
+        });
+      } else if (requestedMode) {
+        attachedConfig = writeProjectConfig(cwd, { mode: requestedMode });
+      }
       const project = repo.getProject();
+      const mode = resolveHubMode({ config: repo.getProjectConfig(), project, team: repo.getTeam() });
       repo.close();
-      process.stdout.write(asJson ? JSON.stringify({ ok: true, project }) + '\n' : `Initialized ${project.name} in .tmpa/hub.db\n`);
+      process.stdout.write(
+        asJson
+          ? JSON.stringify({ ok: true, project, mode, ...(attachedConfig ? { config: attachedConfig } : {}) }) + '\n'
+          : `Initialized ${project.name} in .tmpa/hub.db (mode=${mode}${isAttach ? `, attached=${attachTarget}` : ''})\n`,
+      );
       return 0;
     }
 

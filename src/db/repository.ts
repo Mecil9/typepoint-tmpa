@@ -5,10 +5,12 @@ import {
   ensureDefaultAutoDispatchDisabled,
   readProjectConfig,
   resolveAutoDispatch,
+  resolveConfiguredDiagramSources,
   resolveConfiguredTestCardDirs,
   writeProjectConfig,
   type ProjectConfig,
 } from '../core/config.js';
+import { listDiagrams } from '../server/diagrams.js';
 import { normalizeEvent } from '../core/events.js';
 import {
   mergeFieldTestCardPreservingProgress,
@@ -2783,6 +2785,82 @@ export class HubRepository {
           r.filePath.toLowerCase().endsWith(`/${lower}`),
       ) ?? null
     );
+  }
+
+  /**
+   * Auto-discover interactive confirmation/review HTML drafts inside configured `prototypeDirs`
+   * (matching configurable `prototypeReviewPattern`, default `confirm|review` filename suffix)
+   * and upsert them idempotently without overwriting existing user verdicts.
+   */
+  syncPrototypeReviewsFromConfigDirs(maxDiscovered = 16): number {
+    const cfg = this.getProjectConfig();
+    if (cfg.autoDiscoverPrototypeReviews === false) return 0;
+
+    const { sources } = resolveConfiguredDiagramSources(this.root, cfg);
+    const protoSources = sources.filter((s) => s.category === 'prototype' && s.exists);
+    if (protoSources.length === 0) return 0;
+
+    let pattern = /(?:^|[-_.])(?:confirm|review)(?:[-_.]|\.html$)/i;
+    if (typeof cfg.prototypeReviewPattern === 'string' && cfg.prototypeReviewPattern.trim()) {
+      try {
+        pattern = new RegExp(cfg.prototypeReviewPattern.trim(), 'i');
+      } catch {
+        // Fallback to default pattern on invalid regex
+      }
+    }
+
+    const sourcePathById = new Map(protoSources.map((s) => [s.id, s.path]));
+    const items = listDiagrams(protoSources, { category: 'prototype' });
+    const existingById = new Map(this.listPrototypeReviews().map((r) => [r.id, r]));
+
+    const archivedHeaderRe = /点头状态[：:]\s*(?:已批|已确认|已定|跳过|作废)|状态[：:]\s*(?:已定稿|已作废|archived|superseded)/i;
+    const authorCommentRe = /<!--\s*([a-zA-Z0-9\u4e00-\u9fff_-]{2,28})\s+\d{2}-\d{2}/;
+
+    let synced = 0;
+    for (const item of items) {
+      if (synced >= maxDiscovered) break;
+      const rel = item.relPath ?? item.name;
+      if (!pattern.test(rel)) continue;
+
+      const rootDir = item.sourceId ? sourcePathById.get(item.sourceId) : protoSources[0]?.path;
+      const absFile = rootDir ? resolve(rootDir, rel) : rel;
+      const stem = rel
+        .replace(/\.html?$/i, '')
+        .replace(/[^a-zA-Z0-9_\u4e00-\u9fff./-]+/g, '-')
+        .replace(/\//g, '__')
+        .slice(0, 72);
+      const id = `proto:${stem}`;
+
+      let author = item.sourceLabel ?? '';
+      let isArchived = false;
+      try {
+        if (existsSync(absFile)) {
+          const head = readFileSync(absFile, 'utf8').slice(0, 6144);
+          if (archivedHeaderRe.test(head)) {
+            isArchived = true;
+          }
+          const authorMatch = authorCommentRe.exec(head);
+          if (authorMatch?.[1]) {
+            author = authorMatch[1].trim();
+          }
+        }
+      } catch {
+        // Ignore unreadable preview file
+      }
+
+      if (isArchived && !existingById.has(id)) continue;
+
+      this.upsertPrototypeReview({
+        id,
+        title: item.title,
+        author,
+        filePath: absFile,
+        deliveredAt: item.mtime,
+      });
+      synced += 1;
+    }
+
+    return synced;
   }
 
   getProjectState(options: { includeReports?: boolean } = {}): ProjectState {

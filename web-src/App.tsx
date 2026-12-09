@@ -1,7 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { snapshotAt } from '../src/core/derive.js';
 import { buildProtoDeepHash, buildTabHash, parseHashRoute } from '../src/core/hashRoute.js';
-import { computeMilestoneProgress, countLiveWorkingSessions } from '../src/core/homeMetrics.js';
+import {
+  computeMilestoneProgress,
+  countLiveWorkingSessions,
+  type LiveGitWorktree,
+} from '../src/core/homeMetrics.js';
 import type {
   ChatAttachment,
   FieldTestCard,
@@ -122,6 +126,8 @@ export function App() {
   const [subView, setSubView] = useState<HubSubView>('halo');
   const [lang, setLang] = useState<Language>(initialStoredLang ?? 'en');
   const [selectedAgent, setSelectedAgent] = useState<string | null>(null);
+  const [focusedTaskId, setFocusedTaskId] = useState<number | null>(null);
+  const [gitWorktrees, setGitWorktrees] = useState<LiveGitWorktree[]>([]);
   const [dossier, setDossier] = useState<DossierEntity | null>(null);
   const [focusPrototypeReviewId, setFocusPrototypeReviewId] = useState<string | null>(initialRoute?.reviewId ?? null);
   const [focusPrototypeFile, setFocusPrototypeFile] = useState<string | null>(initialRoute?.protoFile ?? null);
@@ -206,6 +212,26 @@ export function App() {
                 ? g.main.trim().slice(0, 7)
                 : g.main.trim().slice(0, 14);
               setGitBranch(trimmed);
+            }
+            if (g?.worktrees?.length) {
+              const commitBySha = new Map<string, { subject: string; author: string; ts: number }>();
+              for (const c of g.commits ?? []) {
+                commitBySha.set(c[0], { ts: c[2], author: c[3], subject: c[4] });
+                commitBySha.set(c[0].slice(0, 7), { ts: c[2], author: c[3], subject: c[4] });
+              }
+              setGitWorktrees(
+                g.worktrees.map((w) => {
+                  const hit = commitBySha.get(w.sha) ?? commitBySha.get(w.sha.slice(0, 7));
+                  return {
+                    path: w.path,
+                    branch: w.branch,
+                    sha: w.sha,
+                    subject: hit?.subject ?? null,
+                    author: hit?.author ?? null,
+                    ts: hit?.ts ?? null,
+                  };
+                }),
+              );
             }
           })
           .catch(() => {
@@ -334,6 +360,7 @@ export function App() {
       });
     };
     const handleCanvasSelectTask = (taskId: number) => {
+      setFocusedTaskId(taskId);
       const cur = displayDataRef.current;
       if (!cur) return;
       const task = cur.tasks.tasks.find((t) => t.id === taskId);
@@ -1078,7 +1105,13 @@ export function App() {
                   lang={lang}
                   selectedAgent={selectedAgent}
                   onSelectAgent={setSelectedAgent}
-                  onOpenTaskDossier={openTaskDossier}
+                  focusedTaskId={focusedTaskId}
+                  onFocusTaskId={setFocusedTaskId}
+                  gitWorktrees={gitWorktrees}
+                  onOpenTaskDossier={(task) => {
+                    setFocusedTaskId(task.id);
+                    openTaskDossier(task);
+                  }}
                   onOpenAgentDossier={openAgentDossier}
                   onOpenVerifyDossier={openVerifyDossier}
                   onOpenFieldTestDossier={openFieldTestDossier}
