@@ -68,9 +68,9 @@ export function getPagesEmptyGuide(lang: Language): EmptyStateGuide {
 export function getDiagramsEmptyGuide(lang: Language): EmptyStateGuide {
   if (lang === 'zh') {
     return {
-      title: '尚未发现任何 HTML 架构图或流程图',
+      title: '尚未发现任何功能图（架构图 / 流程图 / 思维导图）',
       missingWhat:
-        '缺少可预览的 .html 系统架构图 / 功能图 / 流程图文件。当前扫描的默认目录（docs/、diagrams/）或已配置的 diagramDirs 内未发现 .html 文件（界面原型请在「页面」页查看并配置 prototypeDirs）。',
+        '缺少可预览的 .html 系统架构图 / 流程图 / 功能点思维导图文件。当前扫描的默认目录（docs/、diagrams/）或已配置的 diagramDirs 内未发现 .html 文件（原型与设计稿请在「原型」页查看并配置 prototypeDirs）。',
       whereToConfig:
         '配置方式：在项目配置 .tmpa/config.json（或根目录 tmpa.config.json）中添加 diagramDirs 数组（支持多个目录递归扫描，以及指向根目录之内的软链）；或将 .html 图表放入项目根目录的 docs/ 或 diagrams/。',
       configPath: '.tmpa/config.json',
@@ -84,9 +84,9 @@ export function getDiagramsEmptyGuide(lang: Language): EmptyStateGuide {
   }
 
   return {
-    title: 'No HTML Architecture Diagrams or Flowcharts Found',
+    title: 'No Architecture, Flow, or Feature Diagrams Found',
     missingWhat:
-      'No previewable `.html` architecture diagrams, feature diagrams, or flowcharts were found in default (`docs/`, `diagrams/`) or configured `diagramDirs` (UI prototypes belong in the Pages tab via `prototypeDirs`).',
+      'No previewable `.html` architecture diagrams, flowcharts, or feature mindmaps were found in default (`docs/`, `diagrams/`) or configured `diagramDirs` (prototypes & design mockups belong in the Prototypes tab via `prototypeDirs`).',
     whereToConfig:
       'Where to configure: Add `diagramDirs` in `.tmpa/config.json` (or `tmpa.config.json`) — supports multiple directories, recursive subdirectories, and symlinks strictly within each configured root — or place `.html` files in `docs/` or `diagrams/`.',
     configPath: '.tmpa/config.json',

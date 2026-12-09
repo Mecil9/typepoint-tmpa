@@ -187,7 +187,7 @@ export function DiagramsView({ lang, fetchDiagrams, onRedraw }: DiagramsViewProp
                 class="hud-search-input"
                 value={search}
                 onInput={(e) => setSearch((e.target as HTMLInputElement).value)}
-                placeholder={lang === 'zh' ? '搜索架构图、流程图或子目录…' : 'Search architecture diagram, flowchart, or folder…'}
+                placeholder={lang === 'zh' ? '搜索架构图、流程图、功能导图或子目录…' : 'Search architecture, flowchart, mindmap, or folder…'}
               />
             </div>
           )}
