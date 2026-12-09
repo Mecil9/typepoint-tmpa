@@ -2086,18 +2086,18 @@ export class HaloCoreCanvas {
     octx.stroke();
 
     // Crisp ID/count & micro priority/status label inside the glowing sphere
-    if (h.r >= 10 || isHovered) {
+    if (h.r >= 11 || isHovered) {
       octx.textAlign = 'center';
       octx.textBaseline = 'middle';
-      const showSub = h.r >= 16;
-      const fontPx = h.isCluster ? '10.5px' : h.r >= 18 ? '9px' : h.r >= 13 ? '8px' : '7px';
+      const showSub = h.r >= 17;
+      const fontPx = h.isCluster ? '11px' : h.r >= 21 ? '10px' : h.r >= 16 ? '9px' : '8px';
       octx.font = `700 ${fontPx} "JetBrains Mono", monospace`;
       octx.fillStyle = '#ffffff';
-      octx.fillText(h.label, 0, showSub ? -3.6 : 0);
+      octx.fillText(h.label, 0, showSub ? -4.2 : 0);
       if (showSub) {
-        octx.font = `600 ${h.isCluster ? '7.2px' : '6.6px'} "JetBrains Mono", monospace`;
+        octx.font = `600 ${h.isCluster ? '7.5px' : '7px'} "JetBrains Mono", monospace`;
         octx.fillStyle = `rgba(${fRgb}, 0.96)`;
-        octx.fillText(h.subTag, 0, 6.2);
+        octx.fillText(h.subTag, 0, 6.8);
       }
     }
 
@@ -2941,7 +2941,7 @@ export class HaloCoreCanvas {
       const maxY = heroBottom - 30;
       const maxSpanA = Math.min(0.38, Math.max(0.18, ((maxY - minY) * 0.44) / Math.max(200, innerR)));
 
-      const baseScale = total <= 14 ? 1.0 : total <= 28 ? 0.86 : 0.72;
+      const baseScale = total <= 18 ? 1.0 : total <= 48 ? 0.94 : 0.88;
       if (
         animOn &&
         this.lastCadenceMode === 'active' &&
@@ -2990,37 +2990,33 @@ export class HaloCoreCanvas {
       let maxOrbSpeed = 0;
 
       const densePool = total > 45;
+      const minRadialEdge = Math.abs(cx) + Math.max(orchR + 30, depX + depW * 0.5 + 24);
+      const availRadialDepth = Math.max(150, innerR - minRadialEdge);
       for (let i = 0; i < total; i += 1) {
         const nd = nodes[i];
         const clusterBonus =
           nd.isCluster && nd.clusterCount ? Math.min(7, Math.round(Math.log10(Math.max(1, nd.clusterCount)) * 3.0)) : 0;
         const priR = nd.isCluster
-          ? 18 + clusterBonus
+          ? 21 + clusterBonus
           : nd.orbitLayer === 'active'
-          ? densePool
+          ? nd.priorityRank === 0
+            ? 24
+            : nd.priorityRank === 1
+            ? 22
+            : 20
+          : // Planned / queued pickup bubbles: clearly readable spheres lining the outer pickup band
+            densePool
             ? nd.priorityRank === 0
-              ? 16
+              ? 19
               : nd.priorityRank === 1
-              ? 14
-              : 12.5
+              ? 17.5
+              : 16.5
             : nd.priorityRank === 0
             ? 21
             : nd.priorityRank === 1
-            ? 18
-            : 15
-          : // Planned / queued pickup bubbles sit on the outer rim right next to the cycling panel band
-            densePool
-            ? nd.priorityRank === 0
-              ? 12.5
-              : nd.priorityRank === 1
-              ? 11
-              : 10
-            : nd.priorityRank === 0
-            ? 18
-            : nd.priorityRank === 1
-            ? 15
-            : 13;
-        const orbR = Math.max(9.5, Math.round(priR * (nd.isCluster ? Math.max(0.86, baseScale) : baseScale)));
+            ? 19
+            : 17.5;
+        const orbR = Math.max(14, Math.round(priR * (nd.isCluster ? Math.max(0.92, baseScale) : baseScale)));
         const seedA = fastIntHash01(i + 1, nd.isCluster ? 997 : 131, nd.taskId ?? nd.clusterCount ?? i);
         const seedR = fastIntHash01(i + 7, nd.isCluster ? 613 : 257, nd.taskId ?? nd.clusterCount ?? i);
         const visibleTargetSlot = nd.targetAgent ? this.visibleSlotByAgent.get(nd.targetAgent) : undefined;
@@ -3028,16 +3024,19 @@ export class HaloCoreCanvas {
         const restAngle = visibleTargetSlot
           ? Math.max(-maxSpanA, Math.min(maxSpanA, visibleTargetSlot.angle + (seedA - 0.5) * 0.16))
           : baseSlotAngle;
-        // 3 radial bands:
-        // - 'pickup' (queued / planned / claiming): OUTERMOST rim closest to the cycling agent panels
-        // - 'active' (currently working / review / verify / blocked): MIDDLE band
-        // - 'cluster' (done / open issues count bubbles): INNERMOST edge beside deputy
+        // 3 radial bands utilizing the wide cavity between @deputy and the rotating agent panel ring:
+        // - 'pickup' (queued / planned / claiming): OUTERMOST band facing the cycling panels
+        // - 'active' (working / review / verify / blocked): MIDDLE band (larger, member-colored)
+        // - 'cluster' (open issues count bubble): INNERMOST edge beside @deputy
+        const pickupSpan = densePool ? Math.min(230, availRadialDepth * 0.56) : Math.min(90, availRadialDepth * 0.34);
+        const activeBase = densePool ? Math.min(245, availRadialDepth * 0.58) : Math.min(110, availRadialDepth * 0.42);
+        const clusterBase = Math.min(availRadialDepth - orbR - 18, Math.max(activeBase + 56, availRadialDepth * 0.8));
         const restWallOffset =
           nd.orbitLayer === 'pickup'
-            ? 6 + orbR + (nd.priorityRank * 7 + seedR * (densePool ? 38 : 22)) * baseScale
+            ? 8 + orbR + nd.priorityRank * 10 + seedR * pickupSpan
             : nd.orbitLayer === 'active'
-            ? (densePool ? 62 : 46) + orbR + (nd.priorityRank * 9 + seedR * 26) * baseScale
-            : (densePool ? 116 : 96) + orbR + seedR * 18 * baseScale;
+            ? activeBase + orbR + nd.priorityRank * 10 + seedR * 44
+            : clusterBase + orbR;
         const targetR = Math.max(Math.abs(cx) + orchR + orbR + 24, innerR - restWallOffset);
 
         let body = this.innerNodeBodies.get(nd.key);
@@ -3308,7 +3307,7 @@ export class HaloCoreCanvas {
         };
 
         const solverIters = poolBodies.length > 60 ? 2 : 3;
-        const orbGap = poolBodies.length > 60 ? 2.5 : 6;
+        const orbGap = poolBodies.length > 60 ? 4 : 6;
         const { maxDisplacement } = resolveOrbCollisionsGrid(poolBodies, this.orbSpatialGrid, clampOrb, solverIters, orbGap);
         this.innerPhysicsSleep.observe(
           maxOrbSpeed,
