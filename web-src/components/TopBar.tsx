@@ -54,6 +54,7 @@ interface TopBarProps {
   freshness: FreshnessReport;
   bandText?: string;
   minimalHeader?: boolean;
+  rosterActive?: boolean;
   onOpenConsole?: () => void;
   onOpenRoster?: () => void;
   onOpenVerify?: () => void;
@@ -102,6 +103,7 @@ export function TopBar(props: TopBarProps) {
     totalTokens = null,
     freshness,
     minimalHeader = false,
+    rosterActive = false,
     onOpenConsole,
     onOpenRoster,
     onOpenVerify,
@@ -124,7 +126,6 @@ export function TopBar(props: TopBarProps) {
   } = props;
 
   const [fxOpen, setFxOpen] = useState(false);
-  const [viewsOpen, setViewsOpen] = useState(false);
 
   const freshLabel = freshness.stale
     ? `${uiT(lang, 'freshStale')}`
@@ -377,218 +378,112 @@ export function TopBar(props: TopBarProps) {
           </button>
         </div>
 
-        {/* Row 2: Slim 9-Tab Bar (hidden on minimal Hub main screen, shown on all subviews/tabs) */}
-        {!minimalHeader && (
-          <div class="topbar nav-strip">
-            <nav class="nav-tabs" aria-label="Primary">
-              {tabs.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  class={`tab-btn ${tab === item.id ? 'on' : ''}`}
-                  onClick={() => onTab(item.id)}
-                >
-                  <span>{item.label}</span>
-                  {item.badge !== undefined && <em class={`tab-count ${item.tone ?? ''}`}>{item.badge}</em>}
-                </button>
-              ))}
-            </nav>
+        {/* Row 2: Unified 9-Tab Navigation & Actions Bar (always accessible on homepage and all subviews) */}
+        <div class={`topbar nav-strip ${minimalHeader ? 'is-hub-strip' : ''}`}>
+          <nav class="nav-tabs" aria-label="Primary">
+            {tabs.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                class={`tab-btn ${tab === item.id ? 'on' : ''}`}
+                onClick={() => onTab(item.id)}
+              >
+                <span>{item.label}</span>
+                {item.badge !== undefined && <em class={`tab-count ${item.tone ?? ''}`}>{item.badge}</em>}
+              </button>
+            ))}
+          </nav>
 
-            <div class="topbar-actions">
-              <span class={`pill ${freshness.stale ? 'bad' : ''}`} title={freshLabel}>
-                <i /> {freshLabel}
-              </span>
+          <div class="topbar-actions">
+            <span class={`pill ${freshness.stale ? 'bad' : ''}`} title={freshLabel}>
+              <i /> {freshLabel}
+            </span>
 
-              {demo && <span class="pill demo">{uiT(lang, 'demoMode')}</span>}
+            {demo && <span class="pill demo">{uiT(lang, 'demoMode')}</span>}
 
-              <div class="fx-anchor">
-                <button
-                  type="button"
-                  class={`btn btn-hud ${fxOpen ? 'is-on' : ''}`}
-                  onClick={() => setFxOpen((v) => !v)}
-                >
-                  ✦ {uiT(lang, 'fxBtn')}
-                </button>
+            {onOpenRoster && (
+              <button
+                type="button"
+                class={`btn btn-hud ${rosterActive ? 'is-on' : ''}`}
+                onClick={onOpenRoster}
+                title={uiT(lang, 'subRosterWall')}
+              >
+                ▦ {uiT(lang, 'subRosterWall')}
+              </button>
+            )}
 
-                {fxOpen && (
-                  <div class="fx-popover" role="dialog" aria-label={uiT(lang, 'fxTitle')}>
-                    <div class="fx-header">
-                      <span>{uiT(lang, 'fxTitle')}</span>
-                      <button type="button" class="btn" style={{ padding: '1px 6px' }} onClick={() => setFxOpen(false)}>
-                        ✕
-                      </button>
-                    </div>
-                    {renderFxControls()}
+            <div class="fx-anchor">
+              <button
+                type="button"
+                class={`btn btn-hud ${fxOpen ? 'is-on' : ''}`}
+                onClick={() => setFxOpen((v) => !v)}
+              >
+                ✦ {uiT(lang, 'fxBtn')}
+              </button>
+
+              {fxOpen && (
+                <div class="fx-popover" role="dialog" aria-label={uiT(lang, 'fxTitle')}>
+                  <div class="fx-header">
+                    <span>{uiT(lang, 'fxTitle')}</span>
+                    <button type="button" class="btn" style={{ padding: '1px 6px' }} onClick={() => setFxOpen(false)}>
+                      ✕
+                    </button>
                   </div>
-                )}
-              </div>
-
-              <button type="button" class="btn btn-hud" onClick={onToggleHud} title="Shortcut: H">
-                {uiT(lang, 'hudHide')}
-              </button>
-
-              <button
-                type="button"
-                data-testid="anim-toggle"
-                aria-pressed={animationsEnabled}
-                class={`btn btn-hud ${animationsEnabled ? 'is-on' : ''}`}
-                onClick={onToggleAnimations}
-              >
-                {animationsEnabled ? `◉ ${uiT(lang, 'animOn')}` : `○ ${uiT(lang, 'animOff')}`}
-              </button>
-
-              <button
-                type="button"
-                class={`btn btn-hud ${bgmEnabled ? 'is-on' : ''}`}
-                onClick={onToggleBgm}
-              >
-                {bgmEnabled ? `♪ ${uiT(lang, 'bgmOn')}` : `✕ ${uiT(lang, 'bgmOff')}`}
-              </button>
-
-              <button
-                type="button"
-                class={`btn btn-hud ${sfxEnabled ? 'is-on' : ''}`}
-                onClick={onToggleSfx}
-              >
-                {sfxEnabled ? `♫ ${uiT(lang, 'sfxOn')}` : `✕ ${uiT(lang, 'sfxOff')}`}
-              </button>
-
-              <button type="button" class="btn btn-hud" onClick={onToggleLang}>
-                {lang === 'en' ? '中文' : 'EN'}
-              </button>
-
-              <button type="button" class="btn btn-hud" onClick={onToggleFullscreen}>
-                {fullscreen ? uiT(lang, 'tvExit') : uiT(lang, 'tvEnter')}
-              </button>
+                  {renderFxControls()}
+                </div>
+              )}
             </div>
-          </div>
-        )}
-      </header>
 
-      {/* Floating Minimal Top-Right High-Frequency Shortcuts + Views + Ask Lead */}
-      {minimalHeader && (
-        <div class="hero-corner-bar">
-          <button type="button" class="btn-mono" onClick={() => onTab('plan')}>
-            {uiT(lang, 'tabPlan')}
-          </button>
-
-          <button
-            type="button"
-            class={`btn-mono ${hotIssuesCount > 0 ? 'is-rose' : ''}`}
-            onClick={() => onTab('issues')}
-          >
-            {uiT(lang, 'tabIssues')}
-            {openIssues > 0 ? ` ${openIssues}` : ''}
-          </button>
-
-          <button
-            type="button"
-            data-testid="anim-toggle"
-            aria-pressed={animationsEnabled}
-            class={`btn-mono ${animationsEnabled ? 'is-mint' : ''}`}
-            onClick={onToggleAnimations}
-          >
-            {animationsEnabled ? `◉ ${uiT(lang, 'animOn')}` : `○ ${uiT(lang, 'animOff')}`}
-          </button>
-
-          <div class="views-anchor">
-            <button
-              type="button"
-              class={`btn-mono ${viewsOpen ? 'is-primary' : ''}`}
-              onClick={() => {
-                setViewsOpen((v) => !v);
-                setFxOpen(false);
-              }}
-            >
-              ☰ {uiT(lang, 'viewsBtn')}
+            <button type="button" class="btn btn-hud" onClick={onToggleHud} title="Shortcut: H">
+              {uiT(lang, 'hudHide')}
             </button>
 
-            {viewsOpen && (
-              <div class="views-dropdown" role="dialog" aria-label={uiT(lang, 'viewsBtn')}>
-                <div class="fx-header">
-                  <span>{freshLabel}{demo ? ` · ${uiT(lang, 'demoMode')}` : ''}</span>
-                  <button type="button" class="btn" style={{ padding: '1px 6px' }} onClick={() => setViewsOpen(false)}>
-                    ✕
-                  </button>
-                </div>
+            <button
+              type="button"
+              data-testid="anim-toggle"
+              aria-pressed={animationsEnabled}
+              class={`btn btn-hud ${animationsEnabled ? 'is-on' : ''}`}
+              onClick={onToggleAnimations}
+            >
+              {animationsEnabled ? `◉ ${uiT(lang, 'animOn')}` : `○ ${uiT(lang, 'animOff')}`}
+            </button>
 
-                <nav class="nav-tabs views-nav-grid" aria-label="Primary">
-                  {tabs.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      class={`tab-btn ${tab === item.id ? 'on' : ''}`}
-                      onClick={() => {
-                        onTab(item.id);
-                        setViewsOpen(false);
-                      }}
-                    >
-                      <span>{item.label}</span>
-                      {item.badge !== undefined && <em class={`tab-count ${item.tone ?? ''}`}>{item.badge}</em>}
-                    </button>
-                  ))}
-                </nav>
+            <button
+              type="button"
+              class={`btn btn-hud ${bgmEnabled ? 'is-on' : ''}`}
+              onClick={onToggleBgm}
+            >
+              {bgmEnabled ? `♪ ${uiT(lang, 'bgmOn')}` : `✕ ${uiT(lang, 'bgmOff')}`}
+            </button>
 
-                <div class="views-action-row">
-                  <button
-                    type="button"
-                    class="btn-mono"
-                    onClick={() => {
-                      onOpenRoster?.();
-                      setViewsOpen(false);
-                    }}
-                  >
-                    ▦ {uiT(lang, 'subRosterWall')}
-                  </button>
-                  <button
-                    type="button"
-                    class="btn-mono"
-                    onClick={() => onToggleLang()}
-                  >
-                    {lang === 'en' ? '中文' : 'EN'}
-                  </button>
-                  <button
-                    type="button"
-                    class={`btn-mono ${bgmEnabled ? 'is-mint' : ''}`}
-                    onClick={onToggleBgm}
-                  >
-                    {bgmEnabled ? `♪ ${uiT(lang, 'bgmOn')}` : `✕ ${uiT(lang, 'bgmOff')}`}
-                  </button>
-                  <button
-                    type="button"
-                    class={`btn-mono ${sfxEnabled ? 'is-mint' : ''}`}
-                    onClick={onToggleSfx}
-                  >
-                    {sfxEnabled ? `♫ ${uiT(lang, 'sfxOn')}` : `✕ ${uiT(lang, 'sfxOff')}`}
-                  </button>
-                  <button type="button" class="btn-mono" onClick={() => { onToggleHud(); setViewsOpen(false); }}>
-                    {uiT(lang, 'hudHide')}
-                  </button>
-                  <button type="button" class="btn-mono" onClick={onToggleFullscreen}>
-                    {fullscreen ? uiT(lang, 'tvExit') : uiT(lang, 'tvEnter')}
-                  </button>
-                </div>
+            <button
+              type="button"
+              class={`btn btn-hud ${sfxEnabled ? 'is-on' : ''}`}
+              onClick={onToggleSfx}
+            >
+              {sfxEnabled ? `♫ ${uiT(lang, 'sfxOn')}` : `✕ ${uiT(lang, 'sfxOff')}`}
+            </button>
 
-                <div class="views-fx-block">
-                  <button
-                    type="button"
-                    class={`btn-mono ${fxOpen ? 'is-primary' : ''}`}
-                    style={{ width: '100%' }}
-                    onClick={() => setFxOpen((v) => !v)}
-                  >
-                    ✦ {uiT(lang, 'fxTitle')} {fxOpen ? '▲' : '▼'}
-                  </button>
-                  {fxOpen && <div class="views-fx-body">{renderFxControls()}</div>}
-                </div>
-              </div>
+            <button type="button" class="btn btn-hud" onClick={onToggleLang}>
+              {lang === 'en' ? '中文' : 'EN'}
+            </button>
+
+            <button type="button" class="btn btn-hud" onClick={onToggleFullscreen}>
+              {fullscreen ? uiT(lang, 'tvExit') : uiT(lang, 'tvEnter')}
+            </button>
+
+            {onOpenConsole && (
+              <button
+                type="button"
+                class="btn btn-hud is-primary"
+                onClick={onOpenConsole}
+              >
+                ▸ {uiT(lang, 'askLeadShort')}
+              </button>
             )}
           </div>
-
-          <button type="button" class="btn-mono is-primary" onClick={() => onOpenConsole?.()}>
-            ▸ {uiT(lang, 'askLeadShort')}
-          </button>
         </div>
-      )}
+      </header>
     </>
   );
 }

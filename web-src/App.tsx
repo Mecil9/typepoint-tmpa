@@ -873,10 +873,15 @@ export function App() {
               freshness={displayData.freshness}
               bandText={displayData.nodePlan?.band}
               minimalHeader={tab === 'hub' && subView === 'halo'}
+              rosterActive={tab === 'hub' && subView === 'roster'}
               onOpenConsole={() => setConsoleSeq((s) => s + 1)}
               onOpenRoster={() => {
-                setTab('hub');
-                setSubView('roster');
+                if (tab === 'hub' && subView === 'roster') {
+                  setSubView('halo');
+                } else {
+                  setTab('hub');
+                  setSubView('roster');
+                }
               }}
               onOpenVerify={() => {
                 const pendingCard = displayData.fieldTestCards?.find((c) => c.status === 'pending' && !c.hidden);
