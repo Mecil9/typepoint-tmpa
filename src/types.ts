@@ -411,12 +411,43 @@ export interface GitGraphPayload {
   generatedAt: number;
 }
 
+export interface FieldTestStep {
+  id: string;
+  group: string;
+  index: number;
+  action: string;
+  expected: string | null;
+  checked: boolean;
+  checkedAt: number | null;
+}
+
+export type FieldTestCardStatus = 'pending' | 'passed' | 'failed' | 'paused';
+
+export interface FieldTestCard {
+  id: string;
+  title: string;
+  version: string | null;
+  intro: string | null;
+  status: FieldTestCardStatus;
+  hidden: boolean;
+  steps: FieldTestStep[];
+  passCriteria: string | null;
+  stopHint: string | null;
+  note: string | null;
+  refPath: string | null;
+  resultNote: string | null;
+  resultBy: string | null;
+  resultAt: number | null;
+  updatedAt: number;
+}
+
 export interface ProjectState {
   project: Project;
   plan: Plan;
   team: TeamState;
   tasks: TaskState;
   verifyQueue: VerifyItem[];
+  fieldTestCards?: FieldTestCard[];
   panes: PaneSnapshot[];
   chat: ChatMessage[];
   activeController?: 'lead' | 'deputy';
@@ -470,6 +501,25 @@ export interface ImportBundleV1 {
     summary?: string;
     urgency?: 'normal' | 'high';
     sourceAgent?: string | null;
+  }>;
+  fieldTestCards?: Array<{
+    id: string;
+    title: string;
+    version?: string | null;
+    intro?: string | null;
+    status?: FieldTestCardStatus;
+    hidden?: boolean;
+    steps: Array<{
+      group?: string;
+      action: string;
+      expected?: string | null;
+      checked?: boolean;
+    }>;
+    passCriteria?: string | null;
+    stopHint?: string | null;
+    note?: string | null;
+    refPath?: string | null;
+    updatedAt?: number;
   }>;
   events?: Array<{
     ts: number;

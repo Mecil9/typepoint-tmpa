@@ -363,6 +363,9 @@ export async function startTmpaServer(
     const nowSec = Date.now() / 1000;
     lastDbPollAt = nowSec;
     repo.syncProjectConfig();
+    if (!demoMode) {
+      repo.syncFieldTestCardsFromConfigDirs();
+    }
     const state = repo.getProjectState({ includeReports: false });
     const reportsMeta = repo.getReportStats();
     const events = repo.readLatestEvents(500);
@@ -905,6 +908,49 @@ export async function startTmpaServer(
       writeFileSync(filePath, buf);
       repo.saveAttachment({ id, mime, size: buf.length, path: filePath });
       sendJson(res, 200, { id, mime, size: buf.length, url: `/api/attachment/${id}` });
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/field-tests') {
+      if (!demoMode) {
+        repo.syncFieldTestCardsFromConfigDirs();
+      }
+      sendJson(res, 200, { items: repo.listFieldTestCards() });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/field-tests/step') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const stepIndex = Number(body.stepIndex);
+      const checked = Boolean(body.checked);
+      const by = typeof body.by === 'string' && body.by.trim() ? body.by.trim() : 'user';
+      if (!id || !Number.isInteger(stepIndex) || stepIndex < 0) {
+        throw new HttpError(400, 'invalid_field_test_step');
+      }
+      const resData = repo.toggleFieldTestStep(id, stepIndex, checked, by);
+      broadcast('event', [resData.event]);
+      broadcast('state', buildFullPayload());
+      sendJson(res, 200, { ok: true, ...resData });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/field-tests/result') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const decision =
+        body.decision === 'passed' || body.decision === 'failed' || body.decision === 'pending'
+          ? body.decision
+          : null;
+      const note = typeof body.note === 'string' ? body.note : '';
+      const by = typeof body.by === 'string' && body.by.trim() ? body.by.trim() : 'user';
+      if (!id || !decision) {
+        throw new HttpError(400, 'invalid_field_test_result');
+      }
+      const resData = repo.submitFieldTestResult(id, decision, note, by);
+      broadcast('event', [resData.event]);
+      broadcast('state', buildFullPayload());
+      sendJson(res, 200, { ok: true, ...resData });
       return;
     }
 

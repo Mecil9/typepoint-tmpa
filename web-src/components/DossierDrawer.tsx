@@ -2,6 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { formatShortSessionId } from '../../src/core/homeMetrics.js';
 import type {
   Event,
+  FieldTestCard,
   IssueRecord,
   KbDocRecord,
   Language,
@@ -31,6 +32,7 @@ export type DossierEntity =
       ownerPane?: PaneHealthRow | null;
     }
   | { kind: 'verify'; item: VerifyItem; task?: Task; events: Event[]; queueIndex: number; queueTotal: number }
+  | { kind: 'fieldTest'; card: FieldTestCard }
   | { kind: 'issue'; issue: IssueRecord }
   | { kind: 'kb'; doc: KbDocRecord }
   | { kind: 'commit'; detail: GitCommitDetail };
@@ -41,6 +43,8 @@ interface DossierDrawerProps {
   onClose: () => void;
   onAskLead: (prefill: string) => void;
   onVerifySubmit?: (id: number, decision: 'pass' | 'reject' | 'skip', note?: string) => Promise<void>;
+  onToggleFieldTestStep?: (cardId: string, stepIndex: number, checked: boolean) => Promise<void>;
+  onSubmitFieldTestResult?: (cardId: string, decision: 'passed' | 'failed' | 'pending', note?: string) => Promise<void>;
   onSelectTask?: (task: Task) => void;
   onSelectAgent?: (agent: PaneHealthRow) => void;
   onSelectTaskId?: (taskId: number) => void;
@@ -53,6 +57,8 @@ export function DossierDrawer({
   onClose,
   onAskLead,
   onVerifySubmit,
+  onToggleFieldTestStep,
+  onSubmitFieldTestResult,
   onSelectTask,
   onSelectAgent,
   onSelectTaskId,
@@ -62,10 +68,11 @@ export function DossierDrawer({
   const [verifyBusy, setVerifyBusy] = useState(false);
 
   const verifyItemId = entity?.kind === 'verify' ? entity.item.id : null;
+  const fieldCardId = entity?.kind === 'fieldTest' ? entity.card.id : null;
   useEffect(() => {
-    setVerifyNote('');
+    setVerifyNote(entity?.kind === 'fieldTest' ? (entity.card.resultNote ?? '') : '');
     setVerifyBusy(false);
-  }, [verifyItemId]);
+  }, [verifyItemId, fieldCardId]);
 
   if (!entity) return null;
 
@@ -81,6 +88,9 @@ export function DossierDrawer({
   } else if (entity.kind === 'verify') {
     title = entity.item.title;
     promptSeed = `Verify #${entity.item.id}${entity.task ? ` (Task #${entity.task.id})` : ''}: ${entity.item.title}`;
+  } else if (entity.kind === 'fieldTest') {
+    title = entity.card.title;
+    promptSeed = `Follow up on field test card "${entity.card.title}" (${entity.card.id})`;
   } else if (entity.kind === 'issue') {
     title = `${entity.issue.id} · ${entity.issue.title}`;
     promptSeed = `Follow up on issue ${entity.issue.id}: ${entity.issue.title}`;
@@ -102,6 +112,43 @@ export function DossierDrawer({
     } finally {
       setVerifyBusy(false);
     }
+  };
+
+  const handleFieldTestDecision = async (decision: 'passed' | 'failed' | 'pending') => {
+    if (entity.kind !== 'fieldTest' || !onSubmitFieldTestResult || verifyBusy) return;
+    setVerifyBusy(true);
+    try {
+      await onSubmitFieldTestResult(entity.card.id, decision, verifyNote.trim());
+      if (decision !== 'pending') {
+        setVerifyNote('');
+        onClose();
+      }
+    } finally {
+      setVerifyBusy(false);
+    }
+  };
+
+  const renderInlineCode = (text: string) => {
+    const parts = text.split(/(`[^`]+`)/g);
+    return parts.map((part, idx) =>
+      part.startsWith('`') && part.endsWith('`') && part.length > 2 ? (
+        <code
+          key={idx}
+          style={{
+            padding: '1px 5px',
+            borderRadius: '4px',
+            background: 'rgba(148, 163, 184, 0.16)',
+            color: 'var(--accent-bright)',
+            fontFamily: 'var(--font-mono)',
+            fontSize: '12px',
+          }}
+        >
+          {part.slice(1, -1)}
+        </code>
+      ) : (
+        <span key={idx}>{part}</span>
+      ),
+    );
   };
 
   const verifyChangedFiles =
@@ -494,6 +541,147 @@ export function DossierDrawer({
             </>
           )}
 
+          {entity.kind === 'fieldTest' && (() => {
+            const card = entity.card;
+            const checkedCount = card.steps.filter((s) => s.checked).length;
+            const totalSteps = card.steps.length;
+            const groupedSteps: Array<{ group: string; items: typeof card.steps }> = [];
+            for (const step of card.steps) {
+              const g = step.group || '';
+              const last = groupedSteps.at(-1);
+              if (last && last.group === g) last.items.push(step);
+              else groupedSteps.push({ group: g, items: [step] });
+            }
+            const statusLabel =
+              card.status === 'passed'
+                ? lang === 'zh'
+                  ? '已通过'
+                  : 'PASSED'
+                : card.status === 'failed'
+                  ? lang === 'zh'
+                    ? '有问题'
+                    : 'FAILED'
+                  : lang === 'zh'
+                    ? '待实测'
+                    : 'PENDING';
+            const statusCls =
+              card.status === 'passed' ? 'done' : card.status === 'failed' ? 'blocked' : 'working';
+
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <div class="dossier-meta">
+                  <span class="badge working">{lang === 'zh' ? '实测卡' : 'TEST CARD'}</span>
+                  <span class={`badge ${statusCls}`}>{statusLabel}</span>
+                  {card.version && <span class="badge">{card.version}</span>}
+                  <span class="badge" style={{ fontFamily: 'var(--font-mono)' }}>
+                    {lang === 'zh' ? `已勾 ${checkedCount}/${totalSteps} 步` : `${checkedCount}/${totalSteps} steps`}
+                  </span>
+                </div>
+
+                {card.intro && (
+                  <div class="dossier-box" style={{ lineHeight: 1.65, color: 'var(--text-dim)', fontSize: '12.5px' }}>
+                    {card.intro}
+                  </div>
+                )}
+
+                {card.note && (
+                  <div class="dossier-box" style={{ borderColor: 'rgba(56, 189, 248, 0.35)', fontSize: '12px', lineHeight: 1.55 }}>
+                    <small>{lang === 'zh' ? '最新备注' : 'Note'}</small>
+                    <div>{card.note}</div>
+                  </div>
+                )}
+
+                {groupedSteps.map((grp, gIdx) => (
+                  <div key={`${grp.group}-${gIdx}`} style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    {grp.group && (
+                      <div
+                        class="dossier-section"
+                        style={{ marginTop: gIdx === 0 ? '2px' : '10px', fontSize: '13px', color: 'var(--text-primary)' }}
+                      >
+                        {grp.group}
+                      </div>
+                    )}
+                    {grp.items.map((step) => (
+                      <label
+                        key={step.id}
+                        style={{
+                          display: 'flex',
+                          gap: '10px',
+                          alignItems: 'flex-start',
+                          padding: '10px 12px',
+                          borderRadius: '8px',
+                          background: step.checked ? 'rgba(52, 211, 153, 0.06)' : 'rgba(255, 255, 255, 0.03)',
+                          border: step.checked
+                            ? '1px solid rgba(52, 211, 153, 0.28)'
+                            : '1px solid var(--border-subtle)',
+                          cursor: 'pointer',
+                          lineHeight: 1.6,
+                          fontSize: '13px',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={step.checked}
+                          style={{ marginTop: '4px', width: '16px', height: '16px', flexShrink: 0, accentColor: '#34d399', cursor: 'pointer' }}
+                          onChange={(e) => {
+                            const nextChecked = (e.target as HTMLInputElement).checked;
+                            void onToggleFieldTestStep?.(card.id, step.index, nextChecked);
+                          }}
+                        />
+                        <div
+                          style={{
+                            flex: 1,
+                            opacity: step.checked ? 0.5 : 1,
+                            textDecoration: step.checked ? 'line-through' : 'none',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '4px',
+                          }}
+                        >
+                          <div style={{ color: 'var(--text-primary)' }}>
+                            <strong style={{ color: 'var(--accent-bright)', fontFamily: 'var(--font-mono)', marginRight: '6px' }}>
+                              {step.index + 1}.
+                            </strong>
+                            {renderInlineCode(step.action)}
+                          </div>
+                          {step.expected && (
+                            <div style={{ fontSize: '12px', color: 'var(--ok)', paddingLeft: '14px' }}>
+                              <span style={{ opacity: 0.85, marginRight: '4px' }}>
+                                {lang === 'zh' ? '→ 应该看到：' : '→ Expected: '}
+                              </span>
+                              {renderInlineCode(step.expected)}
+                            </div>
+                          )}
+                        </div>
+                      </label>
+                    ))}
+                  </div>
+                ))}
+
+                {card.passCriteria && (
+                  <div class="dossier-box" style={{ borderColor: 'rgba(52, 211, 153, 0.35)', fontSize: '12px', lineHeight: 1.55 }}>
+                    <small style={{ color: 'var(--ok)' }}>{lang === 'zh' ? '判过标准' : 'Pass Criteria'}</small>
+                    <div>{card.passCriteria}</div>
+                  </div>
+                )}
+
+                {card.stopHint && (
+                  <div class="dossier-box" style={{ borderColor: 'rgba(251, 191, 36, 0.35)', fontSize: '12px', lineHeight: 1.55 }}>
+                    <small style={{ color: 'var(--warn)' }}>{lang === 'zh' ? '注意 / 停手' : 'Stop / Caution'}</small>
+                    <div>{card.stopHint}</div>
+                  </div>
+                )}
+
+                {card.resultNote && (
+                  <div class="dossier-box" style={{ fontSize: '12px' }}>
+                    <small>{lang === 'zh' ? '上次提交记录' : 'Last Result'}</small>
+                    <div>{card.resultNote}</div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {entity.kind === 'commit' && (
             <>
               <div class="dossier-meta">
@@ -506,6 +694,45 @@ export function DossierDrawer({
             </>
           )}
         </div>
+
+        {entity.kind === 'fieldTest' && onSubmitFieldTestResult && (
+          <div class="dossier-verify-actions">
+            <input
+              class="verify-note"
+              value={verifyNote}
+              onInput={(e) => setVerifyNote((e.target as HTMLInputElement).value)}
+              placeholder={lang === 'zh' ? '写一句实测结论或发现的问题…' : 'Write a one-line result or issue note…'}
+            />
+            <div class="verify-actions">
+              <button
+                type="button"
+                class="btn btn-pass"
+                disabled={verifyBusy}
+                onClick={() => void handleFieldTestDecision('passed')}
+              >
+                ✓ {lang === 'zh' ? '过' : 'Pass'}
+              </button>
+              <button
+                type="button"
+                class="btn btn-reject"
+                disabled={verifyBusy}
+                onClick={() => void handleFieldTestDecision('failed')}
+              >
+                ✕ {lang === 'zh' ? '有问题' : 'Issue'}
+              </button>
+              {entity.card.status !== 'pending' && (
+                <button
+                  type="button"
+                  class="btn btn-skip"
+                  disabled={verifyBusy}
+                  onClick={() => void handleFieldTestDecision('pending')}
+                >
+                  {lang === 'zh' ? '重开待测' : 'Reopen'}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {entity.kind === 'verify' && onVerifySubmit && (
           <div class="dossier-verify-actions">

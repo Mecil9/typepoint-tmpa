@@ -249,6 +249,26 @@ CREATE TABLE IF NOT EXISTS orchestrator_inbox (
 );
 
 CREATE INDEX IF NOT EXISTS idx_inbox_status ON orchestrator_inbox(status, id);
+
+CREATE TABLE IF NOT EXISTS field_test_cards (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  version TEXT,
+  intro TEXT,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'passed', 'failed', 'paused')),
+  hidden INTEGER NOT NULL DEFAULT 0,
+  steps_json TEXT NOT NULL,
+  pass_criteria TEXT,
+  stop_hint TEXT,
+  note TEXT,
+  ref_path TEXT,
+  result_note TEXT,
+  result_by TEXT,
+  result_at REAL,
+  updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_field_test_cards_status ON field_test_cards(status, updated_at DESC);
 `;
 
 function ensureColumn(db: DatabaseSync, table: string, column: string, ddl: string): void {

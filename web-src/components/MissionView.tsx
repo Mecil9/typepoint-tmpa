@@ -2,6 +2,7 @@ import { useState } from 'preact/hooks';
 import type {
   Agent,
   Event,
+  FieldTestCard,
   FreshnessReport,
   IssueRecord,
   Language,
@@ -25,6 +26,7 @@ import {
   resolveConcurrencyTone,
   resolveTaskStepTone,
 } from '../../src/core/homeMetrics.js';
+import { formatLargeTokenCount } from '../../src/core/reportMetrics.js';
 import { buildAgentColorMap, isDeputyAgent, isOrchestratorAgent } from '../lib/agentColors.js';
 import { uiAgentStatus, uiEventKind, uiPlanStatus, uiStep, uiT } from '../lib/i18n.js';
 import { extractTaskOwnerTag } from '../lib/taskLinkage.js';
@@ -45,6 +47,7 @@ interface MissionViewProps {
   milestones: Milestone[];
   paneHealth: PaneHealthRow[];
   verifyQueue: VerifyItem[];
+  fieldTestCards?: FieldTestCard[];
   events: Event[];
   totalEvents?: number;
   latestEventN?: number;
@@ -67,13 +70,12 @@ interface MissionViewProps {
   onOpenTaskDossier: (task: Task) => void;
   onOpenAgentDossier: (agent: PaneHealthRow) => void;
   onOpenVerifyDossier?: (item: VerifyItem) => void;
+  onOpenFieldTestDossier?: (card: FieldTestCard) => void;
   onVerifySubmit: (id: number, decision: 'pass' | 'reject' | 'skip', note?: string) => Promise<void>;
 }
 
 function formatTokensShort(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
-  return String(n);
+  return formatLargeTokenCount(n);
 }
 
 type PipeStageKey = 'you' | 'queued' | 'working' | 'review' | 'final' | 'verify' | 'done';
@@ -90,6 +92,7 @@ export function MissionView(props: MissionViewProps) {
     milestones,
     paneHealth,
     verifyQueue,
+    fieldTestCards = [],
     events,
     totalEvents,
     latestEventN,
@@ -112,6 +115,7 @@ export function MissionView(props: MissionViewProps) {
     onOpenTaskDossier,
     onOpenAgentDossier,
     onOpenVerifyDossier,
+    onOpenFieldTestDossier,
     onVerifySubmit,
   } = props;
 
@@ -902,109 +906,177 @@ export function MissionView(props: MissionViewProps) {
           </div>
         </div>
 
-        {/* Cell 4: Human Focus Verify Queue + Real 5-Stage Pipeline Strip */}
-        <div class="tcell" style={{ ['--stagger' as string]: 3 }}>
-          <div class="tcell-head">
-            <span class="tcell-title">{uiT(lang, 'gridVerify')}</span>
-            <small class="tcell-meta">
-              <span>{pendingVerify.length} {lang === 'zh' ? '待办' : 'PEND'}</span>
-              {focusVerify && onOpenVerifyDossier && (
-                <button
-                  type="button"
-                  class="verify-detail-btn"
-                  onClick={() => onOpenVerifyDossier(focusVerify)}
-                >
-                  {lang === 'zh' ? '详情 ▸' : 'DETAILS ▸'}
-                </button>
-              )}
-            </small>
-          </div>
-          <div class="tcell-body tcell-verify">
-            {focusVerify ? (
-              <div class="verify-inline">
-                <div
-                  class={`verify-inline-preview ${onOpenVerifyDossier ? 'is-clickable' : ''}`}
-                  title={focusVerify.summary}
-                  onClick={() => onOpenVerifyDossier?.(focusVerify)}
-                >
-                  <div class="verify-inline-title">
-                    {focusVerify.sourceAgent && (
-                      <i
-                        class="agent-dot-sm"
-                        style={{
-                          background: `rgb(${agentColorMap.get(focusVerify.sourceAgent) ?? '156, 163, 175'})`,
-                        }}
-                      />
-                    )}
-                    <span>{focusVerify.title}</span>
-                  </div>
-                  {focusVerify.summary && (
-                    <div class="verify-inline-summary">{focusVerify.summary}</div>
+        {/* Cell 4: Human Focus Verify Queue (Field Test Cards + Task Verify Queue mixed) + 5-Stage Strip */}
+        {(() => {
+          const pendingFieldCards = fieldTestCards.filter((c) => c.status === 'pending' && !c.hidden);
+          const totalHumanPending = pendingFieldCards.length + pendingVerify.length;
+          return (
+            <div class="tcell" style={{ ['--stagger' as string]: 3 }}>
+              <div class="tcell-head">
+                <span class="tcell-title">{uiT(lang, 'gridVerify')}</span>
+                <small class="tcell-meta">
+                  <span>{totalHumanPending} {lang === 'zh' ? '待办' : 'PEND'}</span>
+                  {pendingFieldCards.length > 0 && (
+                    <span style={{ color: 'var(--ok)', marginLeft: '4px' }}>
+                      · {pendingFieldCards.length} {lang === 'zh' ? '实测卡' : 'CARDS'}
+                    </span>
                   )}
-                </div>
-                <div class="verify-inline-btns">
-                  <button
-                    type="button"
-                    class="btn-mono is-mint"
-                    onClick={() => void onVerifySubmit(focusVerify.id, 'pass')}
-                  >
-                    {uiT(lang, 'passBtn')}
-                  </button>
-                  <button
-                    type="button"
-                    class="btn-mono is-rose"
-                    onClick={() => void onVerifySubmit(focusVerify.id, 'reject')}
-                  >
-                    {uiT(lang, 'rejectBtn')}
-                  </button>
-                  <button
-                    type="button"
-                    class="btn-mono"
-                    onClick={() => void onVerifySubmit(focusVerify.id, 'skip')}
-                  >
-                    {uiT(lang, 'skipBtn')}
-                  </button>
-                </div>
+                </small>
               </div>
-            ) : (
-              <div class="verify-inline-empty">{uiT(lang, 'verifyEmpty')}</div>
-            )}
-            {(() => {
-              const pipeDoneTotal = Math.max(overallProgress.done, pipeline.done);
-              const pipeWorkTotal = pipeline.working + pipeline.dispatched;
-              const pipeRevTotal = pipeline.delivered + pipeline.inReview + pipeline.reviewed;
-              const pipeVerifyTotal = Math.max(pendingVerify.length, pipeline.verify);
-              const pipeSum = Math.max(1, pipeline.queued + pipeWorkTotal + pipeRevTotal + pipeVerifyTotal + pipeDoneTotal);
-              return (
-                <div class="pipe-strip-wrap" title="Live 5-stage breakdown">
-                  <div class="pipe-ratio-bar">
-                    <i style={{ width: `${(pipeline.queued / pipeSum) * 100}%`, background: '#4a4a5e' }} />
-                    <i style={{ width: `${(pipeWorkTotal / pipeSum) * 100}%`, background: 'var(--ok)' }} />
-                    <i style={{ width: `${(pipeVerifyTotal / pipeSum) * 100}%`, background: 'var(--warn)' }} />
-                    <i style={{ width: `${(pipeDoneTotal / pipeSum) * 100}%`, background: 'rgba(147, 229, 198, 0.45)' }} />
+              <div class="tcell-body tcell-verify">
+                {totalHumanPending > 0 ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '5px',
+                      overflowY: 'auto',
+                      maxHeight: '112px',
+                      paddingRight: '2px',
+                    }}
+                  >
+                    {pendingFieldCards.map((card) => {
+                      const doneSteps = card.steps.filter((s) => s.checked).length;
+                      const totalSteps = card.steps.length;
+                      return (
+                        <div
+                          key={card.id}
+                          class="route-row is-clickable"
+                          title={`${card.title}${card.version ? ` · ${card.version}` : ''} (${doneSteps}/${totalSteps})`}
+                          style={{
+                            gridTemplateColumns: 'auto minmax(0, 1fr) auto auto',
+                            gap: '6px',
+                            padding: '4px 6px',
+                            borderRadius: '4px',
+                            background: 'rgba(52, 211, 153, 0.06)',
+                            border: '1px solid rgba(52, 211, 153, 0.2)',
+                          }}
+                          onClick={() => onOpenFieldTestDossier?.(card)}
+                        >
+                          <span
+                            class="badge working"
+                            style={{ fontSize: '9.5px', padding: '1px 5px', borderColor: 'rgba(52, 211, 153, 0.55)', color: '#6ee7b7' }}
+                          >
+                            {lang === 'zh' ? '实测卡' : 'TEST'}
+                          </span>
+                          <span class="route-title" style={{ color: 'var(--text-primary)', fontWeight: 500 }}>
+                            {card.title}
+                          </span>
+                          {card.version && (
+                            <span
+                              style={{
+                                fontSize: '10px',
+                                fontFamily: 'var(--font-mono)',
+                                color: 'var(--text-muted)',
+                                maxWidth: '88px',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {card.version}
+                            </span>
+                          )}
+                          <span
+                            style={{
+                              fontSize: '10.5px',
+                              fontFamily: 'var(--font-mono)',
+                              color: doneSteps === totalSteps && totalSteps > 0 ? 'var(--ok)' : 'var(--accent-bright)',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {doneSteps}/{totalSteps}
+                          </span>
+                        </div>
+                      );
+                    })}
+
+                    {pendingVerify.map((vItem) => (
+                      <div
+                        key={vItem.id}
+                        class="route-row is-clickable"
+                        title={vItem.summary || vItem.title}
+                        style={{
+                          gridTemplateColumns: 'auto minmax(0, 1fr) auto',
+                          gap: '6px',
+                          padding: '4px 6px',
+                          borderRadius: '4px',
+                          background: 'rgba(251, 191, 36, 0.05)',
+                          border: '1px solid rgba(251, 191, 36, 0.2)',
+                        }}
+                        onClick={() => onOpenVerifyDossier?.(vItem)}
+                      >
+                        <span
+                          class="badge verify"
+                          style={{ fontSize: '9.5px', padding: '1px 5px' }}
+                        >
+                          {lang === 'zh' ? '验收任务' : 'VERIFY'}
+                        </span>
+                        <span class="route-title" style={{ color: 'var(--text-primary)' }}>
+                          {vItem.title}
+                        </span>
+                        <div style={{ display: 'flex', gap: '4px' }} onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            class="btn-mono is-mint"
+                            style={{ padding: '1px 6px', fontSize: '10px' }}
+                            onClick={() => void onVerifySubmit(vItem.id, 'pass')}
+                          >
+                            {uiT(lang, 'passBtn')}
+                          </button>
+                          <button
+                            type="button"
+                            class="btn-mono is-rose"
+                            style={{ padding: '1px 6px', fontSize: '10px' }}
+                            onClick={() => void onVerifySubmit(vItem.id, 'reject')}
+                          >
+                            {uiT(lang, 'rejectBtn')}
+                          </button>
+                        </div>
+                      </div>
+                    ))}
                   </div>
-                  <div class="pipe-mini-strip">
-                    <span>
-                      {lang === 'zh' ? '待' : 'Q'} <b>{pipeline.queued}</b>
-                    </span>
-                    <span class="is-mint">
-                      {lang === 'zh' ? '开' : 'W'} <b>{pipeWorkTotal}</b>
-                    </span>
-                    <span>
-                      {lang === 'zh' ? '审' : 'R'} <b>{pipeRevTotal}</b>
-                    </span>
-                    <span class="is-amber">
-                      {lang === 'zh' ? '验' : 'V'} <b>{pipeVerifyTotal}</b>
-                    </span>
-                    <span class="is-mint">
-                      {lang === 'zh' ? '完' : 'D'} <b>{pipeDoneTotal}</b>
-                    </span>
-                  </div>
-                </div>
-              );
-            })()}
-          </div>
-        </div>
+                ) : (
+                  <div class="verify-inline-empty">{uiT(lang, 'verifyEmpty')}</div>
+                )}
+                {(() => {
+                  const pipeDoneTotal = Math.max(overallProgress.done, pipeline.done);
+                  const pipeWorkTotal = pipeline.working + pipeline.dispatched;
+                  const pipeRevTotal = pipeline.delivered + pipeline.inReview + pipeline.reviewed;
+                  const pipeVerifyTotal = Math.max(totalHumanPending, pipeline.verify);
+                  const pipeSum = Math.max(1, pipeline.queued + pipeWorkTotal + pipeRevTotal + pipeVerifyTotal + pipeDoneTotal);
+                  return (
+                    <div class="pipe-strip-wrap" title="Live 5-stage breakdown">
+                      <div class="pipe-ratio-bar">
+                        <i style={{ width: `${(pipeline.queued / pipeSum) * 100}%`, background: '#4a4a5e' }} />
+                        <i style={{ width: `${(pipeWorkTotal / pipeSum) * 100}%`, background: 'var(--ok)' }} />
+                        <i style={{ width: `${(pipeVerifyTotal / pipeSum) * 100}%`, background: 'var(--warn)' }} />
+                        <i style={{ width: `${(pipeDoneTotal / pipeSum) * 100}%`, background: 'rgba(147, 229, 198, 0.45)' }} />
+                      </div>
+                      <div class="pipe-mini-strip">
+                        <span>
+                          {lang === 'zh' ? '待' : 'Q'} <b>{pipeline.queued}</b>
+                        </span>
+                        <span class="is-mint">
+                          {lang === 'zh' ? '开' : 'W'} <b>{pipeWorkTotal}</b>
+                        </span>
+                        <span>
+                          {lang === 'zh' ? '审' : 'R'} <b>{pipeRevTotal}</b>
+                        </span>
+                        <span class="is-amber">
+                          {lang === 'zh' ? '验' : 'V'} <b>{pipeVerifyTotal}</b>
+                        </span>
+                        <span class="is-mint">
+                          {lang === 'zh' ? '完' : 'D'} <b>{pipeDoneTotal}</b>
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Cell 5: Task Pipeline / Routes */}
         <div class="tcell" style={{ ['--stagger' as string]: 4 }}>

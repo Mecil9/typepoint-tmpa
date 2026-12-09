@@ -17,6 +17,7 @@ export interface ProjectSourcesConfig {
   diagramDirs?: PathSourceEntry[];
   prototypeDirs?: PathSourceEntry[];
   kbRoots?: PathSourceEntry[];
+  testCardDirs?: PathSourceEntry[];
 }
 
 export interface ProjectConfig {
@@ -27,6 +28,7 @@ export interface ProjectConfig {
   diagramDirs?: PathSourceEntry[];
   prototypeDirs?: PathSourceEntry[];
   kbRoots?: PathSourceEntry[];
+  testCardDirs?: PathSourceEntry[];
   sources?: ProjectSourcesConfig;
   [key: string]: unknown;
 }
@@ -222,6 +224,35 @@ export function resolveConfiguredKbRoots(
   const usedIds = new Set<string>();
   const resolved = normalizePathEntries(projectRoot, rawList, usedIds);
   return { roots: resolved, configured: resolved.length > 0 };
+}
+
+/**
+ * D26: Resolve configured user test card Markdown directories (`testCardDirs` or `sources.testCardDirs`),
+ * falling back to convention directory `<root>/docs/test-cards` when present.
+ */
+export function resolveConfiguredTestCardDirs(
+  projectRoot: string,
+  config: ProjectConfig,
+): { dirs: ResolvedPathSource[]; configured: boolean } {
+  const rawList = config.testCardDirs ?? config.sources?.testCardDirs;
+  const usedIds = new Set<string>();
+  const resolved = normalizePathEntries(projectRoot, rawList, usedIds);
+  if (resolved.length > 0) {
+    return { dirs: resolved, configured: true };
+  }
+  const conv = join(projectRoot, 'docs', 'test-cards');
+  return {
+    dirs: [
+      {
+        id: 'test-cards',
+        label: 'docs/test-cards',
+        path: conv,
+        configuredPath: 'docs/test-cards',
+        exists: existsSync(conv),
+      },
+    ],
+    configured: false,
+  };
 }
 
 export interface AutoDispatchContext {

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { snapshotAt } from '../src/core/derive.js';
 import { computeMilestoneProgress, countLiveWorkingSessions } from '../src/core/homeMetrics.js';
-import type { ChatAttachment, InboxSource, Language, PaneHealthRow, Task, VerifyItem } from '../src/types.js';
+import type { ChatAttachment, FieldTestCard, InboxSource, Language, PaneHealthRow, Task, VerifyItem } from '../src/types.js';
 import { HaloCoreCanvas } from './canvas/HaloCoreCanvas.js';
 import { CommandChat } from './components/CommandChat.js';
 import { DiagramsView } from './components/DiagramsView.js';
@@ -444,6 +444,69 @@ export function App() {
     showToast(uiT(lang, 'toastVerified'));
   };
 
+  const handleToggleFieldTestStep = async (cardId: string, stepIndex: number, checked: boolean) => {
+    soundFx.playClick();
+    // Optimistic update so checkbox feels instantaneous while persisting to SQLite
+    setData((prev) => {
+      if (!prev?.fieldTestCards) return prev;
+      return {
+        ...prev,
+        fieldTestCards: prev.fieldTestCards.map((c) =>
+          c.id === cardId
+            ? {
+                ...c,
+                steps: c.steps.map((s, idx) => (idx === stepIndex ? { ...s, checked } : s)),
+              }
+            : c,
+        ),
+      };
+    });
+    if (!staticFallback) {
+      const res = await clientRef.current.toggleFieldTestStep(cardId, stepIndex, checked);
+      setData((prev) => {
+        if (!prev?.fieldTestCards) return prev;
+        return {
+          ...prev,
+          fieldTestCards: prev.fieldTestCards.map((c) => (c.id === cardId ? res.card : c)),
+        };
+      });
+    }
+  };
+
+  const handleSubmitFieldTestResult = async (
+    cardId: string,
+    decision: 'passed' | 'failed' | 'pending',
+    note = '',
+  ) => {
+    soundFx.playConfirm(decision === 'failed' ? 'reject' : 'pass');
+    if (staticFallback) {
+      setData((prev) => {
+        if (!prev?.fieldTestCards) return prev;
+        return {
+          ...prev,
+          fieldTestCards: prev.fieldTestCards.map((c) =>
+            c.id === cardId ? { ...c, status: decision, resultNote: note || null } : c,
+          ),
+        };
+      });
+      showToast(uiT(lang, 'toastVerified'));
+      return;
+    }
+    const res = await clientRef.current.submitFieldTestResult(cardId, decision, note);
+    setData((prev) => {
+      if (!prev?.fieldTestCards) return prev;
+      return {
+        ...prev,
+        fieldTestCards: prev.fieldTestCards.map((c) => (c.id === cardId ? res.card : c)),
+      };
+    });
+    showToast(uiT(lang, 'toastVerified'));
+  };
+
+  const openFieldTestDossier = (card: FieldTestCard) => {
+    setDossier({ kind: 'fieldTest', card });
+  };
+
   const openVerifyDossier = (item: VerifyItem) => {
     if (!displayData) return;
     const pending = displayData.verifyQueue.filter((v) => v.status === 'pending');
@@ -541,6 +604,11 @@ export function App() {
         depTasks,
         ownerPane,
       };
+    }
+
+    if (dossier.kind === 'fieldTest') {
+      const liveCard = displayData.fieldTestCards?.find((c) => c.id === dossier.card.id) ?? dossier.card;
+      return { kind: 'fieldTest', card: liveCard };
     }
 
     if (dossier.kind === 'verify') {
@@ -715,9 +783,11 @@ export function App() {
     displayData?.paneHealth.filter((p) => p.quietLevel === 'warn' && p.status !== 'blocked').length ?? 0;
   const openIssuesTotal = displayData?.issues?.filter((i) => !i.closed).length ?? 0;
   const rawVerifyQueueCount = displayData?.verifyQueue.filter((v) => v.status === 'pending').length ?? 0;
-  const verifyPendingCount = activePipeline
-    ? Math.max(rawVerifyQueueCount, activePipeline.you, activePipeline.verify)
-    : rawVerifyQueueCount;
+  const pendingFieldCardsCount =
+    displayData?.fieldTestCards?.filter((c) => c.status === 'pending' && !c.hidden).length ?? 0;
+  const verifyPendingCount =
+    pendingFieldCardsCount +
+    (activePipeline ? Math.max(rawVerifyQueueCount, activePipeline.you, activePipeline.verify) : rawVerifyQueueCount);
   const visibleTasksForKpi = replaySnapshot ? replaySnapshot.tasks : displayData?.tasks.tasks ?? [];
   const planItemsForKpi = displayData?.plan.items ?? [];
   const milestonesForKpi = displayData?.plan.milestones ?? [];
@@ -809,6 +879,11 @@ export function App() {
                 setSubView('roster');
               }}
               onOpenVerify={() => {
+                const pendingCard = displayData.fieldTestCards?.find((c) => c.status === 'pending' && !c.hidden);
+                if (pendingCard) {
+                  openFieldTestDossier(pendingCard);
+                  return;
+                }
                 const pending = displayData.verifyQueue.filter((v) => v.status === 'pending');
                 if (pending[0]) {
                   openVerifyDossier(pending[0]);
@@ -866,6 +941,7 @@ export function App() {
                   milestones={displayData.plan.milestones}
                   paneHealth={displayData.paneHealth}
                   verifyQueue={displayData.verifyQueue}
+                  fieldTestCards={displayData.fieldTestCards ?? []}
                   events={displayData.events}
                   totalEvents={displayData.totalEvents}
                   latestEventN={displayData.latestEventN}
@@ -901,6 +977,7 @@ export function App() {
                   onOpenTaskDossier={openTaskDossier}
                   onOpenAgentDossier={openAgentDossier}
                   onOpenVerifyDossier={openVerifyDossier}
+                  onOpenFieldTestDossier={openFieldTestDossier}
                   onVerifySubmit={handleVerifySubmit}
                 />
               )}
@@ -1046,6 +1123,8 @@ export function App() {
               onClose={() => setDossier(null)}
               onAskLead={handleAskLead}
               onVerifySubmit={handleVerifySubmit}
+              onToggleFieldTestStep={handleToggleFieldTestStep}
+              onSubmitFieldTestResult={handleSubmitFieldTestResult}
               onSelectTask={openTaskDossier}
               onSelectAgent={openAgentDossier}
               onSelectTaskId={openTaskById}

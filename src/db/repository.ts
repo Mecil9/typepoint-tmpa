@@ -1,14 +1,20 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   ensureDefaultAutoDispatchDisabled,
   readProjectConfig,
   resolveAutoDispatch,
+  resolveConfiguredTestCardDirs,
   writeProjectConfig,
   type ProjectConfig,
 } from '../core/config.js';
 import { normalizeEvent } from '../core/events.js';
+import {
+  mergeFieldTestCardPreservingProgress,
+  parseFieldTestCardMarkdown,
+  type ParsedFieldTestCardInput,
+} from '../core/fieldTestCards.js';
 import { inferTaskClaimsFromEvents, resolveControllerMemberNames } from '../core/homeMetrics.js';
 import { t, type MessageKey } from '../core/i18n.js';
 import { dbPath, ensureGitignoreEntry, stateDir } from '../core/paths.js';
@@ -21,6 +27,9 @@ import type {
   ChatMessage,
   Event,
   EventBatch,
+  FieldTestCard,
+  FieldTestCardStatus,
+  FieldTestStep,
   GrillQuestionCard,
   ImportBundleV1,
   InboxSource,
@@ -2318,6 +2327,213 @@ export class HubRepository {
     }));
   }
 
+  private rowToFieldTestCard(r: Record<string, unknown>): FieldTestCard {
+    return {
+      id: String(r.id),
+      title: String(r.title),
+      version: r.version == null ? null : String(r.version),
+      intro: r.intro == null ? null : String(r.intro),
+      status: r.status as FieldTestCardStatus,
+      hidden: Number(r.hidden) === 1,
+      steps: parseJson<FieldTestStep[]>(String(r.steps_json), []),
+      passCriteria: r.pass_criteria == null ? null : String(r.pass_criteria),
+      stopHint: r.stop_hint == null ? null : String(r.stop_hint),
+      note: r.note == null ? null : String(r.note),
+      refPath: r.ref_path == null ? null : String(r.ref_path),
+      resultNote: r.result_note == null ? null : String(r.result_note),
+      resultBy: r.result_by == null ? null : String(r.result_by),
+      resultAt: r.result_at == null ? null : Number(r.result_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  listFieldTestCards(): FieldTestCard[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM field_test_cards
+         ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'failed' THEN 1 WHEN 'passed' THEN 2 ELSE 3 END,
+                  updated_at DESC, id ASC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.rowToFieldTestCard(r));
+  }
+
+  getFieldTestCard(id: string): FieldTestCard | null {
+    const r = this.db.prepare(`SELECT * FROM field_test_cards WHERE id = ?`).get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return r ? this.rowToFieldTestCard(r) : null;
+  }
+
+  /**
+   * D26: Idempotent upsert of field test cards preserving existing user step checkmarks and verdicts.
+   */
+  upsertFieldTestCards(inputs: readonly ParsedFieldTestCardInput[]): FieldTestCard[] {
+    if (inputs.length === 0) return [];
+    return this.transaction(() => {
+      const stmt = this.db.prepare(
+        `INSERT OR REPLACE INTO field_test_cards
+           (id, title, version, intro, status, hidden, steps_json, pass_criteria, stop_hint, note, ref_path, result_note, result_by, result_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const saved: FieldTestCard[] = [];
+      for (const raw of inputs) {
+        if (!raw.id || !raw.id.trim()) continue;
+        const existing = this.getFieldTestCard(raw.id.trim());
+        const merged = mergeFieldTestCardPreservingProgress(raw, existing);
+        stmt.run(
+          merged.id,
+          merged.title,
+          merged.version,
+          merged.intro,
+          merged.status,
+          merged.hidden ? 1 : 0,
+          JSON.stringify(merged.steps),
+          merged.passCriteria,
+          merged.stopHint,
+          merged.note,
+          merged.refPath,
+          merged.resultNote,
+          merged.resultBy,
+          merged.resultAt,
+          merged.updatedAt,
+        );
+        saved.push(merged);
+      }
+      return saved;
+    });
+  }
+
+  /**
+   * D26: Scan configured `testCardDirs` (or convention `docs/test-cards/`) for `.md` test cards
+   * and merge them idempotently without losing user checkmarks or verdicts.
+   */
+  syncFieldTestCardsFromConfigDirs(): number {
+    const cfg = this.getProjectConfig();
+    const { dirs } = resolveConfiguredTestCardDirs(this.root, cfg);
+    const parsed: ParsedFieldTestCardInput[] = [];
+    for (const d of dirs) {
+      if (!d.exists || !existsSync(d.path)) continue;
+      let entries: string[];
+      try {
+        entries = readdirSync(d.path);
+      } catch {
+        continue;
+      }
+      for (const name of entries) {
+        if (name.startsWith('.') || !name.toLowerCase().endsWith('.md')) continue;
+        const full = join(d.path, name);
+        try {
+          const st = statSync(full);
+          if (!st.isFile()) continue;
+          const md = readFileSync(full, 'utf8');
+          const stem = basename(name, '.md');
+          const id = `md:${d.id}:${stem}`;
+          const card = parseFieldTestCardMarkdown(md, {
+            id,
+            refPath: join(d.configuredPath, name),
+            updatedAt: Math.round(st.mtimeMs / 1000),
+          });
+          parsed.push(card);
+        } catch {
+          // Skip unreadable files
+        }
+      }
+    }
+    if (parsed.length === 0) return 0;
+    return this.upsertFieldTestCards(parsed).length;
+  }
+
+  /**
+   * D26: Toggle a single step checkbox on a field test card, persist to SQLite, and emit an event.
+   */
+  toggleFieldTestStep(
+    cardId: string,
+    stepIndex: number,
+    checked: boolean,
+    by = 'user',
+  ): { card: FieldTestCard; event: Event } {
+    return this.transaction(() => {
+      const existing = this.getFieldTestCard(cardId.trim());
+      if (!existing) {
+        throw new RepositoryError('not_found', `Unknown field test card: ${cardId}`);
+      }
+      if (!Number.isInteger(stepIndex) || stepIndex < 0 || stepIndex >= existing.steps.length) {
+        throw new RepositoryError('invalid_step_index', `Step index out of range: ${stepIndex}`);
+      }
+      const nowSec = Math.round((Date.now() / 1000) * 10) / 10;
+      const nextSteps = existing.steps.map((s, idx) =>
+        idx === stepIndex ? { ...s, checked, checkedAt: checked ? nowSec : null } : s,
+      );
+      this.db
+        .prepare(`UPDATE field_test_cards SET steps_json = ?, updated_at = ? WHERE id = ?`)
+        .run(JSON.stringify(nextSteps), nowSec, existing.id);
+
+      const doneCount = nextSteps.filter((s) => s.checked).length;
+      const stepSummary = nextSteps[stepIndex].action.slice(0, 80);
+      const event = this.appendEventRow(
+        normalizeEvent({
+          ts: nowSec,
+          who: by.trim() || 'user',
+          kind: 'note',
+          text: `[实测勾选] ${existing.title} (${existing.id}) 第${stepIndex + 1}步 ${checked ? '✓' : '☐'} (${doneCount}/${nextSteps.length})：${stepSummary}`,
+          task: null,
+        }),
+      );
+      return { card: this.getFieldTestCard(existing.id)!, event };
+    });
+  }
+
+  /**
+   * D26: Submit final pass/fail verdict (+ one-liner note) for a field test card,
+   * persist to SQLite, and emit a standard verify_pass / verify_reject event readable by orchestrators.
+   */
+  submitFieldTestResult(
+    cardId: string,
+    decision: 'passed' | 'failed' | 'pending',
+    note = '',
+    by = 'user',
+  ): { card: FieldTestCard; event: Event } {
+    return this.transaction(() => {
+      const existing = this.getFieldTestCard(cardId.trim());
+      if (!existing) {
+        throw new RepositoryError('not_found', `Unknown field test card: ${cardId}`);
+      }
+      const nowSec = Math.round((Date.now() / 1000) * 10) / 10;
+      const cleanNote = note.trim();
+      const actor = by.trim() || 'user';
+      this.db
+        .prepare(
+          `UPDATE field_test_cards
+           SET status = ?, result_note = ?, result_by = ?, result_at = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          decision,
+          decision === 'pending' ? null : cleanNote || null,
+          decision === 'pending' ? null : actor,
+          decision === 'pending' ? null : nowSec,
+          nowSec,
+          existing.id,
+        );
+
+      const doneCount = existing.steps.filter((s) => s.checked).length;
+      const totalSteps = existing.steps.length;
+      const tag = decision === 'passed' ? '过' : decision === 'failed' ? '有问题' : '重开待测';
+      const kind = decision === 'passed' ? 'verify_pass' : decision === 'failed' ? 'verify_reject' : 'note';
+      const event = this.appendEventRow(
+        normalizeEvent({
+          ts: nowSec,
+          who: actor,
+          kind,
+          text: `[实测卡·${tag}] ${existing.title} (${existing.id}) [${doneCount}/${totalSteps}步]${cleanNote ? `：${cleanNote}` : ''}`,
+          task: null,
+        }),
+      );
+      return { card: this.getFieldTestCard(existing.id)!, event };
+    });
+  }
+
   getProjectState(options: { includeReports?: boolean } = {}): ProjectState {
     const includeReports = options.includeReports !== false;
     return {
@@ -2326,6 +2542,7 @@ export class HubRepository {
       team: this.getTeam(),
       tasks: this.getTasks(),
       verifyQueue: this.listVerifyQueue(),
+      fieldTestCards: this.listFieldTestCards(),
       panes: this.listPaneSnapshots(),
       chat: this.listChat(100),
       activeController: this.getActiveController(),
@@ -2503,6 +2720,10 @@ export class HubRepository {
             createdAt: Math.round((Date.now() / 1000) * 10) / 10,
           });
         }
+      }
+
+      if (!dryRun && (bundle.fieldTestCards?.length ?? 0) > 0) {
+        this.upsertFieldTestCards(bundle.fieldTestCards!);
       }
 
       if ((bundle.events?.length ?? 0) > 0) {

@@ -1,6 +1,7 @@
 import type {
   DiagramItem,
   DiagramSourceMeta,
+  FieldTestCard,
   GitGraphPayload,
   InboxSource,
   OrchestratorInboxItem,
@@ -101,6 +102,24 @@ export class TmpaApiClient {
 
   submitVerify(id: number, decision: 'pass' | 'reject' | 'skip', note?: string) {
     return this.postJson('/api/verify', { id, decision, note });
+  }
+
+  toggleFieldTestStep(id: string, stepIndex: number, checked: boolean, by = 'user') {
+    return this.postJson<{ ok: boolean; card: FieldTestCard }>('/api/field-tests/step', {
+      id,
+      stepIndex,
+      checked,
+      by,
+    });
+  }
+
+  submitFieldTestResult(id: string, decision: 'passed' | 'failed' | 'pending', note = '', by = 'user') {
+    return this.postJson<{ ok: boolean; card: FieldTestCard }>('/api/field-tests/result', {
+      id,
+      decision,
+      note,
+      by,
+    });
   }
 
   sendChat(
