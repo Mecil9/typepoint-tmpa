@@ -45,12 +45,26 @@ export class TmpaApiClient {
     }
   }
 
+  private async refreshToken(): Promise<string> {
+    const tRes = await fetch('/api/token', { cache: 'no-store' });
+    if (!tRes.ok) {
+      throw new Error(`HTTP ${tRes.status} (token)`);
+    }
+    const data = (await tRes.json()) as { token: string };
+    this.token = data.token;
+    return data.token;
+  }
+
   connectSse(
     onState: (payload: DashboardPayload) => void,
     onEvent: (events: DashboardPayload['events']) => void,
     onInbox?: (item: OrchestratorInboxItem) => void,
   ): () => void {
     const es = new EventSource('/api/stream');
+    // Refresh ephemeral X-TMPA-Token whenever SSE reconnects after a server restart.
+    es.addEventListener('open', () => {
+      void this.refreshToken().catch(() => {});
+    });
     es.addEventListener('state', (evt) => {
       try {
         onState(JSON.parse((evt as MessageEvent).data) as DashboardPayload);
@@ -86,19 +100,37 @@ export class TmpaApiClient {
 
   private async postJson<T>(path: string, body: unknown): Promise<T> {
     if (!this.token) {
-      const tRes = await fetch('/api/token', { cache: 'no-store' });
-      this.token = ((await tRes.json()) as { token: string }).token;
+      await this.refreshToken();
     }
-    const res = await fetch(path, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-TMPA-Token': this.token,
-      },
-      body: JSON.stringify(body),
-    });
+    const send = (tok: string) =>
+      fetch(path, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-TMPA-Token': tok,
+        },
+        body: JSON.stringify(body),
+      });
+
+    let res = await send(this.token!);
+    // Server restarts rotate the ephemeral token; refresh once and retry transparently.
+    if (res.status === 403 || res.status === 401) {
+      try {
+        const freshToken = await this.refreshToken();
+        res = await send(freshToken);
+      } catch {
+        // Keep original failure response if token refresh itself failed.
+      }
+    }
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
+      let detail = '';
+      try {
+        const errBody = (await res.json()) as { error?: string };
+        if (errBody?.error) detail = ` ${errBody.error}`;
+      } catch {
+        // Ignore non-JSON error bodies.
+      }
+      throw new Error(`HTTP ${res.status}${detail}`);
     }
     return (await res.json()) as T;
   }

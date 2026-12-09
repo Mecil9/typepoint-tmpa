@@ -4920,6 +4920,12 @@ textarea {
   line-height: 1.45;
 }
 
+.proto-toast.is-error {
+  background: rgba(244, 63, 94, 0.12);
+  border-color: rgba(244, 63, 94, 0.45);
+  color: #fda4af;
+}
+
 .proto-safety-hint {
   font-size: 10.5px;
   color: var(--text-muted);
@@ -5084,6 +5090,12 @@ textarea {
   border-radius: 4px;
   background: rgba(52, 211, 153, 0.12);
   border: 1px solid rgba(52, 211, 153, 0.35);
+}
+
+.proto-native-toast.is-error {
+  color: #fda4af;
+  background: rgba(244, 63, 94, 0.14);
+  border-color: rgba(244, 63, 94, 0.42);
 }
 
 .proto-native-controls {

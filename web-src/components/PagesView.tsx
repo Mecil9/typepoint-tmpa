@@ -416,7 +416,7 @@ export function PagesView({
   const [blockMap, setBlockMap] = useState<Record<string, PrototypeBlockFeedback>>({});
   const [customBlockTitle, setCustomBlockTitle] = useState<string>('');
   const [saving, setSaving] = useState<boolean>(false);
-  const [feedbackToast, setFeedbackToast] = useState<string | null>(null);
+  const [feedbackToast, setFeedbackToast] = useState<{ text: string; isError?: boolean } | null>(null);
 
   // Keep latest submit callback in a ref for the iframe inline submit button
   const submitNativeRef = useRef<() => void>(() => {});
@@ -824,7 +824,10 @@ export function PagesView({
       explicitStatus ?? (hasAnyChange ? 'changes_requested' : 'approved');
 
     if (finalStatus === 'changes_requested' && !cleanOverall && !hasAnyChange) {
-      setFeedbackToast(lang === 'zh' ? '请先选择「要改」或写一句总体意见' : 'Please mark a change or enter feedback first');
+      setFeedbackToast({
+        text: lang === 'zh' ? '请先选择「要改」或写一句总体意见' : 'Please mark a change or enter feedback first',
+        isError: true,
+      });
       overallInputRef.current?.focus();
       return;
     }
@@ -841,22 +844,30 @@ export function PagesView({
       });
       if (saved) {
         const changeCnt = finalBlocks.filter((b) => b.decision === 'comment').length;
-        setFeedbackToast(
-          finalStatus === 'approved'
-            ? lang === 'zh'
-              ? `已提交「已确认 · 照建议」${finalBlocks.length > 0 ? `（共 ${finalBlocks.length} 题）` : ''}，已写入中枢库与事件供总控读取（不自动派单）`
-              : `Submitted Approved (${finalBlocks.length} questions) to hub DB & events`
-            : finalStatus === 'changes_requested'
-            ? lang === 'zh'
-              ? `已提交「有意见」（${changeCnt} 题要改），已写入中枢库与事件供总控读取（不自动派单）`
-              : `Submitted Changes Requested (${changeCnt} items) to hub DB & events`
-            : lang === 'zh'
-            ? '已重开为待确认'
-            : 'Reopened as pending',
-        );
+        setFeedbackToast({
+          text:
+            finalStatus === 'approved'
+              ? lang === 'zh'
+                ? `已提交「已确认 · 照建议」${finalBlocks.length > 0 ? `（共 ${finalBlocks.length} 题）` : ''}，已写入中枢库与事件供总控读取（不自动派单）`
+                : `Submitted Approved (${finalBlocks.length} questions) to hub DB & events`
+              : finalStatus === 'changes_requested'
+              ? lang === 'zh'
+                ? `已提交「有意见」（${changeCnt} 题要改），已写入中枢库与事件供总控读取（不自动派单）`
+                : `Submitted Changes Requested (${changeCnt} items) to hub DB & events`
+              : lang === 'zh'
+              ? '已重开为待确认'
+              : 'Reopened as pending',
+        });
       }
-    } catch {
-      setFeedbackToast(lang === 'zh' ? '提交失败，请检查中枢连接' : 'Failed to submit review');
+    } catch (err) {
+      const reason = err instanceof Error && err.message ? `（${err.message}）` : '';
+      setFeedbackToast({
+        text:
+          lang === 'zh'
+            ? `提交失败${reason}，请刷新页面或检查中枢连接`
+            : `Failed to submit review${reason}`,
+        isError: true,
+      });
     } finally {
       setSaving(false);
     }
@@ -875,7 +886,7 @@ export function PagesView({
       window.setTimeout(() => setCopiedLink(false), 1800);
     } catch {
       // Fallback: select prompt-free copy
-      setFeedbackToast(url);
+      setFeedbackToast({ text: url });
     }
   };
 
@@ -1303,7 +1314,11 @@ export function PagesView({
                       ? `已识别页内 ${nativeQuestions.length} 题 · 照建议 ${nativeApproveCount} · 要改 ${nativeChangeCount}（未选默认照建议）`
                       : `${nativeQuestions.length} questions · Approve ${nativeApproveCount} · Changes ${nativeChangeCount}`}
                   </span>
-                  {feedbackToast && <span class="proto-native-toast">{feedbackToast}</span>}
+                  {feedbackToast && (
+                    <span class={`proto-native-toast ${feedbackToast.isError ? 'is-error' : ''}`}>
+                      {feedbackToast.text}
+                    </span>
+                  )}
                 </div>
 
                 <div class="proto-native-controls">
@@ -1447,7 +1462,11 @@ export function PagesView({
                         </button>
                       )}
 
-                      {feedbackToast && <div class="proto-toast">{feedbackToast}</div>}
+                      {feedbackToast && (
+                        <div class={`proto-toast ${feedbackToast.isError ? 'is-error' : ''}`}>
+                          {feedbackToast.text}
+                        </div>
+                      )}
 
                       <div class="proto-safety-hint">
                         {lang === 'zh'
