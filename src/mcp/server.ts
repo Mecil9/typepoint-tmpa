@@ -14,8 +14,13 @@ import {
 } from '../io/sync.js';
 import { dispatchNotification } from '../notify/sink.js';
 import { selectRuntime } from '../runtime/adapter.js';
-import { HeadlessAdapter } from '../runtime/headless.js';
-import { applyTeamProposal, provisionTaskWorktreeForDispatch, verifyAndMergeTask } from '../runtime/orchestrator.js';
+import {
+  applyTeamProposal,
+  promptMemberForDispatch,
+  provisionTaskWorktreeForDispatch,
+  resolveMemberRuntimeAdapter,
+  verifyAndMergeTask,
+} from '../runtime/orchestrator.js';
 import type {
   AgentKind,
   EventKind,
@@ -629,33 +634,18 @@ export class TmpaMcpHandler {
             task: taskId,
             text: message,
           });
-          const project = repo.getProject();
-          const member = team.agents.find((a) => a.name === to);
-          const adapter = selectRuntime(
-            member && member.runtime !== 'mcp' ? member.runtime : project.runtime,
-            this.env,
-          );
+          const adapter = resolveMemberRuntimeAdapter(repo, to, this.env);
           const worktree = provisionTaskWorktreeForDispatch(repo, taskId, to, {
             adapter,
             env: this.env,
           });
           let panePrompted = false;
-          if (args.promptPane !== false && team.orchestrator) {
-            if (member?.pane && adapter) {
-              try {
-                adapter.setMaxConcurrentWorkers?.(project.maxConcurrentWorkers ?? 3);
-                const wtHint = worktree.ok ? ` Worktree: ${worktree.path} (${worktree.branch}).` : '';
-                const promptText = `Task #${taskId}: ${message}.${wtHint} (Report start/progress/deliver with task=${taskId} who=${to})`;
-                if (adapter instanceof HeadlessAdapter) {
-                  await adapter.sendPrompt(member.pane, promptText, this.env, { taskId, repo });
-                } else {
-                  await adapter.sendPrompt(member.pane, promptText, this.env);
-                }
-                panePrompted = true;
-              } catch {
-                // Keep dispatch recorded even if pane prompt fails.
-              }
-            }
+          let panePromptError: string | undefined;
+          if (args.promptPane !== false) {
+            // Keep dispatch recorded even if pane prompt fails.
+            const wake = await promptMemberForDispatch(repo, { taskId, to, message, worktree, adapter, env: this.env });
+            panePrompted = wake.prompted;
+            panePromptError = wake.error;
           }
           const gateReport = inspectWorkflowGates(repo.root, repo.getProjectState());
           const workflowGateWarnings = gateReport.readyForExecution
@@ -665,6 +655,7 @@ export class TmpaMcpHandler {
             ...res,
             worktree,
             panePrompted,
+            ...(panePromptError ? { panePromptError } : {}),
             ...(workflowGateWarnings.length > 0 ? { workflowGateWarnings } : {}),
           };
         }

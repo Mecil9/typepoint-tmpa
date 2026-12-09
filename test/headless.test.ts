@@ -44,7 +44,7 @@ afterEach(() => {
   }
 });
 
-describe('WP-3 headless CLI runtime, concurrency guardrails, and reserved orca slot', () => {
+describe('WP-3 headless CLI runtime, concurrency guardrails, and orca CLI gating', () => {
   it('spawns headless CLI, captures streamed output, estimates tokens, and syncs telemetry to HubRepository', async () => {
     const dir = makeTempDir();
     const binDir = join(dir, 'bin');
@@ -434,7 +434,7 @@ setTimeout(() => {
     }
   });
 
-  it('selects headless fallback without multiplexers, reserves orca adapter, and migrates legacy DB projects table', async () => {
+  it('selects headless fallback without multiplexers, requires the orca CLI for the orca adapter, and migrates legacy DB projects table', async () => {
     const dir = makeTempDir();
     const binDir = join(dir, 'bin');
     mkdirSync(binDir, { recursive: true });
@@ -447,12 +447,21 @@ setTimeout(() => {
     const autoAdapter = selectRuntime('mcp', envWithCliNoMux);
     assert.equal(autoAdapter?.kind, 'headless');
 
+    // orca-mcp alone cannot drive Orca: the adapter shells out to the `orca` CLI.
+    assert.equal(selectRuntime('orca', envWithCliNoMux), null);
+    // PATH here has no node, so the fake orca is a plain shell script.
+    const fakeOrca = join(binDir, 'orca');
+    writeFileSync(
+      fakeOrca,
+      `#!/bin/sh\necho '{"ok":false,"error":{"code":"selector_not_found","message":"selector_not_found"}}'\nexit 1\n`,
+      { mode: 0o755 },
+    );
     const orcaAdapter = selectRuntime('orca', envWithCliNoMux);
     assert.ok(orcaAdapter instanceof OrcaAdapter);
     assert.equal(orcaAdapter.isAvailable(envWithCliNoMux), true);
     await assert.rejects(
-      () => orcaAdapter.splitPane('', 'right', dir),
-      (err: unknown) => err instanceof RuntimeError && err.code === 'orca_adapter_reserved',
+      () => orcaAdapter.splitPane('', 'right', dir, envWithCliNoMux),
+      (err: unknown) => err instanceof RuntimeError && err.code === 'selector_not_found',
     );
 
     // Verify legacy DB CHECK(runtime IN ('herdr','tmux','mcp')) migration

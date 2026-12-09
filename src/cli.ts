@@ -24,8 +24,10 @@ import {
   applyTeamProposal,
   attachMemberPane,
   continueSession,
+  promptMemberForDispatch,
   provisionTaskWorktreeForDispatch,
   removeTeamMember,
+  resolveMemberRuntimeAdapter,
   verifyAndMergeTask,
 } from './runtime/orchestrator.js';
 import { startTmpaServer } from './server/http.js';
@@ -142,7 +144,7 @@ Usage:
   tmpa continue
   tmpa task add <title> [--priority P0..P3] [--milestone ID] [--depends 1,2]
   tmpa sync [to-docs|from-docs|both] [--docs-dir DIR] [--json]
-  tmpa dispatch <agent> <taskId> <message>
+  tmpa dispatch <agent> <taskId> <message> [--no-prompt]
   tmpa event <kind> <text> [--task N] [--who NAME] [--file PATH]
   tmpa verify list | tmpa verify <id> <pass|reject|skip> [--note TEXT]
   tmpa issue list [--open|--closed] [--json]
@@ -539,7 +541,24 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
           text: rest.join(' '),
         });
         const worktree = provisionTaskWorktreeForDispatch(repo, taskId, agent, { env });
-        process.stdout.write(JSON.stringify(worktree.ok ? { ...res, worktree } : res, null, 2) + '\n');
+        // Wake the worker's runtime pane (herdr/tmux/orca/headless), mirroring MCP tmpa_dispatch.
+        const wake = flags['no-prompt']
+          ? { prompted: false }
+          : await promptMemberForDispatch(repo, {
+              taskId,
+              to: agent,
+              message: rest.join(' '),
+              worktree,
+              adapter: resolveMemberRuntimeAdapter(repo, agent, env),
+              env,
+            });
+        const out = {
+          ...res,
+          ...(worktree.ok ? { worktree } : {}),
+          panePrompted: wake.prompted,
+          ...(wake.error ? { panePromptError: wake.error } : {}),
+        };
+        process.stdout.write(JSON.stringify(out, null, 2) + '\n');
       } finally {
         repo.close();
       }

@@ -96,7 +96,7 @@ export class DeputyWatcher {
     this.env = options.env ?? process.env;
     this.adapterResolver =
       options.adapterResolver ??
-      ((rt) => (rt === 'mcp' || rt === 'orca' ? null : selectRuntime(rt, this.env)));
+      ((rt) => (rt === 'mcp' ? null : selectRuntime(rt, this.env)));
     this.nowFn = options.nowFn ?? (() => Date.now() / 1000);
     this.triageHook = options.triageHook ?? null;
     this.blockedTriageMinutes = Math.max(1, options.blockedTriageMinutes ?? 15);

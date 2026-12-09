@@ -21,6 +21,20 @@ export class RuntimeError extends Error {
   }
 }
 
+export interface StartAgentOptions {
+  /** Initial brief; runtimes that can deliver it atomically with the launch (Orca `--prompt`) use it. */
+  initialPrompt?: string;
+}
+
+export interface StartAgentResult {
+  /** Canonical pane id when the runtime only assigns one at launch (Orca terminal handle). */
+  paneId?: string;
+  /** True when `initialPrompt` was accepted by the runtime together with the launch. */
+  promptDelivered?: boolean;
+  /** Non-fatal launch caveats the orchestrator should surface to the user. */
+  warnings?: string[];
+}
+
 export interface RuntimeAdapter {
   readonly kind: 'headless' | 'herdr' | 'tmux' | 'orca';
   isAvailable(env?: NodeJS.ProcessEnv): boolean;
@@ -39,7 +53,8 @@ export interface RuntimeAdapter {
     paneId: string,
     args: readonly string[],
     env?: NodeJS.ProcessEnv,
-  ): Promise<void>;
+    options?: StartAgentOptions,
+  ): Promise<void | StartAgentResult>;
   sendPrompt(target: string, text: string, env?: NodeJS.ProcessEnv): Promise<void>;
   getStatus(target: string, env?: NodeJS.ProcessEnv): Promise<AgentStatus>;
   renamePane(paneId: string, label: string, env?: NodeJS.ProcessEnv): Promise<void>;

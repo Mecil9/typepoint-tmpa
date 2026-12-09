@@ -68,7 +68,7 @@ npx -y github:Mecil9/typepoint-tmpa demo
 
 1. **Agent-First 零手工配置与 `tmpa doctor`**：用户无需手写 JSON/YAML。通过 `doctor` 自动识别 Node `>= 22.13`、Git HEAD 与本机已装模型 CLI；缺失 `herdr`/`tmux` 时自动降级至零依赖 `headless` 直驱，并支持 WorkBuddy、Antigravity、Claude Code、Codex 等跨宿主一键接入。
 2. **内置自动触发 `grill-me` 需求/变更闸门**：识别到新需求或范围变更意图时自动启动逐题依赖追问（带 `--skip-grill` 逃生阀），并与 `docs/PROJECT-PLAN.md`、`docs/ARCHITECTURE.md` 及 `.tmpa/hub.db` 双向增量同步（保留非托管段落与在制任务进度）。
-3. **Task DAG + `headless` 并发直驱与单模型多角色隔离**：支持 `dependsOn` 依赖解锁、并发上限控制（默认 `maxConcurrentWorkers=3`）、无多模型时的单模型多角色会话隔离，以及交互阻塞（trust/登录/缺少 API Key）严格转 `blocked` 红线（预留 `orca` / `orca-mcp` 适配位）。
+3. **Task DAG + `headless` 并发直驱与单模型多角色隔离**：支持 `dependsOn` 依赖解锁、并发上限控制（默认 `maxConcurrentWorkers=3`）、无多模型时的单模型多角色会话隔离，以及交互阻塞（trust/登录/缺少 API Key）严格转 `blocked` 红线；另支持 `--runtime orca`：通过本机 `orca` CLI 在 Orca 里为每个成员开代理标签页（`orca agent launch`）、用 Orca 邮件派单（`orca orchestration send`）并读取实时状态。
 4. **`@deputy` 零 Token 守护 & 结构化 Mailbox**：常驻 `@deputy` Watcher 自动冒泡派单、监听 `worker_done` / `escalation` / `question` 三态信号指派独立 `@rv`（严禁自审）、触发 45 分黄警 / 90 分红警静默巡检与按需分诊。
 5. **双向 Web 指挥大屏 + Worktree 安全本地合入**：浏览器大屏支持 `orchestratorInbox` 双向问答与可点选 `grill-me` 选项卡、空项目就绪引导态；开发单全走独立 `.tmpa/worktrees/t-<id>` 工作树，人类验收 `Pass` 自动 `--no-ff` 安全本地合入并清理（冲突自动 `merge --abort` 转 `blocked`，**绝不自动 `git push`**），支持 `tmpa continue` 断点续接与 [TypePoint](https://typepoint.app) 硬件通知联动。
 
@@ -78,7 +78,16 @@ npx -y github:Mecil9/typepoint-tmpa demo
 
 ### 环境要求
 - **Node.js >= 22.13.0**（使用内置 `node:sqlite`，零编译、零外部运行时依赖）
-- **Git**（用于任务级隔离 Worktree 与安全本地合入；`herdr` / `tmux` 为完全可选）
+- **Git**（用于任务级隔离 Worktree 与安全本地合入；`herdr` / `tmux` / Orca 为完全可选）
+
+### 在 Orca 中运行（`--runtime orca`）
+
+在 Orca 的终端或对话里运行 `tmpa doctor` 会识别 Orca 并推荐 `orca` 底座。`tmpa init --runtime orca` 后：
+
+- `team apply`：项目根目录若尚未加入 Orca 会自动 `orca repo add`，然后每个成员用 `orca agent launch --surface terminal` 开一个代理标签页，角色 brief 随 `--prompt` 一起下发，面板 ID 即 Orca 终端句柄（`term_…`）。
+- `dispatch` / `tmpa_dispatch`：用 `orca orchestration send` 给成员发派单邮件（对话型代理用 `orca agent send`）。
+- 状态读取 `orca terminal show|list` + `orca agent list`；改名 `orca terminal rename`；`team remove` 只关闭 tmpa 自己开的终端（`orca terminal close --terminal`）；通知写到工作区卡片（`orca worktree set --comment --unread`）。
+- 限制：Orca 按自己的「设置 → Agents」启动代理，只透传 `--model`，其余 CLI 参数（如 `permission: auto`）会以警告形式提示未生效；对话型代理无法用 CLI 关闭；终端句柄在 Orca 重启后失效（`tmpa continue` 会如实报告面板丢失）。
 
 ### 从 GitHub 安装与一键接入桌面总控
 

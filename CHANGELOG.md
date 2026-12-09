@@ -4,6 +4,27 @@
 
 ---
 
+## [Unreleased]
+
+### 新增：Orca 运行底座（`--runtime orca`）
+- **`OrcaAdapter` 正式实现**（`src/runtime/orca.ts`）：取代原先抛 `orca_adapter_reserved` 的空壳，全部通过本机 `orca` CLI 的 `--json` 信封驱动：
+  - `splitPane` 解析项目根目录对应的 Orca 工作区（未登记时 `orca repo add`），返回待启动槽位；`startAgent` 用 `orca agent launch --surface terminal` 启动代理并回传真实终端句柄，角色 brief 随 `--prompt` 一并下发；
+  - `sendPrompt` 走 `orca orchestration send`（对话型代理走 `orca agent send`）；`getStatus` / `listPanes` 合并 `orca terminal show|list` 与 `orca agent list`（`waiting`/`blocked`→`blocked`，`done`→`idle`，启动菜单 `agentWait`→`blocked`）；
+  - `renamePane` → `orca terminal rename`；`closePane` → `orca terminal close --terminal`（只关单个终端）；`notify` → `orca worktree set --comment --unread`。
+  - 做不到的明确报错：未安装的代理（`agent_not_installed`）、往已有面板里再启动代理（`unsupported`）、对未启动槽位发消息/改名（`agent_not_started`）、关闭对话型代理（`unsupported`）；无法透传的 CLI 参数以警告返回。
+- **`RuntimeAdapter.startAgent` 扩展**：可选 `initialPrompt`，可返回 `{ paneId, promptDelivered, warnings }`；编排器据此持久化真实面板 ID，brief 已随启动送达时不再重复发送。
+- **编排链路去除 Orca 跳过逻辑**：`applyTeamProposal`、`continueSession`、`@deputy`、Web 收件箱唤醒均按普通底座处理 `orca` 成员。
+- **`tmpa doctor` 识别 Orca**：新增 `multiplexers.orca` 与 `hosts.orca`（是否运行在 Orca 会话内），在 Orca 会话内且 CLI 可用时推荐 `orca` 底座。
+- **CLI `tmpa dispatch` 唤醒成员面板**：与 MCP `tmpa_dispatch` 共用 `promptMemberForDispatch`，输出 `panePrompted` / `panePromptError`，可用 `--no-prompt` 关闭。
+
+### 修复
+- `continueSession` 按适配器实例匹配实时面板，而 `selectRuntime()` 每次返回新实例，导致未注入适配器时 herdr / tmux / orca 成员一律被判为「面板丢失」；现按底座类型缓存适配器。
+
+### 验证
+- 新增 `test/orca.test.ts`（有状态的假 `orca` CLI，5 个用例），全量 19 suites / 70 tests 通过；并在本机 Orca 1.4.300 上完成 `init --runtime orca → team apply → dispatch` 真机冒烟。
+
+---
+
 ## [0.1.5] - 2026-12-03
 
 ### 新增与改进（Bug 闭环 → 自动沉淀知识库）

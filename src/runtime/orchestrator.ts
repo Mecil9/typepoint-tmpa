@@ -5,7 +5,7 @@ import { openTaskOf } from '../core/tasks.js';
 import type { HubRepository } from '../db/repository.js';
 import { PLAN_DOC_FILENAME, syncPlanToRepoDocs } from '../io/sync.js';
 import type { AgentStatus, Event, PaneSnapshot, RuntimeKind, TeamState, VerifyItem } from '../types.js';
-import { selectRuntime, type RuntimeAdapter } from './adapter.js';
+import { selectRuntime, type RuntimeAdapter, type StartAgentResult } from './adapter.js';
 import { agentLaunchArgs, buildRoleIsolationPrompt, detectInstalledAgents } from './agents.js';
 import { HeadlessAdapter } from './headless.js';
 import {
@@ -61,6 +61,52 @@ export function provisionTaskWorktreeForDispatch(
     }
   }
   return res;
+}
+
+/** Runtime adapter that owns a member's pane (member runtime, or the project runtime for `mcp` members). */
+export function resolveMemberRuntimeAdapter(
+  repo: HubRepository,
+  memberName: string,
+  env: NodeJS.ProcessEnv = process.env,
+): RuntimeAdapter | null {
+  const project = repo.getProject();
+  const member = repo.getTeam().agents.find((a) => a.name === memberName);
+  return selectRuntime(member && member.runtime !== 'mcp' ? member.runtime : project.runtime, env);
+}
+
+/**
+ * Deliver a recorded dispatch to the worker's runtime pane (shared by CLI `tmpa dispatch` and MCP
+ * `tmpa_dispatch`). The DB event stays authoritative: a failed wake is reported, never thrown.
+ */
+export async function promptMemberForDispatch(
+  repo: HubRepository,
+  input: {
+    taskId: number;
+    to: string;
+    message: string;
+    worktree?: WorktreeCreateResult | null;
+    adapter: RuntimeAdapter | null;
+    env?: NodeJS.ProcessEnv;
+  },
+): Promise<{ prompted: boolean; error?: string }> {
+  const env = input.env ?? process.env;
+  const team = repo.getTeam();
+  if (!team.orchestrator) return { prompted: false };
+  const member = team.agents.find((a) => a.name === input.to);
+  if (!member?.pane || !input.adapter) return { prompted: false };
+  try {
+    input.adapter.setMaxConcurrentWorkers?.(repo.getProject().maxConcurrentWorkers ?? 3);
+    const wtHint = input.worktree?.ok ? ` Worktree: ${input.worktree.path} (${input.worktree.branch}).` : '';
+    const promptText = `Task #${input.taskId}: ${input.message}.${wtHint} (Report start/progress/deliver with task=${input.taskId} who=${input.to})`;
+    if (input.adapter instanceof HeadlessAdapter) {
+      await input.adapter.sendPrompt(member.pane, promptText, env, { taskId: input.taskId, repo });
+    } else {
+      await input.adapter.sendPrompt(member.pane, promptText, env);
+    }
+    return { prompted: true };
+  } catch (error) {
+    return { prompted: false, error: (error as Error).message };
+  }
 }
 
 function syncPlanDocsIfPresent(repo: HubRepository): void {
@@ -192,16 +238,6 @@ export async function applyTeamProposal(
   const parentPane = nextTeam.orchestrator.pane ?? defaultAdapter?.currentPane(env) ?? '';
 
   for (const member of nextTeam.agents) {
-    if (member.runtime === 'orca') {
-      warnings.push(`Orca (orca-mcp) runtime adapter slot is reserved for P0.5/P1; keeping ${member.name} in MCP/manual mode.`);
-      actions.push({
-        member: member.name,
-        action: 'skip_mcp',
-        detail: `${member.kind} (${member.role}) reserved for orca-mcp; runs via MCP / manual session`,
-      });
-      continue;
-    }
-
     const memberAdapter =
       member.runtime === 'mcp'
         ? null
@@ -274,7 +310,7 @@ export async function applyTeamProposal(
     });
 
     if (!options.dryRun) {
-      const paneId = await memberAdapter.splitPane(parentPane, 'right', cwd, env);
+      let paneId = await memberAdapter.splitPane(parentPane, 'right', cwd, env);
       member.pane = paneId;
       member.createdBy = 'tmpa';
       member.cwd = cwd;
@@ -288,10 +324,27 @@ export async function applyTeamProposal(
             permission: member.permission,
           });
         }
-        await memberAdapter.startAgent(member.name, member.kind, paneId, args, env);
+        const launched = ((await memberAdapter.startAgent(member.name, member.kind, paneId, args, env, {
+          initialPrompt: memberAdapter instanceof HeadlessAdapter ? undefined : brief,
+        })) as StartAgentResult | undefined) ?? {};
+        if (launched.paneId && launched.paneId !== paneId) {
+          // Runtimes such as Orca only assign the real pane id at launch time.
+          paneId = launched.paneId;
+          member.pane = paneId;
+        }
+        for (const w of launched.warnings ?? []) {
+          warnings.push(`${member.name}: ${w}`);
+        }
         await memberAdapter.renamePane(paneId, `${member.name} · ${member.kind}`, env);
         const st = await memberAdapter.getStatus(paneId, env);
-        if (st === 'blocked') {
+        if (launched.promptDelivered) {
+          delete member.setup;
+          if (st === 'blocked') {
+            warnings.push(
+              `Pane ${paneId} (${member.name}) is waiting on a person (trust/permission prompt); the brief is queued in ${memberAdapter.kind} and arrives once it is answered.`,
+            );
+          }
+        } else if (st === 'blocked') {
           member.setup = 'brief';
           warnings.push(`Pane ${paneId} (${member.name}) is blocked (missing CLI binary or trust prompt).`);
         } else if (memberAdapter instanceof HeadlessAdapter) {
@@ -395,10 +448,16 @@ export async function continueSession(
     return { runtime: defaultAdapter?.kind ?? 'mcp', members: [], warnings: ['No team configured yet.'] };
   }
 
+  // Memoize per runtime kind: selectRuntime() returns a fresh adapter instance per call, and the
+  // live-pane map below is keyed by adapter instance.
+  const adapterByRuntime = new Map<RuntimeKind, RuntimeAdapter | null>();
   const resolveMemberAdapter = (rt: RuntimeKind): RuntimeAdapter | null => {
-    if (rt === 'mcp' || rt === 'orca') return null;
+    if (rt === 'mcp') return null;
     if (options.adapter !== undefined) return options.adapter;
-    return selectRuntime(rt, env) ?? defaultAdapter;
+    if (!adapterByRuntime.has(rt)) {
+      adapterByRuntime.set(rt, selectRuntime(rt, env) ?? defaultAdapter);
+    }
+    return adapterByRuntime.get(rt) ?? null;
   };
 
   const paneStatusByAdapter = new Map<RuntimeAdapter, Map<string, AgentStatus>>();
@@ -505,7 +564,7 @@ export async function continueSession(
         interrupted = `Pane ${member.pane} not found in ${memberAdapter.kind}`;
         warnings.push(`${member.name}: ${interrupted}`);
       }
-    } else if (member.runtime === 'mcp' || member.runtime === 'orca') {
+    } else if (member.runtime === 'mcp') {
       status = openTask ? 'working' : 'idle';
     }
 

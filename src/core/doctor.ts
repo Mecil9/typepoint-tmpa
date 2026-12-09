@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { detectInstalledAgents, executableExists } from '../runtime/agents.js';
+import { OrcaAdapter } from '../runtime/orca.js';
 import type { AgentKind, Language } from '../types.js';
 
 export const MIN_NODE_MAJOR = 22;
@@ -28,12 +29,15 @@ export interface DoctorReport {
   multiplexers: {
     herdr: boolean;
     tmux: boolean;
+    orca: boolean;
   };
   hosts: {
     workbuddy: boolean;
+    /** tmpa itself runs inside an Orca terminal or chat (ORCA_TERMINAL_HANDLE / ORCA_AGENT_SESSION_ID). */
+    orca: boolean;
   };
   recommendations: {
-    recommendedRuntime: 'headless' | 'herdr' | 'tmux' | 'mcp';
+    recommendedRuntime: 'headless' | 'herdr' | 'tmux' | 'orca' | 'mcp';
     singleModelFallback: boolean;
     maxConcurrentWorkers: number;
   };
@@ -125,14 +129,24 @@ export function runDoctor(options: {
   const installedCount = agents.filter((a) => a.found).length;
   const herdr = executableExists('herdr', env);
   const tmux = executableExists('tmux', env);
+  const orcaAdapter = new OrcaAdapter();
+  const orca = orcaAdapter.isAvailable(env);
+  const inOrca = orcaAdapter.inSession(env);
+  const inHerdr = env.HERDR_ENV === '1';
   const homeDir = env.HOME || homedir();
   const workbuddy = executableExists('workbuddy', env) || existsSync(join(homeDir, '.workbuddy'));
 
-  const recommendedRuntime: DoctorReport['recommendations']['recommendedRuntime'] = herdr
-    ? 'herdr'
-    : installedCount > 0
-    ? 'headless'
-    : 'mcp';
+  // An active multiplexer session wins (herdr, then Orca), then an installed herdr, then headless CLIs.
+  const recommendedRuntime: DoctorReport['recommendations']['recommendedRuntime'] =
+    inHerdr && herdr
+      ? 'herdr'
+      : inOrca && orca
+        ? 'orca'
+        : herdr
+          ? 'herdr'
+          : installedCount > 0
+            ? 'headless'
+            : 'mcp';
   const singleModelFallback = installedCount === 1;
   const maxConcurrentWorkers = 3;
 
@@ -157,8 +171,13 @@ export function runDoctor(options: {
     const onlyCli = agents.find((a) => a.found)?.kind ?? 'cli';
     warnings.push(`Only one model CLI (${onlyCli}) detected; single-model multi-role isolation will be enabled.`);
   }
-  if (!herdr && !tmux) {
+  if (!herdr && !tmux && !orca) {
     nextActions.push('No terminal multiplexer installed; defaulting cleanly to zero-dependency headless/mcp execution.');
+  }
+  if (inOrca && !orca) {
+    warnings.push('Running inside Orca but the `orca` CLI was not found on PATH (or ORCA_CLI_COMMAND); the orca runtime is unavailable.');
+  } else if (recommendedRuntime === 'orca') {
+    nextActions.push('Running inside Orca: use `tmpa init --runtime orca` so workers open as Orca agent tabs (`orca agent launch`).');
   }
 
   return {
@@ -178,8 +197,8 @@ export function runDoctor(options: {
       initializedEmptyCommit,
     },
     agents,
-    multiplexers: { herdr, tmux },
-    hosts: { workbuddy },
+    multiplexers: { herdr, tmux, orca },
+    hosts: { workbuddy, orca: inOrca },
     recommendations: {
       recommendedRuntime,
       singleModelFallback,
@@ -198,7 +217,7 @@ export function formatDoctorReport(report: DoctorReport, lang: Language = 'en'):
       `- Node.js: ${report.node.version} (${report.node.supported ? '符合' : `需要 ${report.node.required}`})`,
       `- Git: ${report.git.worktreeReady ? `已就绪 (分支 ${report.git.branch})` : report.git.available ? '未建仓或无初始提交（需确认建基线）' : '未检测到 git'}`,
       `- 模型 CLI: ${installed.length > 0 ? installed.join(', ') : '未检测到独立 CLI（将使用宿主 mcp 模式）'}`,
-      `- 终端复用器: herdr=${report.multiplexers.herdr ? '是' : '否'}, tmux=${report.multiplexers.tmux ? '是' : '否'}`,
+      `- 终端复用器: herdr=${report.multiplexers.herdr ? '是' : '否'}, tmux=${report.multiplexers.tmux ? '是' : '否'}, orca=${report.multiplexers.orca ? (report.hosts.orca ? '是（当前在 Orca 会话内）' : '是') : '否'}`,
       `- 推荐底座: ${report.recommendations.recommendedRuntime} (并发上限=${report.recommendations.maxConcurrentWorkers}${report.recommendations.singleModelFallback ? ', 单模型多角色隔离' : ''})`,
     ];
     if (report.nextActions.length > 0) {
@@ -212,7 +231,7 @@ export function formatDoctorReport(report: DoctorReport, lang: Language = 'en'):
     `- Node.js: ${report.node.version} (${report.node.supported ? 'supported' : `requires ${report.node.required}`})`,
     `- Git: ${report.git.worktreeReady ? `ready (${report.git.branch})` : report.git.available ? 'missing repo or initial commit' : 'git unavailable'}`,
     `- Model CLIs: ${installed.length > 0 ? installed.join(', ') : 'none detected (host mcp mode available)'}`,
-    `- Multiplexers: herdr=${report.multiplexers.herdr}, tmux=${report.multiplexers.tmux}`,
+    `- Multiplexers: herdr=${report.multiplexers.herdr}, tmux=${report.multiplexers.tmux}, orca=${report.multiplexers.orca}${report.hosts.orca ? ' (inside Orca session)' : ''}`,
     `- Recommended runtime: ${report.recommendations.recommendedRuntime} (maxConcurrentWorkers=${report.recommendations.maxConcurrentWorkers}${report.recommendations.singleModelFallback ? ', single-model multi-role fallback' : ''})`,
   ];
   if (report.nextActions.length > 0) {

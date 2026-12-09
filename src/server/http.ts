@@ -747,7 +747,7 @@ export async function startTmpaServer(
                 ? selectRuntime(orch.runtime === 'mcp' ? project.runtime : orch.runtime, env)
                 : null
               : options.adapter;
-          if (orch?.pane && adapter && adapter.kind !== 'orca') {
+          if (orch?.pane && adapter) {
             try {
               await adapter.sendPrompt(
                 orch.pane,
