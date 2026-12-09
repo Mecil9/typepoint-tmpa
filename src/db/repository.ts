@@ -1,7 +1,13 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { readProjectConfig, writeProjectConfig, type ProjectConfig } from '../core/config.js';
+import {
+  ensureDefaultAutoDispatchDisabled,
+  readProjectConfig,
+  resolveAutoDispatch,
+  writeProjectConfig,
+  type ProjectConfig,
+} from '../core/config.js';
 import { normalizeEvent } from '../core/events.js';
 import { t, type MessageKey } from '../core/i18n.js';
 import { dbPath, ensureGitignoreEntry, stateDir } from '../core/paths.js';
@@ -72,6 +78,7 @@ export interface InitProjectOptions {
   runtime?: RuntimeKind;
   maxConcurrentWorkers?: number;
   goal?: string;
+  autoDispatch?: boolean;
   notifications?: NotificationSinkConfig;
   gitignore?: boolean;
 }
@@ -195,6 +202,9 @@ export class HubRepository {
         if (options.goal !== undefined) {
           this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('plan_goal', ?)`).run(options.goal);
         }
+        if (typeof options.autoDispatch === 'boolean') {
+          writeProjectConfig(this.root, { autoDispatch: options.autoDispatch });
+        }
         return this.readProjectRow()!;
       }
 
@@ -234,6 +244,9 @@ export class HubRepository {
         .run(effectiveInitGoal);
       if (effectiveInitGoal && options.goal === undefined && configGoal) {
         this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('config_goal_synced', ?)`).run(configGoal);
+      }
+      if (typeof options.autoDispatch === 'boolean') {
+        writeProjectConfig(this.root, { autoDispatch: options.autoDispatch });
       }
       return project;
     });
@@ -303,6 +316,23 @@ export class HubRepository {
 
   getProjectConfig(): ProjectConfig {
     return readProjectConfig(this.root);
+  }
+
+  /**
+   * Resolve live `autoDispatch` setting from project config + project/team origin.
+   * Re-reads `.tmpa/config.json` dynamically so config changes take effect without restart.
+   */
+  isAutoDispatchEnabled(): boolean {
+    const config = this.getProjectConfig();
+    let project: Project | null = null;
+    let team: TeamState | null = null;
+    try {
+      project = this.readProjectRow();
+      team = this.getTeam();
+    } catch {
+      // Fail safe if DB is not yet initialized.
+    }
+    return resolveAutoDispatch({ config, project, team });
   }
 
   /**
@@ -2249,6 +2279,11 @@ export class HubRepository {
         this.db
           .prepare(`UPDATE projects SET import_sources_json = ?, updated_at = ? WHERE id = 'default'`)
           .run(JSON.stringify([...sources]), new Date().toISOString());
+        try {
+          ensureDefaultAutoDispatchDisabled(this.root);
+        } catch {
+          // Ignore config write failures on read-only filesystems; importSources still enforces false.
+        }
       }
 
       return summary;

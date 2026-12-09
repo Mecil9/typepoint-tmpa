@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { ensureDefaultAutoDispatchDisabled } from '../core/config.js';
 import { taskWorktreeDir } from '../core/paths.js';
 import { openTaskOf } from '../core/tasks.js';
 import type { HubRepository } from '../db/repository.js';
@@ -88,7 +89,10 @@ export async function promptMemberForDispatch(
     adapter: RuntimeAdapter | null;
     env?: NodeJS.ProcessEnv;
   },
-): Promise<{ prompted: boolean; error?: string }> {
+): Promise<{ prompted: boolean; error?: string; skippedReason?: string }> {
+  if (!repo.isAutoDispatchEnabled()) {
+    return { prompted: false, skippedReason: 'auto_dispatch_disabled' };
+  }
   const env = input.env ?? process.env;
   const team = repo.getTeam();
   if (!team.orchestrator) return { prompted: false };
@@ -292,6 +296,8 @@ export async function applyTeamProposal(
           } else if (memberAdapter instanceof HeadlessAdapter) {
             memberAdapter.configureBrief(member.pane, brief);
             delete member.setup;
+          } else if (!repo.isAutoDispatchEnabled()) {
+            warnings.push(`Skipped briefing ${member.name} on ${member.pane}: autoDispatch is disabled.`);
           } else {
             await memberAdapter.sendPrompt(member.pane, brief, env);
             delete member.setup;
@@ -350,6 +356,8 @@ export async function applyTeamProposal(
         } else if (memberAdapter instanceof HeadlessAdapter) {
           memberAdapter.configureBrief(paneId, brief);
           delete member.setup;
+        } else if (!repo.isAutoDispatchEnabled()) {
+          member.setup = 'brief';
         } else {
           await memberAdapter.sendPrompt(paneId, brief, env);
         }
@@ -388,7 +396,13 @@ export function attachMemberPane(repo: HubRepository, memberName: string, paneId
   target.pane = paneId;
   target.createdBy = 'user';
   target.setup = 'brief';
-  return repo.upsertTeam(team);
+  const saved = repo.upsertTeam(team);
+  try {
+    ensureDefaultAutoDispatchDisabled(repo.root);
+  } catch {
+    // Ignore config write failures on read-only filesystems; createdBy='user' still enforces false.
+  }
+  return saved;
 }
 
 export async function removeTeamMember(
@@ -547,7 +561,7 @@ export async function continueSession(
       const liveStatus = livePanes.get(member.pane);
       if (liveStatus) {
         status = liveStatus;
-        if (member.setup === 'brief' && liveStatus !== 'blocked') {
+        if (member.setup === 'brief' && liveStatus !== 'blocked' && repo.isAutoDispatchEnabled()) {
           const baseBrief = buildRoleIsolationPrompt(member, team.orchestrator.name, { lang: project.lang });
           const fullBrief = wtSummaryNote ? `${baseBrief}\n${wtSummaryNote}` : baseBrief;
           try {

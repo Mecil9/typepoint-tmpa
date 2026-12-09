@@ -342,7 +342,7 @@ export async function startTmpaServer(
   let deputy: DeputyWatcher | null = null;
   const deputyIntervalMs = options.deputyIntervalMs ?? 5000;
   const wakeDeputyIfEnabled = () => {
-    if (deputy && deputyIntervalMs > 0) {
+    if (deputy && deputyIntervalMs > 0 && repo.isAutoDispatchEnabled()) {
       deputy.wake();
     }
   };
@@ -485,15 +485,27 @@ export async function startTmpaServer(
     }
 
     if (req.method === 'GET' && path === '/api/config') {
-      sendJson(res, 200, { config: repo.getProjectConfig(), goal: repo.getPlan().goal });
+      sendJson(res, 200, {
+        config: repo.getProjectConfig(),
+        autoDispatch: repo.isAutoDispatchEnabled(),
+        goal: repo.getPlan().goal,
+      });
       return;
     }
 
     if (req.method === 'POST' && path === '/api/config') {
       const body = (await readJsonBody(req)) as Record<string, unknown>;
+      if (body.autoDispatch !== undefined && typeof body.autoDispatch !== 'boolean') {
+        throw new HttpError(400, 'invalid_auto_dispatch');
+      }
       const config = repo.updateProjectConfig(body);
       broadcast('state', buildFullPayload());
-      sendJson(res, 200, { ok: true, config, plan: repo.getPlan() });
+      sendJson(res, 200, {
+        ok: true,
+        config,
+        autoDispatch: repo.isAutoDispatchEnabled(),
+        plan: repo.getPlan(),
+      });
       return;
     }
 
@@ -563,8 +575,9 @@ export async function startTmpaServer(
     if (req.method === 'POST' && path === '/api/event') {
       const body = (await readJsonBody(req)) as Record<string, unknown>;
       const result = repo.recordEvent(body);
+      const autoDispatchEnabled = repo.isAutoDispatchEnabled();
       let worktree = undefined;
-      if (!demoMode && body.kind === 'dispatch') {
+      if (!demoMode && autoDispatchEnabled && body.kind === 'dispatch') {
         const ev = result.events[0];
         if (ev?.task != null && ev?.to) {
           const team = repo.getTeam();
@@ -596,7 +609,7 @@ export async function startTmpaServer(
             ts: result.verifyItem.createdAt,
           },
           project.notifications,
-          { adapter, env },
+          { adapter: autoDispatchEnabled ? adapter : null, env },
         );
       }
       wakeDeputyIfEnabled();
@@ -773,14 +786,16 @@ export async function startTmpaServer(
                 : null
               : options.adapter;
           if (orch?.pane && adapter) {
-            try {
-              await adapter.sendPrompt(
-                orch.pane,
-                `Inbox #${inboxItem.id} from user (${source}): ${text} (Reply via tmpa_inbox_reply id=${inboxItem.id})`,
-                env,
-              );
-            } catch {
-              // Keep queued in orchestratorInbox even if pane wake fails.
+            if (repo.isAutoDispatchEnabled()) {
+              try {
+                await adapter.sendPrompt(
+                  orch.pane,
+                  `Inbox #${inboxItem.id} from user (${source}): ${text} (Reply via tmpa_inbox_reply id=${inboxItem.id})`,
+                  env,
+                );
+              } catch {
+                // Keep queued in orchestratorInbox even if pane wake fails.
+              }
             }
           } else if (autoReply) {
             const launched = launchHeadlessInboxResponder({
@@ -1095,7 +1110,7 @@ export async function startTmpaServer(
             const fresh = repo.readEvents(wakeState.after, 200);
             const ticked = tickWake(wakeState, { events: fresh.items, status: orchStatus });
             wakeState = ticked.state;
-            if (ticked.send) {
+            if (ticked.send && repo.isAutoDispatchEnabled()) {
               const notifyTarget = adapter ?? adaptersToPoll.values().next().value;
               if (notifyTarget) {
                 await notifyTarget.notify('TYPEPOINT-TMPA', ticked.send, env);

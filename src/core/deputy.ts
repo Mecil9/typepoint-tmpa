@@ -155,6 +155,7 @@ export class DeputyWatcher {
     prompt: string,
     taskId: number,
   ): Promise<void> {
+    if (!this.repo.isAutoDispatchEnabled()) return;
     if (!member.pane) return;
     const adapter = this.adapterResolver(member.runtime);
     if (!adapter) return;
@@ -301,8 +302,9 @@ export class DeputyWatcher {
       let panes = this.repo.listPaneSnapshots();
       let snapByName = new Map(panes.map((s) => [s.name, s]));
       let activeSlots = this.countActiveSlots(taskState.tasks);
+      const autoDispatchEnabled = this.repo.isAutoDispatchEnabled();
 
-      if (team.orchestrator !== null) {
+      if (autoDispatchEnabled && team.orchestrator !== null) {
         const deliveredTasks = taskState.tasks.filter((t) => t.step === 'delivered');
         for (const dTask of deliveredTasks) {
           if (activeSlots >= maxConcurrentWorkers) break;

@@ -106,6 +106,20 @@ function parsePortFlag(raw: string | boolean | undefined): number | undefined {
   return undefined;
 }
 
+function parseBooleanFlag(
+  raw: string | boolean | undefined,
+  negated?: string | boolean | undefined,
+): boolean | undefined {
+  if (negated === true || negated === 'true' || negated === '1') return false;
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'string') {
+    const v = raw.trim().toLowerCase();
+    if (v === 'true' || v === '1' || v === 'yes' || v === 'on') return true;
+    if (v === 'false' || v === '0' || v === 'no' || v === 'off') return false;
+  }
+  return undefined;
+}
+
 async function isServerHealthy(port: number, expectedRoot?: string): Promise<boolean> {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(1500) });
@@ -125,7 +139,7 @@ function printHelp(): void {
   process.stdout.write(`TypePoint Multi-Agents (tmpa)
 
 Usage:
-  tmpa init [--name NAME] [--lang en|zh] [--verify human|none] [--runtime headless|mcp|herdr|tmux|orca] [--max-workers N] [--goal TEXT]
+  tmpa init [--name NAME] [--lang en|zh] [--verify human|none] [--runtime headless|mcp|herdr|tmux|orca] [--max-workers N] [--goal TEXT] [--auto-dispatch|--no-auto-dispatch]
   tmpa up [--port AUTO|PORT] [--strict-port]     Start or reuse background mission-control server (default: random 5-digit port)
   tmpa serve [--port AUTO|PORT] [--strict-port]  Run mission-control server in foreground (default: random 5-digit port)
   tmpa down                        Stop verified background server
@@ -139,7 +153,7 @@ Usage:
   tmpa plan set <plan.json>
   tmpa plan goal <text>
   tmpa plan compile [--dry-run] [--no-design] [--no-test] [--milestone ID] [--owners f1=fe,f2=be] [--json]
-  tmpa config [show|apply|set --goal TEXT]
+  tmpa config [show|apply|set --goal TEXT --auto-dispatch true|false]
   tmpa team apply <team.json> [--yes]
   tmpa team attach <member> <paneId>
   tmpa team remove <member> [--yes]
@@ -174,6 +188,7 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
     case 'init': {
       const maxWorkersRaw = flags['max-workers'] ?? flags.maxConcurrentWorkers;
       const maxConcurrentWorkers = typeof maxWorkersRaw === 'string' ? Number(maxWorkersRaw) : undefined;
+      const autoDispatch = parseBooleanFlag(flags['auto-dispatch'] ?? flags.autoDispatch, flags['no-auto-dispatch']);
       const repo = HubRepository.init(cwd, {
         name: typeof flags.name === 'string' ? flags.name : undefined,
         lang: flags.lang ? normalizeLanguage(flags.lang) : 'en',
@@ -181,6 +196,7 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
         runtime: (flags.runtime as RuntimeKind) ?? 'mcp',
         maxConcurrentWorkers: Number.isFinite(maxConcurrentWorkers) ? maxConcurrentWorkers : undefined,
         goal: typeof flags.goal === 'string' ? flags.goal : undefined,
+        autoDispatch,
       });
       const project = repo.getProject();
       repo.close();
@@ -456,12 +472,21 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
       try {
         if (sub === 'show') {
           const config = repo.getProjectConfig();
-          process.stdout.write(JSON.stringify({ config, goal: repo.getPlan().goal }, null, 2) + '\n');
+          process.stdout.write(
+            JSON.stringify({ config, autoDispatch: repo.isAutoDispatchEnabled(), goal: repo.getPlan().goal }, null, 2) +
+              '\n',
+          );
           return 0;
         }
         if (sub === 'apply') {
           const config = repo.syncProjectConfig();
-          process.stdout.write(JSON.stringify({ ok: true, config, goal: repo.getPlan().goal }, null, 2) + '\n');
+          process.stdout.write(
+            JSON.stringify(
+              { ok: true, config, autoDispatch: repo.isAutoDispatchEnabled(), goal: repo.getPlan().goal },
+              null,
+              2,
+            ) + '\n',
+          );
           return 0;
         }
         if (sub === 'set') {
@@ -469,15 +494,28 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
           if (typeof flags.goal === 'string') {
             patch.goal = flags.goal;
           }
+          const autoDispatch = parseBooleanFlag(
+            flags['auto-dispatch'] ?? flags.autoDispatch,
+            flags['no-auto-dispatch'],
+          );
+          if (autoDispatch !== undefined) {
+            patch.autoDispatch = autoDispatch;
+          }
           if (Object.keys(patch).length === 0) {
-            process.stderr.write('Usage: tmpa config set --goal <text>\n');
+            process.stderr.write('Usage: tmpa config set [--goal <text>] [--auto-dispatch true|false]\n');
             return 1;
           }
           const config = repo.updateProjectConfig(patch);
-          process.stdout.write(JSON.stringify({ ok: true, config, goal: repo.getPlan().goal }, null, 2) + '\n');
+          process.stdout.write(
+            JSON.stringify(
+              { ok: true, config, autoDispatch: repo.isAutoDispatchEnabled(), goal: repo.getPlan().goal },
+              null,
+              2,
+            ) + '\n',
+          );
           return 0;
         }
-        process.stderr.write('Usage: tmpa config [show | apply | set --goal <text>]\n');
+        process.stderr.write('Usage: tmpa config [show | apply | set --goal <text> --auto-dispatch true|false]\n');
         return 1;
       } finally {
         repo.close();
