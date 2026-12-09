@@ -75,7 +75,10 @@ export function inspectWorkflowGates(root: string, state: ProjectState): Workflo
     const hasLinkedTask =
       item.taskId !== null ||
       state.tasks.tasks.some(
-        (t) => t.planItemId === item.id || t.externalId === `plan:${item.id}:dev`,
+        (t) =>
+          t.planItemId === item.id ||
+          (item.externalId !== null && t.planItemId === item.externalId) ||
+          t.externalId === `plan:${item.id}:dev`,
       );
     if (!hasLinkedTask) {
       uncompiledPlanItemIds.push(item.id);

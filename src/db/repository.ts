@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { readProjectConfig, writeProjectConfig, type ProjectConfig } from '../core/config.js';
 import { normalizeEvent } from '../core/events.js';
 import { t, type MessageKey } from '../core/i18n.js';
 import { dbPath, ensureGitignoreEntry, stateDir } from '../core/paths.js';
@@ -119,7 +120,9 @@ export class HubRepository {
     mkdirSync(dirname(file), { recursive: true });
     const db = new DatabaseSync(file);
     applySchema(db);
-    return new HubRepository(absRoot, file, db);
+    const repo = new HubRepository(absRoot, file, db);
+    repo.syncProjectConfig();
+    return repo;
   }
 
   static init(root: string, options: InitProjectOptions = {}): HubRepository {
@@ -224,9 +227,14 @@ export class HubRepository {
           project.createdAt,
           project.updatedAt,
         );
+      const configGoal = readProjectConfig(this.root).goal?.trim();
+      const effectiveInitGoal = options.goal !== undefined ? options.goal : configGoal ?? '';
       this.db
         .prepare(`INSERT OR IGNORE INTO meta (key, value) VALUES ('plan_goal', ?)`)
-        .run(options.goal ?? '');
+        .run(effectiveInitGoal);
+      if (effectiveInitGoal && options.goal === undefined && configGoal) {
+        this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('config_goal_synced', ?)`).run(configGoal);
+      }
       return project;
     });
   }
@@ -293,10 +301,81 @@ export class HubRepository {
     });
   }
 
+  getProjectConfig(): ProjectConfig {
+    return readProjectConfig(this.root);
+  }
+
+  /**
+   * Sync declarative `.tmpa/config.json` (or `tmpa.config.json`) fields such as `goal`
+   * into hub.db without overwriting unrelated user state. Safe on read-only DBs.
+   */
+  syncProjectConfig(): ProjectConfig {
+    const cfg = readProjectConfig(this.root);
+    const configGoal = typeof cfg.goal === 'string' ? cfg.goal.trim() : '';
+    if (!configGoal) return cfg;
+
+    try {
+      const currentRow = this.db.prepare(`SELECT value FROM meta WHERE key = 'plan_goal'`).get() as
+        | { value: string }
+        | undefined;
+      const syncedRow = this.db.prepare(`SELECT value FROM meta WHERE key = 'config_goal_synced'`).get() as
+        | { value: string }
+        | undefined;
+      const currentGoal = currentRow?.value?.trim() ?? '';
+      const lastSynced = syncedRow?.value?.trim() ?? '';
+      if (!currentGoal || configGoal !== lastSynced) {
+        this.transaction(() => {
+          this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('plan_goal', ?)`).run(configGoal);
+          this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('config_goal_synced', ?)`).run(configGoal);
+        });
+      }
+    } catch {
+      // Safe fallback if DB is read-only or not yet initialized
+    }
+    return cfg;
+  }
+
+  /**
+   * Persist project configuration patch to `.tmpa/config.json` and sync `goal` into hub.db.
+   */
+  updateProjectConfig(patch: Partial<ProjectConfig>): ProjectConfig {
+    const next = writeProjectConfig(this.root, patch);
+    if (typeof patch.goal === 'string') {
+      const trimmed = patch.goal.trim();
+      this.transaction(() => {
+        this.getProject();
+        this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('plan_goal', ?)`).run(trimmed);
+        this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('config_goal_synced', ?)`).run(trimmed);
+      });
+    }
+    return next;
+  }
+
+  /**
+   * Update project plan goal in hub.db (without wiping milestones or plan items)
+   * and persist to `.tmpa/config.json`.
+   */
+  setPlanGoal(goal: string, options: { writeConfig?: boolean } = {}): Plan {
+    const trimmed = goal.trim();
+    this.transaction(() => {
+      this.getProject();
+      this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('plan_goal', ?)`).run(trimmed);
+      if (options.writeConfig !== false) {
+        this.db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('config_goal_synced', ?)`).run(trimmed);
+      }
+    });
+    if (options.writeConfig !== false) {
+      writeProjectConfig(this.root, { goal: trimmed });
+    }
+    return this.getPlan();
+  }
+
   getPlan(): Plan {
     const goalRow = this.db.prepare(`SELECT value FROM meta WHERE key = 'plan_goal'`).get() as
       | { value: string }
       | undefined;
+    const dbGoal = goalRow?.value?.trim() ?? '';
+    const resolvedGoal = dbGoal || (typeof readProjectConfig(this.root).goal === 'string' ? readProjectConfig(this.root).goal!.trim() : '');
     const msRows = this.db
       .prepare(`SELECT id, title, due, sort_order FROM milestones ORDER BY sort_order ASC, id ASC`)
       .all() as Array<Record<string, unknown>>;
@@ -307,7 +386,7 @@ export class HubRepository {
       .all() as Array<Record<string, unknown>>;
 
     return {
-      goal: goalRow?.value ?? '',
+      goal: resolvedGoal,
       milestones: msRows.map((r) => ({
         id: String(r.id),
         title: String(r.title),

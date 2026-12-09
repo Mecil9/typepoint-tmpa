@@ -1,4 +1,15 @@
-import type { PaneHealthRow, PlanItem, Step, Task } from '../../src/types.js';
+import type { PaneHealthRow, Step, Task } from '../../src/types.js';
+export {
+  derivePlanItemDisplayStatus,
+  indexPlanItemTasks,
+  linkedTasksForPlanItem,
+  matchesFeatureStepFilter,
+  matchesPlanStepFilter,
+  shouldShowUncompiledHint,
+  type DerivedFeatureStatus,
+  type IndexedPlanItemTasks,
+  type PlanStepFilter,
+} from '../../src/core/planView.js';
 
 export function extractTaskOwnerTag(title: string, members: readonly PaneHealthRow[]): string | null {
   if (!title || members.length === 0) return null;
@@ -6,7 +17,7 @@ export function extractTaskOwnerTag(title: string, members: readonly PaneHealthR
   for (const m of members) {
     byLower.set(m.name.toLowerCase(), m.name);
   }
-  const re = /\[([a-zA-Z0-9_-]+)\]|@([a-zA-Z0-9_-]+)/g;
+  const re = /\[([a-zA-Z0-9_\u4e00-\u9fa5-]+)\]|@([a-zA-Z0-9_\u4e00-\u9fa5-]+)/g;
   let match: RegExpExecArray | null;
   while ((match = re.exec(title)) !== null) {
     const candidate = (match[1] ?? match[2] ?? '').toLowerCase();
@@ -29,63 +40,6 @@ export function resolveTaskOwner(
   }
   const tag = extractTaskOwnerTag(task.title, members);
   return tag ? { name: tag, role: 'planned' } : { name: null, role: null };
-}
-
-export function linkedTasksForPlanItem(item: PlanItem, tasks: readonly Task[]): Task[] {
-  const designExt = `plan:${item.id}:design`;
-  const devExt = `plan:${item.id}:dev`;
-  const matched = tasks.filter(
-    (t) =>
-      t.id === item.taskId ||
-      t.planItemId === item.id ||
-      t.externalId === designExt ||
-      t.externalId === devExt,
-  );
-  const rank = (t: Task): number =>
-    t.externalId === designExt ? 0 : t.externalId === devExt || t.planItemId === item.id || t.id === item.taskId ? 1 : 2;
-  return matched.sort((a, b) => rank(a) - rank(b) || a.id - b.id);
-}
-
-export type DerivedFeatureStatus =
-  | 'done'
-  | 'blocked'
-  | 'verify'
-  | 'in_review'
-  | 'working'
-  | 'queued'
-  | 'uncompiled';
-
-export function derivePlanItemDisplayStatus(
-  item: PlanItem,
-  linkedTasks: readonly Task[],
-): { status: DerivedFeatureStatus; doneCount: number; totalCount: number } {
-  if (linkedTasks.length === 0) {
-    return {
-      status: item.status === 'done' ? 'done' : item.status === 'in_progress' ? 'working' : 'uncompiled',
-      doneCount: item.status === 'done' ? 1 : 0,
-      totalCount: 0,
-    };
-  }
-
-  const doneCount = linkedTasks.filter((t) => t.step === 'done').length;
-  const totalCount = linkedTasks.length;
-
-  if (item.status === 'done' || doneCount === totalCount) {
-    return { status: 'done', doneCount, totalCount };
-  }
-  if (linkedTasks.some((t) => t.step === 'blocked')) {
-    return { status: 'blocked', doneCount, totalCount };
-  }
-  if (linkedTasks.some((t) => t.step === 'verify')) {
-    return { status: 'verify', doneCount, totalCount };
-  }
-  if (linkedTasks.some((t) => t.step === 'delivered' || t.step === 'in_review' || t.step === 'reviewed' || t.step === 'accepted')) {
-    return { status: 'in_review', doneCount, totalCount };
-  }
-  if (linkedTasks.some((t) => t.step === 'working' || t.step === 'dispatched')) {
-    return { status: 'working', doneCount, totalCount };
-  }
-  return { status: 'queued', doneCount, totalCount };
 }
 
 export function taskPhaseLabel(task: Task, lang: 'en' | 'zh'): string | null {

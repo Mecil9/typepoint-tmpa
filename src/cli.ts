@@ -137,7 +137,9 @@ Usage:
   tmpa install [--lang en|zh] [--mcp] [--all]
   tmpa uninstall
   tmpa plan set <plan.json>
+  tmpa plan goal <text>
   tmpa plan compile [--dry-run] [--no-design] [--no-test] [--milestone ID] [--owners f1=fe,f2=be] [--json]
+  tmpa config [show|apply|set --goal TEXT]
   tmpa team apply <team.json> [--yes]
   tmpa team attach <member> <paneId>
   tmpa team remove <member> [--yes]
@@ -409,8 +411,27 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
         }
         return 0;
       }
+      if (sub === 'goal') {
+        const goalText = positional.slice(2).join(' ').trim() || (typeof flags.goal === 'string' ? flags.goal.trim() : '');
+        if (!goalText) {
+          process.stderr.write('Usage: tmpa plan goal <text>\n');
+          return 1;
+        }
+        const root = requireRoot(cwd);
+        const repo = HubRepository.open(root);
+        try {
+          const saved = repo.setPlanGoal(goalText);
+          if (!flags['no-sync']) {
+            syncPlanToRepoDocs(repo);
+          }
+          process.stdout.write(JSON.stringify({ ok: true, goal: saved.goal }, null, 2) + '\n');
+        } finally {
+          repo.close();
+        }
+        return 0;
+      }
       if (sub !== 'set' || !positional[2]) {
-        process.stderr.write('Usage: tmpa plan <set <plan.json> | compile [--dry-run] [--owners ...]>\n');
+        process.stderr.write('Usage: tmpa plan <set <plan.json> | goal <text> | compile [--dry-run] [--owners ...]>\n');
         return 1;
       }
       const root = requireRoot(cwd);
@@ -426,6 +447,41 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
         repo.close();
       }
       return 0;
+    }
+
+    case 'config': {
+      const sub = positional[1] ?? 'show';
+      const root = requireRoot(cwd);
+      const repo = HubRepository.open(root);
+      try {
+        if (sub === 'show') {
+          const config = repo.getProjectConfig();
+          process.stdout.write(JSON.stringify({ config, goal: repo.getPlan().goal }, null, 2) + '\n');
+          return 0;
+        }
+        if (sub === 'apply') {
+          const config = repo.syncProjectConfig();
+          process.stdout.write(JSON.stringify({ ok: true, config, goal: repo.getPlan().goal }, null, 2) + '\n');
+          return 0;
+        }
+        if (sub === 'set') {
+          const patch: Record<string, unknown> = {};
+          if (typeof flags.goal === 'string') {
+            patch.goal = flags.goal;
+          }
+          if (Object.keys(patch).length === 0) {
+            process.stderr.write('Usage: tmpa config set --goal <text>\n');
+            return 1;
+          }
+          const config = repo.updateProjectConfig(patch);
+          process.stdout.write(JSON.stringify({ ok: true, config, goal: repo.getPlan().goal }, null, 2) + '\n');
+          return 0;
+        }
+        process.stderr.write('Usage: tmpa config [show | apply | set --goal <text>]\n');
+        return 1;
+      } finally {
+        repo.close();
+      }
     }
 
     case 'team': {

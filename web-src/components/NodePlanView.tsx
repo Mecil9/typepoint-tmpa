@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useMemo, useState } from 'preact/hooks';
 import type {
   Language,
   NodePlanOverview,
@@ -7,17 +7,20 @@ import type {
   Plan,
   PlanCheckRecord,
   PlanItem,
-  Step,
   TargetStatus,
   Task,
 } from '../../src/types.js';
 import { uiAgentStatus, uiPlanStatus, uiStep, uiT } from '../lib/i18n.js';
 import {
   derivePlanItemDisplayStatus,
-  linkedTasksForPlanItem,
+  indexPlanItemTasks,
+  matchesFeatureStepFilter,
+  matchesPlanStepFilter,
   resolveTaskOwner,
+  shouldShowUncompiledHint,
   stepDotTone,
   taskPhaseLabel,
+  type PlanStepFilter,
 } from '../lib/taskLinkage.js';
 
 interface NodePlanViewProps {
@@ -28,12 +31,13 @@ interface NodePlanViewProps {
   planChecks: Record<string, PlanCheckRecord>;
   lang: Language;
   onToggleCheck: (rowId: string, checked: boolean) => Promise<void>;
+  onUpdateGoal?: (goal: string) => Promise<void>;
   onOpenTaskDossier?: (task: Task) => void;
   onOpenAgentDossier?: (agent: PaneHealthRow) => void;
 }
 
 type PlanViewMode = 'live' | 'alignment';
-type StepFilter = 'all' | 'working' | 'review' | 'verify' | 'queued' | 'blocked' | 'done';
+type StepFilter = PlanStepFilter;
 type AlignmentFilter = 'all' | 'unaligned' | 'sync' | 'doing' | 'future' | 'diff';
 
 function isTargetDone(t?: TargetStatus): boolean {
@@ -63,13 +67,6 @@ function targetChipClass(t?: TargetStatus): string {
   return '';
 }
 
-function matchesStepFilter(step: Step, filter: StepFilter): boolean {
-  if (filter === 'all') return true;
-  if (filter === 'working') return step === 'working' || step === 'dispatched';
-  if (filter === 'review') return step === 'delivered' || step === 'in_review' || step === 'reviewed' || step === 'accepted';
-  return step === filter;
-}
-
 export function NodePlanView({
   plan,
   tasks = [],
@@ -78,6 +75,7 @@ export function NodePlanView({
   planChecks,
   lang,
   onToggleCheck,
+  onUpdateGoal,
   onOpenTaskDossier,
   onOpenAgentDossier,
 }: NodePlanViewProps) {
@@ -87,12 +85,20 @@ export function NodePlanView({
   const [mode, setMode] = useState<PlanViewMode>(hasLivePlan ? 'live' : 'alignment');
   const [selectedMsId, setSelectedMsId] = useState<string | null>(null);
   const [stepFilter, setStepFilter] = useState<StepFilter>('all');
+  const [editingGoal, setEditingGoal] = useState(false);
+  const [goalDraft, setGoalDraft] = useState('');
+  const [savingGoal, setSavingGoal] = useState(false);
 
   const [selectedNodeId, setSelectedNodeId] = useState<string>(nodePlan?.currentNodeId ?? nodePlan?.nodes[0]?.id ?? '');
   const [allNodes, setAllNodes] = useState(false);
   const [alignFilter, setAlignFilter] = useState<AlignmentFilter>('all');
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [busyRow, setBusyRow] = useState<string | null>(null);
+
+  const taskIndex = useMemo(
+    () => indexPlanItemTasks(plan?.items ?? [], tasks),
+    [plan?.items, tasks],
+  );
 
   if (!hasLivePlan && !hasAlignNodes) {
     return (
@@ -224,9 +230,53 @@ export function NodePlanView({
         <section class="hud-panel" style={{ flex: 'none', padding: '10px 14px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
             <span class="badge working">{lang === 'zh' ? '项目总目标' : 'GOAL'}</span>
-            <strong style={{ fontSize: '13px', color: 'var(--text-primary)' }}>
-              {plan.goal || uiT(lang, 'noGoal')}
-            </strong>
+            {editingGoal && onUpdateGoal ? (
+              <form
+                style={{ display: 'flex', alignItems: 'center', gap: '6px', flex: '1 1 280px' }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  setSavingGoal(true);
+                  void onUpdateGoal(goalDraft.trim()).finally(() => {
+                    setSavingGoal(false);
+                    setEditingGoal(false);
+                  });
+                }}
+              >
+                <input
+                  class="hud-search-input"
+                  style={{ flex: 1, minWidth: '180px' }}
+                  value={goalDraft}
+                  disabled={savingGoal}
+                  placeholder={lang === 'zh' ? '输入项目目标（将写入配置 .tmpa/config.json）' : 'Enter project goal (saved to .tmpa/config.json)'}
+                  onInput={(e) => setGoalDraft((e.target as HTMLInputElement).value)}
+                />
+                <button type="submit" class="btn primary" disabled={savingGoal}>
+                  {lang === 'zh' ? '保存' : 'Save'}
+                </button>
+                <button type="button" class="btn" disabled={savingGoal} onClick={() => setEditingGoal(false)}>
+                  {lang === 'zh' ? '取消' : 'Cancel'}
+                </button>
+              </form>
+            ) : (
+              <>
+                <strong style={{ fontSize: '13px', color: 'var(--text-primary)' }}>
+                  {plan.goal || uiT(lang, 'noGoal')}
+                </strong>
+                {onUpdateGoal && (
+                  <button
+                    type="button"
+                    class="btn"
+                    style={{ padding: '2px 8px', fontSize: '11px' }}
+                    onClick={() => {
+                      setGoalDraft(plan.goal ?? '');
+                      setEditingGoal(true);
+                    }}
+                  >
+                    {lang === 'zh' ? '编辑目标' : 'Edit Goal'}
+                  </button>
+                )}
+              </>
+            )}
             <small style={{ marginLeft: 'auto', fontFamily: 'var(--font-mono)', color: 'var(--text-dim)' }}>
               {lang === 'zh'
                 ? `${plan.items.length} 功能点 · ${tasks.length} 计划任务 · ${paneHealth.filter((p) => p.status === 'working').length} Agent 运行中`
@@ -313,22 +363,19 @@ export function NodePlanView({
           const msTasks = tasks.filter((t) =>
             ms.id === '_unassigned' ? !t.milestoneId || !milestoneSet.has(t.milestoneId) : t.milestoneId === ms.id,
           );
-          const claimedTaskIds = new Set<number>();
           const featureNodes = msItems.map((item) => {
-            const linked = linkedTasksForPlanItem(item, tasks);
-            for (const lt of linked) claimedTaskIds.add(lt.id);
-            const filtered = linked.filter((lt) => matchesStepFilter(lt.step, stepFilter));
+            const linked = taskIndex.byItemId.get(item.id) ?? [];
+            const filtered = linked.filter((lt) => matchesPlanStepFilter(lt.step, stepFilter));
             const derived = derivePlanItemDisplayStatus(item, linked);
             return { item, linked, filtered, derived };
           });
           const unlinkedTasks = msTasks
-            .filter((t) => !claimedTaskIds.has(t.id))
-            .filter((t) => matchesStepFilter(t.step, stepFilter));
+            .filter((t) => !taskIndex.claimedTaskIds.has(t.id))
+            .filter((t) => matchesPlanStepFilter(t.step, stepFilter));
 
-          const visibleFeatureNodes = featureNodes.filter(({ linked, filtered }) => {
-            if (stepFilter === 'all') return true;
-            return filtered.length > 0 || (linked.length === 0 && stepFilter === 'queued');
-          });
+          const visibleFeatureNodes = featureNodes.filter(({ linked, filtered, derived }) =>
+            matchesFeatureStepFilter(linked, filtered, derived.status, stepFilter),
+          );
 
           if (visibleFeatureNodes.length === 0 && unlinkedTasks.length === 0) {
             return null;
@@ -368,7 +415,7 @@ export function NodePlanView({
                         {(item.dependsOn ?? []).map((depPlanId) => {
                           const depItem = itemById.get(depPlanId);
                           const depDone = depItem
-                            ? derivePlanItemDisplayStatus(depItem, linkedTasksForPlanItem(depItem, tasks)).status === 'done'
+                            ? derivePlanItemDisplayStatus(depItem, taskIndex.byItemId.get(depItem.id) ?? []).status === 'done'
                             : false;
                           return (
                             <span key={depPlanId} class={`badge ${depDone ? 'done' : 'queued'}`}>
@@ -389,13 +436,13 @@ export function NodePlanView({
                         <div class="feature-plan-tasks">
                           {rowsToRender.map((t) => renderTaskRow(t, true))}
                         </div>
-                      ) : (
+                      ) : shouldShowUncompiledHint(item, linked, derived.status) ? (
                         <div class="feature-plan-empty">
                           {lang === 'zh'
                             ? '尚未编译为可执行任务，请运行 tmpa_plan_compile'
                             : 'No tasks compiled yet — run tmpa_plan_compile'}
                         </div>
-                      )}
+                      ) : null}
                     </div>
                   );
                 })}

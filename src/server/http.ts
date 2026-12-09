@@ -350,6 +350,7 @@ export async function startTmpaServer(
   const buildFullPayload = () => {
     const nowSec = Date.now() / 1000;
     lastDbPollAt = nowSec;
+    repo.syncProjectConfig();
     const state = repo.getProjectState();
     const events = repo.readEvents(0, 1000);
     const sources: FreshnessSource[] = [
@@ -480,6 +481,30 @@ export async function startTmpaServer(
         throw new HttpError(400, 'invalid_cursor');
       }
       sendJson(res, 200, repo.readEvents(Number(afterRaw), 500));
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/config') {
+      sendJson(res, 200, { config: repo.getProjectConfig(), goal: repo.getPlan().goal });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/config') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const config = repo.updateProjectConfig(body);
+      broadcast('state', buildFullPayload());
+      sendJson(res, 200, { ok: true, config, plan: repo.getPlan() });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/plan/goal') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      if (typeof body.goal !== 'string') {
+        throw new HttpError(400, 'invalid_goal');
+      }
+      const plan = repo.setPlanGoal(body.goal);
+      broadcast('state', buildFullPayload());
+      sendJson(res, 200, { ok: true, goal: plan.goal, plan });
       return;
     }
 

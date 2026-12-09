@@ -122,6 +122,10 @@ export class TmpaApiClient {
     return this.postJson<{ ok: boolean; check: PlanCheckRecord }>('/api/plan/check', { rowId, checked, who });
   }
 
+  setPlanGoal(goal: string) {
+    return this.postJson<{ ok: boolean; goal: string }>('/api/plan/goal', { goal });
+  }
+
   setActiveController(current: 'lead' | 'deputy') {
     return this.postJson<{ ok: boolean; current: 'lead' | 'deputy' }>('/api/hub/current', { current });
   }

@@ -595,6 +595,24 @@ export function App() {
     showToast(uiT(lang, 'toastCheckSaved'));
   };
 
+  const handleUpdatePlanGoal = async (goal: string) => {
+    if (staticFallback) {
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              plan: { ...prev.plan, goal },
+            }
+          : prev,
+      );
+      showToast(lang === 'zh' ? '项目目标已保存' : 'Project goal saved');
+      return;
+    }
+    await clientRef.current.setPlanGoal(goal);
+    setData((prev) => (prev ? { ...prev, plan: { ...prev.plan, goal } } : prev));
+    showToast(lang === 'zh' ? '项目目标已保存' : 'Project goal saved');
+  };
+
   const handleSwitchController = async (next: 'lead' | 'deputy') => {
     if (staticFallback) {
       setData((prev) => (prev ? { ...prev, activeController: next } : prev));
@@ -877,6 +895,7 @@ export function App() {
                   planChecks={displayData.planChecks ?? {}}
                   lang={lang}
                   onToggleCheck={handleTogglePlanCheck}
+                  onUpdateGoal={handleUpdatePlanGoal}
                   onOpenTaskDossier={openTaskDossier}
                   onOpenAgentDossier={openAgentDossier}
                 />

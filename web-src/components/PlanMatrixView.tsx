@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useMemo, useState } from 'preact/hooks';
 import type {
   FeatureMatrix,
   Language,
@@ -12,7 +12,7 @@ import type {
 import { uiAgentStatus, uiStep, uiT } from '../lib/i18n.js';
 import {
   derivePlanItemDisplayStatus,
-  linkedTasksForPlanItem,
+  indexPlanItemTasks,
   resolveTaskOwner,
   taskPhaseLabel,
 } from '../lib/taskLinkage.js';
@@ -53,6 +53,7 @@ export function PlanMatrixView({
 
   const paneByName = new Map(paneHealth.map((p) => [p.name, p]));
   const itemById = new Map(plan.items.map((it) => [it.id, it]));
+  const taskIndex = useMemo(() => indexPlanItemTasks(plan.items, tasks), [plan.items, tasks]);
 
   const q = search.trim().toLowerCase();
   const visibleItems = plan.items.filter((item) => {
@@ -185,7 +186,7 @@ export function PlanMatrixView({
                 <span class="micro-domain">{dom}</span>
                 <div class="micro-dots">
                   {items.map((it) => {
-                    const linked = linkedTasksForPlanItem(it, tasks);
+                    const linked = taskIndex.byItemId.get(it.id) ?? [];
                     const derived = derivePlanItemDisplayStatus(it, linked);
                     return (
                       <button
@@ -234,7 +235,7 @@ export function PlanMatrixView({
         </div>
         <div class="panel-body">
           {visibleItems.map((item) => {
-            const linked = linkedTasksForPlanItem(item, tasks);
+            const linked = taskIndex.byItemId.get(item.id) ?? [];
             const derived = derivePlanItemDisplayStatus(item, linked);
             const primaryTask = linked.find((t) => t.id === item.taskId || t.planItemId === item.id || t.externalId?.endsWith(':dev')) ?? linked[0];
             const primaryOwner = primaryTask ? resolveTaskOwner(primaryTask, paneHealth) : { name: null, role: null };
@@ -263,7 +264,7 @@ export function PlanMatrixView({
                     {(item.dependsOn ?? []).map((depId) => {
                       const depItem = itemById.get(depId);
                       const depDone = depItem
-                        ? derivePlanItemDisplayStatus(depItem, linkedTasksForPlanItem(depItem, tasks)).status === 'done'
+                        ? derivePlanItemDisplayStatus(depItem, taskIndex.byItemId.get(depItem.id) ?? []).status === 'done'
                         : false;
                       return (
                         <span key={depId} class={`badge ${depDone ? 'done' : 'queued'}`}>

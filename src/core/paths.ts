@@ -24,6 +24,14 @@ export function serverLogPath(root: string): string {
   return join(stateDir(root), 'server.log');
 }
 
+export function projectConfigPath(root: string): string {
+  return join(stateDir(root), 'config.json');
+}
+
+export function rootConfigPath(root: string): string {
+  return join(resolve(root), 'tmpa.config.json');
+}
+
 export function worktreesDir(root: string): string {
   return join(stateDir(root), 'worktrees');
 }
