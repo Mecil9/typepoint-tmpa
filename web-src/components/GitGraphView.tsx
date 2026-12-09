@@ -205,7 +205,9 @@ export function GitGraphView({ lang, fetchGitGraph, onInspectCommit }: GitGraphV
               const y = 22 + rowIdx * rowH;
               const color = LANE_COLORS[lane % LANE_COLORS.length];
               const refs = refsBySha.get(sha) ?? [];
-              const dStr = new Date(ts * 1000).toISOString().slice(5, 16).replace('T', ' ');
+              const d = new Date(ts * 1000);
+              const pad = (n: number) => String(n).padStart(2, '0');
+              const dStr = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 
               return (
                 <g key={sha} style={{ cursor: 'pointer' }} onClick={() => void onInspectCommit(sha, currentRepoId)}>

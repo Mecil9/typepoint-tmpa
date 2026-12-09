@@ -2014,6 +2014,23 @@ export class HubRepository {
     });
   }
 
+  /**
+   * D20: Incremental report upsert (updates/inserts only changed reports without wiping existing rows).
+   */
+  upsertReportsIncremental(items: ReportRecord[]): number {
+    if (items.length === 0) return 0;
+    return this.transaction(() => {
+      const stmt = this.db.prepare(
+        `INSERT OR REPLACE INTO reports (id, kind, title, period, body_md, stats_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const r of items) {
+        stmt.run(r.id, r.kind, r.title, r.period, r.bodyMd, JSON.stringify(r.dailyCounts ?? []), r.createdAt);
+      }
+      return items.length;
+    });
+  }
+
   listReports(): ReportRecord[] {
     const rows = this.db.prepare(`SELECT * FROM reports ORDER BY created_at DESC`).all() as Array<
       Record<string, unknown>
