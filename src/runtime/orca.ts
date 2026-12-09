@@ -465,7 +465,7 @@ export class OrcaAdapter implements RuntimeAdapter {
         status: t.connected === false ? 'unknown' : agent ? mapOrcaAgentState(agent.state) : 'unknown',
         cwd: str(t.worktreePath),
         currentCommand: str(t.agentIdentity),
-        lastActivityAt: agent ? toEpochSec(agent.updatedAt) : null,
+        lastActivityAt: agent ? toEpochSec(agent.lastActivityAt ?? agent.updatedAt) : null,
       });
     }
     for (const a of agents) {
@@ -478,7 +478,7 @@ export class OrcaAdapter implements RuntimeAdapter {
         status: mapOrcaAgentState(a.state),
         cwd: null,
         currentCommand: null,
-        lastActivityAt: toEpochSec(a.updatedAt),
+        lastActivityAt: toEpochSec(a.lastActivityAt ?? a.updatedAt),
       });
     }
     return panes;

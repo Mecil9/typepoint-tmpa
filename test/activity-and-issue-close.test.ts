@@ -186,6 +186,58 @@ test('derivePaneHealth uses runtime lastActivityAt and directed/relay events ins
   assert.equal(ds2.quietLevel, 'bad');
 });
 
+test('derivePaneHealth never triggers quiet warnings on idle (done) sessions or queued prerequisite-waiting tasks', () => {
+  const nowSec = 100_000;
+  const queuedDispatchTs = nowSec - 77 * 60; // 77 minutes ago
+
+  const queuedTasks: Task[] = [
+    {
+      id: 179,
+      title: 'MODE-042 显示脱敏处理依据',
+      agent: 'core-asr',
+      step: 'queued',
+      since: queuedDispatchTs,
+      planItemId: 'MODE-042',
+      milestoneId: 'n5',
+      priority: 'P1',
+      acceptanceCriteria: null,
+      externalId: 'MODE-042',
+      history: [{ ts: queuedDispatchTs, step: 'queued', by: 'controller' }],
+    },
+  ];
+  const idleSnaps: PaneSnapshot[] = [
+    {
+      name: 'core-asr',
+      paneId: 'orca_session_id:asr',
+      runtime: 'orca',
+      kind: 'claude',
+      status: 'idle',
+      interrupted: null,
+      since: nowSec,
+      lastHeartbeatAt: nowSec,
+      lastActivityAt: queuedDispatchTs,
+    },
+  ];
+  const queuedEvents: Event[] = [
+    {
+      n: 10,
+      ts: queuedDispatchTs,
+      who: 'claude',
+      kind: 'note',
+      to: 'core-asr',
+      task: null,
+      file: null,
+      text: '[通知] 通知 core-asr：排队单 MODE-042，等前置清空再开工',
+    },
+  ];
+
+  const rows = derivePaneHealth(sampleTeam, queuedTasks, queuedEvents, idleSnaps, nowSec);
+  const asr = rows.find((r) => r.name === 'core-asr')!;
+  assert.equal(asr.status, 'idle');
+  assert.equal(asr.currentTaskId, null);
+  assert.equal(asr.quietLevel, 'ok');
+});
+
 test('POST /api/issues/close closes issue manually, records event, and enqueues orchestrator_inbox notification', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tmpa-issue-close-'));
   try {

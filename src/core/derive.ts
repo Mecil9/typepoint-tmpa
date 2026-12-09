@@ -231,8 +231,21 @@ export function derivePaneHealth(
         }
 
         if (matchedNewTask && (!dbActiveTask || matchedNewTask.id !== dbActiveTask.id)) {
-          activeTask = matchedNewTask;
-          dbTaskSuperseded = true;
+          // Only attach a matched task if it's actively in progress OR the runtime session is actively working.
+          // Queued / prerequisite-waiting tasks on an idle (done) session must NOT mark the panel active or quiet!
+          const isMatchedTaskActiveStep =
+            matchedNewTask.step === 'working' ||
+            matchedNewTask.step === 'in_review' ||
+            matchedNewTask.step === 'dispatched' ||
+            matchedNewTask.step === 'blocked';
+          if (isMatchedTaskActiveStep || snap?.status === 'working') {
+            activeTask = matchedNewTask;
+            dbTaskSuperseded = true;
+          } else if (dbActiveTask) {
+            // Old DB task was superseded by a queued/deferred notice while session is idle
+            activeTask = null;
+            dbTaskSuperseded = true;
+          }
         } else if (dbActiveTask && !eventMentionsTask(latestRelevantEvent, dbActiveTask)) {
           // Newer dispatch/activity is clearly about different work than the old imported dbActiveTask.
           dbTaskSuperseded = true;
@@ -246,11 +259,13 @@ export function derivePaneHealth(
       }
     }
 
-    const effectiveActive = activeTask !== null || liveActivityTitle !== null;
+    const isActivelyWorkingTask =
+      activeTask !== null &&
+      (activeTask.step === 'working' || activeTask.step === 'in_review' || activeTask.step === 'dispatched');
     const status: AgentStatus =
       snap?.status === 'blocked' || activeTask?.step === 'blocked'
         ? 'blocked'
-        : snap?.status === 'working' || (activeTask !== null && !(dbTaskSuperseded && snap?.status === 'idle'))
+        : snap?.status === 'working' || (isActivelyWorkingTask && !(dbTaskSuperseded && snap?.status === 'idle'))
         ? 'working'
         : snap?.status === 'unknown'
         ? 'unknown'
@@ -263,7 +278,7 @@ export function derivePaneHealth(
     }
     if (lastOwnEvent) activityCandidates.push(lastOwnEvent.ts);
     if (lastActivityEvent) activityCandidates.push(lastActivityEvent.ts);
-    if (activeTask) activityCandidates.push(activeTask.since);
+    if (isActivelyWorkingTask && activeTask) activityCandidates.push(activeTask.since);
 
     const lastTs =
       activityCandidates.length > 0
@@ -271,8 +286,9 @@ export function derivePaneHealth(
         : snap?.since ?? null;
     const quietMinutes = lastTs !== null ? Math.max(0, Math.round((nowSec - lastTs) / 60)) : null;
 
+    // Only actively working sessions trigger quiet-no-report warnings; idle/done or queued-waiting panels never do.
     let quietLevel: 'ok' | 'warn' | 'bad' = 'ok';
-    if ((effectiveActive || status === 'working') && quietMinutes !== null) {
+    if (status === 'working' && quietMinutes !== null) {
       if (quietMinutes >= QUIET_BAD_MINUTES) quietLevel = 'bad';
       else if (quietMinutes >= QUIET_WARN_MINUTES) quietLevel = 'warn';
     }
