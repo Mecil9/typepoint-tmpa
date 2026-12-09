@@ -729,6 +729,20 @@ export async function startTmpaServer(
       return;
     }
 
+    if (req.method === 'POST' && path === '/api/inbox/pull') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const limit = typeof body.limit === 'number' && Number.isFinite(body.limit) ? body.limit : 20;
+      const claim = body.claim === true;
+      const claimBy = typeof body.claimBy === 'string' ? body.claimBy : undefined;
+      const items = repo.pullOrchestratorInbox({ limit, claim, claimBy });
+      if (claim && items.length > 0) {
+        for (const it of items) broadcast('inbox', it);
+        broadcast('state', buildFullPayload());
+      }
+      sendJson(res, 200, { ok: true, items });
+      return;
+    }
+
     if (req.method === 'POST' && path === '/api/inbox/reply') {
       const body = (await readJsonBody(req)) as Record<string, unknown>;
       const id = Number(body.id);
@@ -979,7 +993,25 @@ export async function startTmpaServer(
       if (!demoMode) {
         repo.syncPrototypeReviewsFromConfigDirs();
       }
-      sendJson(res, 200, { items: repo.listPrototypeReviews() });
+      const undelivered = urlObj.searchParams.get('undelivered');
+      let items =
+        undelivered === '1' || undelivered === 'true'
+          ? repo.listUndeliveredPrototypeReviews()
+          : repo.listPrototypeReviews();
+      const statusFilter = urlObj.searchParams.get('status');
+      if (statusFilter === 'pending' || statusFilter === 'approved' || statusFilter === 'changes_requested') {
+        items = items.filter((r) => r.status === statusFilter);
+      }
+      const deliveryFilter = urlObj.searchParams.get('delivery');
+      if (
+        deliveryFilter === 'none' ||
+        deliveryFilter === 'pending' ||
+        deliveryFilter === 'acknowledged' ||
+        deliveryFilter === 'forwarded'
+      ) {
+        items = items.filter((r) => (r.deliveryStatus ?? 'none') === deliveryFilter);
+      }
+      sendJson(res, 200, { items });
       return;
     }
 
@@ -1066,9 +1098,89 @@ export async function startTmpaServer(
         blockNotes,
         reviewedBy,
       });
+      if (resData.inboxItem) {
+        broadcast('inbox', resData.inboxItem);
+      }
       broadcast('event', [resData.event]);
       broadcast('state', buildFullPayload());
+
+      if (!demoMode && resData.inboxItem) {
+        const project = repo.getProject();
+        const cfg = repo.getProjectConfig();
+        const canNotifyRuntime = repo.isAutoDispatchEnabled() || cfg.notifyOrchestratorOnReview === true;
+        const adapter =
+          canNotifyRuntime
+            ? options.adapter === undefined
+              ? selectRuntime(project.runtime, env)
+              : options.adapter
+            : null;
+        void dispatchNotification(
+          {
+            source: 'typepoint-tmpa',
+            kind: 'verify',
+            project: project.name,
+            taskId: null,
+            verifyId: null,
+            title: `Prototype Review #${resData.inboxItem.id}: ${resData.review.title}`,
+            summary: resData.inboxItem.text,
+            urgency: status === 'changes_requested' ? 'high' : 'normal',
+            replyEndpoint: `http://127.0.0.1:${actualPort}/api/prototype-reviews/ack`,
+            ts: resData.inboxItem.ts,
+          },
+          project.notifications,
+          { adapter, env },
+        );
+        if (canNotifyRuntime && adapter) {
+          const team = repo.getTeam();
+          const orchPane = team.orchestrator?.pane;
+          if (orchPane) {
+            void adapter
+              .sendPrompt(
+                orchPane,
+                `${resData.inboxItem.text}\n(Ack/forward via tmpa_prototype_ack id="${resData.review.id}" forwardedTo="<panel>" or tmpa prototype ack "${resData.review.id}" --to <panel>)`,
+                env,
+              )
+              .catch(() => {
+                // Read-only or unavailable orchestrator pane never fails the user's review submission.
+              });
+          }
+        }
+      }
       sendJson(res, 200, { ok: true, ...resData });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/prototype-reviews/ack') {
+      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const idOrFile =
+        typeof body.id === 'string' && body.id.trim()
+          ? body.id.trim()
+          : typeof body.idOrFile === 'string' && body.idOrFile.trim()
+          ? body.idOrFile.trim()
+          : '';
+      if (!idOrFile) {
+        throw new HttpError(400, 'missing_prototype_id');
+      }
+      const forwardedTo =
+        typeof body.forwardedTo === 'string'
+          ? body.forwardedTo
+          : typeof body.to === 'string'
+          ? body.to
+          : null;
+      const note = typeof body.note === 'string' ? body.note : '';
+      const by = typeof body.by === 'string' && body.by.trim() ? body.by.trim() : 'lead';
+      const ackRes = repo.acknowledgePrototypeReview({
+        idOrFile,
+        forwardedTo,
+        note,
+        by,
+      });
+      if (ackRes.inboxItem) {
+        broadcast('inbox', ackRes.inboxItem);
+      }
+      broadcast('event', [ackRes.event]);
+      broadcast('state', buildFullPayload());
+      sendJson(res, 200, { ok: true, ...ackRes });
       return;
     }
 

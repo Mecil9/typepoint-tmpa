@@ -1148,35 +1148,56 @@ export function MissionView(props: MissionViewProps) {
                       paddingRight: '2px',
                     }}
                   >
-                    {reviewedProtoReviews.map((rev) => (
-                      <div
-                        key={rev.id}
-                        class="route-row is-clickable"
-                        title={`${rev.title}${rev.overallNote ? `\n${rev.overallNote}` : ''}`}
-                        style={{
-                          gridTemplateColumns: 'auto minmax(0, 1fr) auto',
-                          gap: '6px',
-                          padding: '4px 6px',
-                          borderRadius: '4px',
-                          background: 'rgba(148, 163, 184, 0.06)',
-                          border: '1px solid rgba(148, 163, 184, 0.2)',
-                        }}
-                        onClick={() => onOpenPrototypeReview?.(rev)}
-                      >
-                        <span
-                          class={`badge ${rev.status === 'approved' ? 'done' : 'blocked'}`}
-                          style={{ fontSize: '9.5px', padding: '1px 5px' }}
+                    {reviewedProtoReviews.map((rev) => {
+                      const deliveryLabel =
+                        rev.deliveryStatus === 'forwarded' && rev.deliveredTo
+                          ? lang === 'zh'
+                            ? `已转 @${rev.deliveredTo}`
+                            : `→ @${rev.deliveredTo}`
+                          : rev.deliveryStatus === 'acknowledged'
+                          ? lang === 'zh'
+                            ? '总控已签收'
+                            : 'Acked'
+                          : lang === 'zh'
+                          ? '待签收'
+                          : 'Pending';
+                      const deliveryCls =
+                        rev.deliveryStatus === 'forwarded'
+                          ? 'is-forwarded'
+                          : rev.deliveryStatus === 'acknowledged'
+                          ? 'is-acked'
+                          : 'is-pending';
+                      return (
+                        <div
+                          key={rev.id}
+                          class="route-row is-clickable"
+                          title={`${rev.title}${rev.overallNote ? `\n${rev.overallNote}` : ''}${rev.deliveryNote ? `\n${deliveryLabel}：${rev.deliveryNote}` : ''}`}
+                          style={{
+                            gridTemplateColumns: 'auto minmax(0, 1fr) auto auto',
+                            gap: '6px',
+                            padding: '4px 6px',
+                            borderRadius: '4px',
+                            background: 'rgba(148, 163, 184, 0.06)',
+                            border: '1px solid rgba(148, 163, 184, 0.2)',
+                          }}
+                          onClick={() => onOpenPrototypeReview?.(rev)}
                         >
-                          {rev.status === 'approved' ? (lang === 'zh' ? '已确认' : 'OK') : lang === 'zh' ? '有意见' : 'CHG'}
-                        </span>
-                        <span class="route-title" style={{ color: 'var(--text-primary)' }}>
-                          {rev.title}
-                        </span>
-                        <span style={{ fontSize: '10px', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
-                          {formatShortTime(rev.reviewedAt ?? rev.updatedAt)}
-                        </span>
-                      </div>
-                    ))}
+                          <span
+                            class={`badge ${rev.status === 'approved' ? 'done' : 'blocked'}`}
+                            style={{ fontSize: '9.5px', padding: '1px 5px' }}
+                          >
+                            {rev.status === 'approved' ? (lang === 'zh' ? '已确认' : 'OK') : lang === 'zh' ? '有意见' : 'CHG'}
+                          </span>
+                          <span class="route-title" style={{ color: 'var(--text-primary)' }}>
+                            {rev.title}
+                          </span>
+                          <span class={`proto-delivery-pill ${deliveryCls}`}>{deliveryLabel}</span>
+                          <span style={{ fontSize: '10px', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
+                            {formatShortTime(rev.reviewedAt ?? rev.updatedAt)}
+                          </span>
+                        </div>
+                      );
+                    })}
                     {reviewedFieldCards.map((card) => (
                       <div
                         key={card.id}

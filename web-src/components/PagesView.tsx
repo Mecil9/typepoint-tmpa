@@ -76,6 +76,33 @@ function protoStatusBadgeCls(status: PrototypeReviewStatus): string {
   return 'verify';
 }
 
+function formatProtoDelivery(
+  rev: PrototypeReview | null | undefined,
+  lang: Language,
+): { label: string; cls: string; title: string } | null {
+  if (!rev || rev.status === 'pending') return null;
+  if (rev.deliveryStatus === 'forwarded' && rev.deliveredTo) {
+    const label = lang === 'zh' ? `已转给 @${rev.deliveredTo}` : `Forwarded → @${rev.deliveredTo}`;
+    const note = rev.deliveryNote ? `：${rev.deliveryNote}` : '';
+    const by = rev.deliveryBy ? `${lang === 'zh' ? '由 ' : 'by '}@${rev.deliveryBy} ` : '';
+    return { label, cls: 'proto-delivery-pill is-forwarded', title: `${by}${label}${note}` };
+  }
+  if (rev.deliveryStatus === 'acknowledged') {
+    const label = lang === 'zh' ? '总控已签收' : 'Received by lead';
+    const note = rev.deliveryNote ? `：${rev.deliveryNote}` : '';
+    const by = rev.deliveryBy ? `@${rev.deliveryBy} ` : '';
+    return { label, cls: 'proto-delivery-pill is-acked', title: `${by}${label}${note}` };
+  }
+  return {
+    label: lang === 'zh' ? '待总控签收' : 'Awaiting lead',
+    cls: 'proto-delivery-pill is-pending',
+    title:
+      lang === 'zh'
+        ? `已写入总控收件箱${rev.inboxId ? ` (#${rev.inboxId})` : ''}，等待总控签收并转交对应面板`
+        : `Queued in orchestrator inbox${rev.inboxId ? ` (#${rev.inboxId})` : ''}, awaiting acknowledgement`,
+  };
+}
+
 function pathBasename(p: string): string {
   const clean = p.replace(/\\/g, '/').replace(/\/+$/, '');
   const idx = clean.lastIndexOf('/');
@@ -856,12 +883,12 @@ export function PagesView({
           text:
             finalStatus === 'approved'
               ? lang === 'zh'
-                ? `已提交「已确认 · 照建议」${finalBlocks.length > 0 ? `（共 ${finalBlocks.length} 题）` : ''}，已写入中枢库与事件供总控读取（不自动派单）`
-                : `Submitted Approved (${finalBlocks.length} questions) to hub DB & events`
+                ? `已提交「已确认 · 照建议」${finalBlocks.length > 0 ? `（共 ${finalBlocks.length} 题）` : ''}，已写入总控收件箱${saved.inboxId ? ` (#${saved.inboxId})` : ''}，等待总控签收转交`
+                : `Submitted Approved (${finalBlocks.length} questions) to orchestrator inbox`
               : finalStatus === 'changes_requested'
               ? lang === 'zh'
-                ? `已提交「有意见」（${changeCnt} 题要改），已写入中枢库与事件供总控读取（不自动派单）`
-                : `Submitted Changes Requested (${changeCnt} items) to hub DB & events`
+                ? `已提交「有意见」（${changeCnt} 题要改），已写入总控收件箱${saved.inboxId ? ` (#${saved.inboxId})` : ''}，等待总控签收转交`
+                : `Submitted Changes Requested (${changeCnt} items) to orchestrator inbox`
               : lang === 'zh'
               ? '已重开为待确认'
               : 'Reopened as pending',
@@ -1130,6 +1157,7 @@ export function PagesView({
                   ) : (
                     filteredReviews.map((rev) => {
                       const commentCnt = rev.blockNotes.filter((b) => b.decision === 'comment').length;
+                      const delivery = formatProtoDelivery(rev, lang);
                       return (
                         <div
                           key={rev.id}
@@ -1137,9 +1165,16 @@ export function PagesView({
                           onClick={() => setSelectedReviewId(rev.id)}
                         >
                           <div class="proto-draft-top">
-                            <span class={`badge ${protoStatusBadgeCls(rev.status)}`}>
-                              {protoStatusLabel(rev.status, lang)}
-                            </span>
+                            <div style={{ display: 'flex', gap: '4px', alignItems: 'center', flexWrap: 'wrap' }}>
+                              <span class={`badge ${protoStatusBadgeCls(rev.status)}`}>
+                                {protoStatusLabel(rev.status, lang)}
+                              </span>
+                              {delivery && (
+                                <span class={delivery.cls} title={delivery.title}>
+                                  {delivery.label}
+                                </span>
+                              )}
+                            </div>
                             <span class="proto-draft-time">
                               {rev.reviewedAt ? formatLocalDeliveryTime(rev.reviewedAt) : formatLocalDeliveryTime(rev.deliveredAt)}
                             </span>
@@ -1317,6 +1352,14 @@ export function PagesView({
                   <span class={`badge ${boundReview ? protoStatusBadgeCls(boundReview.status) : 'verify'}`}>
                     {boundReview ? protoStatusLabel(boundReview.status, lang) : lang === 'zh' ? '待确认' : 'Pending'}
                   </span>
+                  {(() => {
+                    const delivery = formatProtoDelivery(boundReview, lang);
+                    return delivery ? (
+                      <span class={delivery.cls} title={delivery.title}>
+                        {delivery.label}
+                      </span>
+                    ) : null;
+                  })()}
                   <span class="proto-native-counts">
                     {lang === 'zh'
                       ? `已识别页内 ${nativeQuestions.length} 题 · 照建议 ${nativeApproveCount} · 要改 ${nativeChangeCount}（未选默认照建议）`
@@ -1419,6 +1462,19 @@ export function PagesView({
                           </b>
                         </div>
                       )}
+                      {(() => {
+                        const delivery = formatProtoDelivery(boundReview, lang);
+                        if (!delivery) return null;
+                        return (
+                          <div class="proto-meta-row">
+                            <span>{lang === 'zh' ? '转交状态' : 'Delivery'}</span>
+                            <span class={delivery.cls} title={delivery.title}>
+                              {delivery.label}
+                              {boundReview?.deliveryAt ? ` · ${formatLocalDeliveryTime(boundReview.deliveryAt)}` : ''}
+                            </span>
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     <div class="proto-overall-box">

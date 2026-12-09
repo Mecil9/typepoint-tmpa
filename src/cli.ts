@@ -979,6 +979,45 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
           }
           return 0;
         }
+        if (sub === 'pull') {
+          const items = repo.listUndeliveredPrototypeReviews();
+          if (asJson) {
+            process.stdout.write(JSON.stringify({ items, count: items.length }, null, 2) + '\n');
+          } else if (items.length === 0) {
+            process.stdout.write('No undelivered prototype reviews.\n');
+          } else {
+            for (const r of items) {
+              const chg = r.blockNotes.filter((b) => b.decision === 'comment').length;
+              process.stdout.write(
+                `${r.id} [${r.status}]${chg > 0 ? ` (${chg} changes)` : ''} ${r.title} (${r.author || '—'})\n`,
+              );
+              if (r.overallNote) process.stdout.write(`  Overall: ${r.overallNote}\n`);
+            }
+          }
+          return 0;
+        }
+        if (sub === 'ack') {
+          const target =
+            positional[2] ??
+            (typeof flags.id === 'string' ? flags.id : typeof flags.file === 'string' ? flags.file : '');
+          if (!target) {
+            process.stderr.write(
+              'Usage: tmpa prototype ack <id-or-filename> [--to <panel>] [--note "..."] [--by <actor>] [--json]\n',
+            );
+            return 1;
+          }
+          const forwardedTo = typeof flags.to === 'string' ? flags.to : typeof flags.forwardedTo === 'string' ? flags.forwardedTo : null;
+          const note = typeof flags.note === 'string' ? flags.note : '';
+          const by = typeof flags.by === 'string' ? flags.by : 'lead';
+          const ackRes = repo.acknowledgePrototypeReview({ idOrFile: target, forwardedTo, note, by });
+          if (asJson) {
+            process.stdout.write(JSON.stringify(ackRes, null, 2) + '\n');
+          } else {
+            const label = ackRes.review.deliveredTo ? `forwarded -> @${ackRes.review.deliveredTo}` : 'acknowledged';
+            process.stdout.write(`Updated ${ackRes.review.id}: ${label}\n`);
+          }
+          return 0;
+        }
         if (sub === 'list') {
           let items = repo.listPrototypeReviews();
           if (typeof flags.status === 'string') {
@@ -988,12 +1027,67 @@ export async function runCli(argv: string[], options: { cwd?: string; env?: Node
             process.stdout.write(JSON.stringify({ items }, null, 2) + '\n');
           } else {
             for (const r of items) {
-              process.stdout.write(`${r.id} [${r.status}] ${r.title} (${r.author || '—'}) ${r.filePath}\n`);
+              const deliv =
+                r.deliveryStatus === 'forwarded' && r.deliveredTo
+                  ? ` -> @${r.deliveredTo}`
+                  : r.deliveryStatus === 'acknowledged'
+                  ? ' [acked]'
+                  : r.status !== 'pending'
+                  ? ' [undelivered]'
+                  : '';
+              process.stdout.write(`${r.id} [${r.status}${deliv}] ${r.title} (${r.author || '—'}) ${r.filePath}\n`);
             }
           }
           return 0;
         }
-        process.stderr.write('Usage: tmpa prototype <list|show|register> ...\n');
+        process.stderr.write('Usage: tmpa prototype <list|show|register|pull|ack> ...\n');
+        return 1;
+      } finally {
+        repo.close();
+      }
+    }
+
+    case 'inbox': {
+      const sub = positional[1] ?? 'pull';
+      const root = requireRoot(cwd);
+      const repo = HubRepository.open(root);
+      try {
+        if (sub === 'pull') {
+          const limit = typeof flags.limit === 'string' ? Number(flags.limit) : 20;
+          const claim = flags.claim === true;
+          const claimBy = typeof flags.by === 'string' ? flags.by : 'lead';
+          const items = repo.pullOrchestratorInbox({ limit: Number.isFinite(limit) ? limit : 20, claim, claimBy });
+          if (asJson) {
+            process.stdout.write(JSON.stringify({ items, count: items.length }, null, 2) + '\n');
+          } else if (items.length === 0) {
+            process.stdout.write('No pending orchestrator inbox items.\n');
+          } else {
+            for (const item of items) {
+              process.stdout.write(`#${item.id} [${item.source}] (${item.fromActor}) ${item.text}\n`);
+            }
+          }
+          return 0;
+        }
+        if (sub === 'reply') {
+          const id = Number(positional[2] ?? flags.id);
+          const replyText = typeof flags.text === 'string' ? flags.text.trim() : '';
+          if (!Number.isSafeInteger(id) || !replyText) {
+            process.stderr.write('Usage: tmpa inbox reply <id> --text "..." [--by <actor>] [--json]\n');
+            return 1;
+          }
+          const resReply = repo.replyOrchestratorInbox({
+            id,
+            replyText,
+            repliedBy: typeof flags.by === 'string' ? flags.by : 'lead',
+          });
+          if (asJson) {
+            process.stdout.write(JSON.stringify(resReply, null, 2) + '\n');
+          } else {
+            process.stdout.write(`Replied to inbox #${resReply.item.id}\n`);
+          }
+          return 0;
+        }
+        process.stderr.write('Usage: tmpa inbox <pull|reply> ...\n');
         return 1;
       } finally {
         repo.close();

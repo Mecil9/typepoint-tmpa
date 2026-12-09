@@ -31,6 +31,7 @@ export interface ProjectConfig {
   mode?: HubOperationMode;
   goal?: string;
   autoDispatch?: boolean;
+  notifyOrchestratorOnReview?: boolean;
   currentMilestone?: string;
   autoDiscoverPrototypeReviews?: boolean;
   prototypeReviewPattern?: string;

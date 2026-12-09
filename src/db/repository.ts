@@ -58,6 +58,7 @@ import type {
   Project,
   ProjectState,
   PrototypeBlockFeedback,
+  PrototypeDeliveryStatus,
   PrototypeReview,
   PrototypeReviewStatus,
   PrototypeSectionRef,
@@ -1506,6 +1507,20 @@ export class HubRepository {
         )
         .run(replyText, repliedBy, ts, nextGrillJson, input.id);
 
+      // If this inbox item came from a prototype review that hasn't been acknowledged yet, mark it acknowledged!
+      if (existing.source === 'prototype_review' && existing.contextRef) {
+        const rev = this.getPrototypeReview(existing.contextRef);
+        if (rev && (rev.deliveryStatus === 'none' || rev.deliveryStatus === 'pending' || !rev.deliveryStatus)) {
+          this.db
+            .prepare(
+              `UPDATE prototype_reviews
+               SET delivery_status = 'acknowledged', delivery_by = ?, delivery_note = ?, delivery_at = ?, updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(repliedBy, replyText.slice(0, 240), ts, ts, rev.id);
+        }
+      }
+
       let chatMessage: ChatMessage | undefined;
       if (input.postToChat !== false) {
         const info = this.db
@@ -2574,6 +2589,11 @@ export class HubRepository {
     const id = String(r.id);
     const filePath = String(r.file_path);
     const fileName = basename(filePath) || 'index.html';
+    const rawDelivery = typeof r.delivery_status === 'string' ? r.delivery_status : 'none';
+    const deliveryStatus: PrototypeDeliveryStatus =
+      rawDelivery === 'pending' || rawDelivery === 'acknowledged' || rawDelivery === 'forwarded'
+        ? rawDelivery
+        : 'none';
     return {
       id,
       title: String(r.title),
@@ -2588,6 +2608,12 @@ export class HubRepository {
       sections: parseJson<PrototypeSectionRef[]>(String(r.sections_json ?? '[]'), []),
       reviewedBy: r.reviewed_by ? String(r.reviewed_by) : null,
       reviewedAt: r.reviewed_at == null ? null : Number(r.reviewed_at),
+      inboxId: r.inbox_id == null ? null : Number(r.inbox_id),
+      deliveryStatus,
+      deliveredTo: r.delivered_to ? String(r.delivered_to) : null,
+      deliveryBy: r.delivery_by ? String(r.delivery_by) : null,
+      deliveryNote: String(r.delivery_note ?? ''),
+      deliveryAt: r.delivery_at == null ? null : Number(r.delivery_at),
       updatedAt: Number(r.updated_at),
     };
   }
@@ -2665,6 +2691,16 @@ export class HubRepository {
       const sections = input.sections && input.sections.length > 0 ? input.sections : existing?.sections ?? [];
       const reviewedBy = keepReview ? existing.reviewedBy : existing?.reviewedBy ?? null;
       const reviewedAt = keepReview ? existing.reviewedAt : existing?.reviewedAt ?? null;
+      const inboxId = keepReview ? existing.inboxId ?? null : input.resetReview ? null : existing?.inboxId ?? null;
+      const deliveryStatus: PrototypeDeliveryStatus = keepReview
+        ? existing.deliveryStatus ?? 'none'
+        : input.resetReview
+        ? 'none'
+        : existing?.deliveryStatus ?? 'none';
+      const deliveredTo = keepReview ? existing.deliveredTo ?? null : input.resetReview ? null : existing?.deliveredTo ?? null;
+      const deliveryBy = keepReview ? existing.deliveryBy ?? null : input.resetReview ? null : existing?.deliveryBy ?? null;
+      const deliveryNote = keepReview ? existing.deliveryNote ?? '' : input.resetReview ? '' : existing?.deliveryNote ?? '';
+      const deliveryAt = keepReview ? existing.deliveryAt ?? null : input.resetReview ? null : existing?.deliveryAt ?? null;
       const blockNotesJson = JSON.stringify(blockNotes);
       const sectionsJson = JSON.stringify(sections);
 
@@ -2683,7 +2719,8 @@ export class HubRepository {
         JSON.stringify(existing.blockNotes) === blockNotesJson &&
         JSON.stringify(existing.sections) === sectionsJson &&
         existing.reviewedBy === reviewedBy &&
-        existing.reviewedAt === reviewedAt
+        existing.reviewedAt === reviewedAt &&
+        (existing.deliveryStatus ?? 'none') === deliveryStatus
       ) {
         return existing;
       }
@@ -2691,8 +2728,8 @@ export class HubRepository {
       this.db
         .prepare(
           `INSERT OR REPLACE INTO prototype_reviews
-             (id, title, author, file_path, summary, delivered_at, status, overall_note, block_notes_json, sections_json, reviewed_by, reviewed_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (id, title, author, file_path, summary, delivered_at, status, overall_note, block_notes_json, sections_json, reviewed_by, reviewed_at, inbox_id, delivery_status, delivered_to, delivery_by, delivery_note, delivery_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           rawId,
@@ -2707,6 +2744,12 @@ export class HubRepository {
           sectionsJson,
           reviewedBy,
           reviewedAt,
+          inboxId,
+          deliveryStatus,
+          deliveredTo,
+          deliveryBy,
+          deliveryNote,
+          deliveryAt,
           nowSec,
         );
 
@@ -2724,7 +2767,7 @@ export class HubRepository {
     overallNote?: string;
     blockNotes?: PrototypeBlockFeedback[];
     reviewedBy?: string;
-  }): { review: PrototypeReview; event: Event } {
+  }): { review: PrototypeReview; event: Event; inboxItem: OrchestratorInboxItem | null } {
     return this.transaction(() => {
       const existing = this.getPrototypeReview(input.id.trim());
       if (!existing) {
@@ -2743,22 +2786,6 @@ export class HubRepository {
               note: (b.note ?? '').trim(),
             }))
         : existing.blockNotes;
-
-      this.db
-        .prepare(
-          `UPDATE prototype_reviews
-           SET status = ?, overall_note = ?, block_notes_json = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(
-          input.status,
-          cleanOverall,
-          JSON.stringify(cleanBlocks),
-          input.status === 'pending' ? null : actor,
-          input.status === 'pending' ? null : nowSec,
-          nowSec,
-          existing.id,
-        );
 
       const tag =
         input.status === 'approved' ? '已确认·照建议' : input.status === 'changes_requested' ? '有意见' : '重开待确认';
@@ -2782,6 +2809,40 @@ export class HubRepository {
       }
       if (cleanOverall) parts.push(`总意见：${cleanOverall}`);
       if (blockSummaries.length > 0) parts.push(`逐题答案：${blockSummaries.join('；')}`);
+      const summaryText = parts.join(' | ');
+
+      let inboxItem: OrchestratorInboxItem | null = null;
+      if (input.status !== 'pending') {
+        inboxItem = this.enqueueOrchestratorInbox({
+          source: 'prototype_review',
+          fromActor: actor,
+          targetController: 'lead',
+          text: summaryText,
+          contextRef: existing.id,
+          ts: nowSec,
+        });
+      }
+
+      const nextDeliveryStatus: PrototypeDeliveryStatus = input.status === 'pending' ? 'none' : 'pending';
+      this.db
+        .prepare(
+          `UPDATE prototype_reviews
+           SET status = ?, overall_note = ?, block_notes_json = ?, reviewed_by = ?, reviewed_at = ?,
+               inbox_id = ?, delivery_status = ?, delivered_to = NULL, delivery_by = NULL, delivery_note = '', delivery_at = NULL,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.status,
+          cleanOverall,
+          JSON.stringify(cleanBlocks),
+          input.status === 'pending' ? null : actor,
+          input.status === 'pending' ? null : nowSec,
+          inboxItem?.id ?? null,
+          nextDeliveryStatus,
+          nowSec,
+          existing.id,
+        );
 
       const event = this.appendEventRow(
         normalizeEvent({
@@ -2790,11 +2851,89 @@ export class HubRepository {
           kind,
           to: existing.author || null,
           file: existing.filePath,
-          text: parts.join(' | '),
+          text: summaryText,
           task: null,
         }),
       );
-      return { review: this.getPrototypeReview(existing.id)!, event };
+      return { review: this.getPrototypeReview(existing.id)!, event, inboxItem };
+    });
+  }
+
+  /**
+   * List reviewed prototypes (approved or changes_requested) that have not yet been
+   * acknowledged or forwarded by the orchestrator. Ordered oldest-reviewed first.
+   */
+  listUndeliveredPrototypeReviews(): PrototypeReview[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM prototype_reviews
+         WHERE status IN ('approved', 'changes_requested')
+           AND COALESCE(delivery_status, 'none') IN ('none', 'pending')
+         ORDER BY COALESCE(reviewed_at, updated_at) ASC, id ASC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.rowToPrototypeReview(r));
+  }
+
+  /**
+   * Mark a reviewed prototype draft as acknowledged by the orchestrator or forwarded to a specific
+   * member/panel so the user can see directly in the Hub UI who received their feedback.
+   */
+  acknowledgePrototypeReview(input: {
+    idOrFile: string;
+    forwardedTo?: string | null;
+    note?: string;
+    by?: string;
+  }): { review: PrototypeReview; event: Event; inboxItem: OrchestratorInboxItem | null } {
+    return this.transaction(() => {
+      const existing = this.findPrototypeReviewByIdOrFile(input.idOrFile);
+      if (!existing) {
+        throw new RepositoryError('not_found', `Unknown prototype review: ${input.idOrFile}`);
+      }
+      const nowSec = Math.round((Date.now() / 1000) * 10) / 10;
+      const actor = input.by?.trim() || 'lead';
+      const target = input.forwardedTo?.trim() ? input.forwardedTo.trim().replace(/^@/, '') : null;
+      const cleanNote = (input.note ?? '').trim();
+      const nextDeliveryStatus: PrototypeDeliveryStatus = target ? 'forwarded' : 'acknowledged';
+
+      this.db
+        .prepare(
+          `UPDATE prototype_reviews
+           SET delivery_status = ?, delivered_to = ?, delivery_by = ?, delivery_note = ?, delivery_at = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(nextDeliveryStatus, target, actor, cleanNote, nowSec, nowSec, existing.id);
+
+      const fileLabel = basename(existing.filePath) || existing.filePath;
+      const statusPhrase = target ? `已转给 @${target}` : '总控已签收';
+      const eventText = `[原型转交] ${existing.title} (${fileLabel}) · ${statusPhrase}${cleanNote ? ` | ${cleanNote}` : ''}`;
+
+      let inboxItem: OrchestratorInboxItem | null = null;
+      if (existing.inboxId) {
+        const curInbox = this.getInboxItem(existing.inboxId);
+        if (curInbox && (curInbox.status === 'pending' || curInbox.status === 'processing')) {
+          this.db
+            .prepare(
+              `UPDATE orchestrator_inbox SET status = 'replied', reply_text = ?, replied_by = ?, replied_at = ? WHERE id = ?`,
+            )
+            .run(cleanNote ? `${statusPhrase}：${cleanNote}` : statusPhrase, actor, nowSec, curInbox.id);
+          inboxItem = this.getInboxItem(curInbox.id);
+        }
+      }
+
+      const event = this.appendEventRow(
+        normalizeEvent({
+          ts: nowSec,
+          who: actor,
+          kind: 'note',
+          to: target ?? (existing.author || null),
+          file: existing.filePath,
+          text: eventText,
+          task: null,
+        }),
+      );
+
+      return { review: this.getPrototypeReview(existing.id)!, event, inboxItem };
     });
   }
 

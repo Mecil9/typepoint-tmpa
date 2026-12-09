@@ -442,6 +442,7 @@ export interface FieldTestCard {
 }
 
 export type PrototypeReviewStatus = 'pending' | 'approved' | 'changes_requested';
+export type PrototypeDeliveryStatus = 'none' | 'pending' | 'acknowledged' | 'forwarded';
 
 export interface PrototypeSectionRef {
   id: string;
@@ -469,6 +470,12 @@ export interface PrototypeReview {
   sections: PrototypeSectionRef[];
   reviewedBy: string | null;
   reviewedAt: number | null;
+  inboxId?: number | null;
+  deliveryStatus?: PrototypeDeliveryStatus;
+  deliveredTo?: string | null;
+  deliveryBy?: string | null;
+  deliveryNote?: string;
+  deliveryAt?: number | null;
   updatedAt: number;
 }
 
@@ -739,7 +746,7 @@ export interface DeputyPulse {
   lastActions: DeputyActionRecord[];
 }
 
-export type InboxSource = 'chat' | 'issue' | 'kb' | 'verify_reject' | 'grill';
+export type InboxSource = 'chat' | 'issue' | 'kb' | 'verify_reject' | 'grill' | 'prototype_review' | 'field_test';
 export type InboxStatus = 'pending' | 'processing' | 'replied' | 'dismissed';
 
 export interface GrillQuestionCard {

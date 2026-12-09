@@ -450,6 +450,31 @@ export const MCP_TOOLS: McpToolDef[] = [
       required: ['idOrFile'],
     },
   },
+  {
+    name: 'tmpa_prototype_pull',
+    description: 'Pull reviewed prototype drafts (approved or changes_requested) that have not yet been acknowledged or forwarded by the orchestrator.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        root: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'tmpa_prototype_ack',
+    description: 'Mark a reviewed prototype draft as acknowledged by the orchestrator or forwarded to a specific panel/member so the Hub UI shows who received the feedback.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        root: { type: 'string' },
+        idOrFile: { type: 'string' },
+        forwardedTo: { type: 'string' },
+        note: { type: 'string' },
+        by: { type: 'string' },
+      },
+      required: ['idOrFile'],
+    },
+  },
 ];
 
 function resolveRepoRoot(args: Record<string, unknown>, defaultCwd: string): string {
@@ -972,6 +997,19 @@ export class TmpaMcpHandler {
         case 'tmpa_prototype_get': {
           const review = repo.findPrototypeReviewByIdOrFile(String(args.idOrFile ?? ''));
           return { review };
+        }
+        case 'tmpa_prototype_pull': {
+          const items = repo.listUndeliveredPrototypeReviews();
+          return { items, count: items.length };
+        }
+        case 'tmpa_prototype_ack': {
+          const ackRes = repo.acknowledgePrototypeReview({
+            idOrFile: String(args.idOrFile ?? args.id ?? ''),
+            forwardedTo: typeof args.forwardedTo === 'string' ? args.forwardedTo : null,
+            note: typeof args.note === 'string' ? args.note : '',
+            by: typeof args.by === 'string' ? args.by : 'lead',
+          });
+          return ackRes;
         }
         default:
           throw new Error(`Unknown tool: ${name}`);

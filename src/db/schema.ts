@@ -235,7 +235,7 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_status ON mailbox_messages(status, id);
 CREATE TABLE IF NOT EXISTS orchestrator_inbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts REAL NOT NULL,
-  source TEXT NOT NULL CHECK (source IN ('chat', 'issue', 'kb', 'verify_reject', 'grill')),
+  source TEXT NOT NULL CHECK (source IN ('chat', 'issue', 'kb', 'verify_reject', 'grill', 'prototype_review', 'field_test')),
   from_actor TEXT NOT NULL,
   target_controller TEXT NOT NULL CHECK (target_controller IN ('lead', 'deputy')),
   text TEXT NOT NULL,
@@ -283,6 +283,12 @@ CREATE TABLE IF NOT EXISTS prototype_reviews (
   sections_json TEXT NOT NULL DEFAULT '[]',
   reviewed_by TEXT,
   reviewed_at REAL,
+  inbox_id INTEGER,
+  delivery_status TEXT NOT NULL DEFAULT 'none',
+  delivered_to TEXT,
+  delivery_by TEXT,
+  delivery_note TEXT NOT NULL DEFAULT '',
+  delivery_at REAL,
   updated_at REAL NOT NULL
 );
 
@@ -343,12 +349,61 @@ function migrateProjectsRuntimeConstraint(db: DatabaseSync): void {
   }
 }
 
+function migrateOrchestratorInboxSourceConstraint(db: DatabaseSync): void {
+  const row = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'orchestrator_inbox'`)
+    .get() as { sql?: string } | undefined;
+  if (!row?.sql || (row.sql.includes("'prototype_review'") && row.sql.includes("'field_test'"))) {
+    return;
+  }
+
+  db.exec('PRAGMA foreign_keys = OFF;');
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    db.exec(`
+      CREATE TABLE orchestrator_inbox_migrated (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts REAL NOT NULL,
+        source TEXT NOT NULL CHECK (source IN ('chat', 'issue', 'kb', 'verify_reject', 'grill', 'prototype_review', 'field_test')),
+        from_actor TEXT NOT NULL,
+        target_controller TEXT NOT NULL CHECK (target_controller IN ('lead', 'deputy')),
+        text TEXT NOT NULL,
+        context_ref TEXT,
+        chat_message_id INTEGER,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'replied', 'dismissed')),
+        grill_card_json TEXT,
+        reply_text TEXT,
+        replied_by TEXT,
+        replied_at REAL
+      );
+    `);
+    db.exec(`
+      INSERT INTO orchestrator_inbox_migrated (id, ts, source, from_actor, target_controller, text, context_ref, chat_message_id, status, grill_card_json, reply_text, replied_by, replied_at)
+      SELECT id, ts, source, from_actor, target_controller, text, context_ref, chat_message_id, status, grill_card_json, reply_text, replied_by, replied_at FROM orchestrator_inbox;
+    `);
+    db.exec('DROP TABLE orchestrator_inbox;');
+    db.exec('ALTER TABLE orchestrator_inbox_migrated RENAME TO orchestrator_inbox;');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_inbox_status ON orchestrator_inbox(status, id);');
+    db.exec('COMMIT;');
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK;');
+    } catch {
+      // ignore rollback errors
+    }
+    throw error;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
 export function applySchema(db: DatabaseSync): void {
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec('PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA_SQL);
   migrateProjectsRuntimeConstraint(db);
+  migrateOrchestratorInboxSourceConstraint(db);
   ensureColumn(db, 'projects', 'max_concurrent_workers', 'INTEGER NOT NULL DEFAULT 3');
   ensureColumn(db, 'plan_items', 'depends_on_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, 'tasks', 'depends_on_json', "TEXT NOT NULL DEFAULT '[]'");
@@ -357,6 +412,12 @@ export function applySchema(db: DatabaseSync): void {
   ensureColumn(db, 'issues', 'effect', 'TEXT');
   ensureColumn(db, 'issues', 'kb_doc_id', 'TEXT');
   ensureColumn(db, 'issues', 'task_id', 'INTEGER');
+  ensureColumn(db, 'prototype_reviews', 'inbox_id', 'INTEGER');
+  ensureColumn(db, 'prototype_reviews', 'delivery_status', "TEXT NOT NULL DEFAULT 'none'");
+  ensureColumn(db, 'prototype_reviews', 'delivered_to', 'TEXT');
+  ensureColumn(db, 'prototype_reviews', 'delivery_by', 'TEXT');
+  ensureColumn(db, 'prototype_reviews', 'delivery_note', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'prototype_reviews', 'delivery_at', 'REAL');
   db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').run('schema_version', SCHEMA_VERSION);
   db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').run('next_task_id', '1');
 }
