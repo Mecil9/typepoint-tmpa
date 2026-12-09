@@ -57,27 +57,6 @@ export function readGitGraph(repoDir: string, repoName = 'main'): GitGraphPayloa
     }
   }
 
-  const logRaw = runGit(repoDir, [
-    'log',
-    '--all',
-    '-n',
-    '140',
-    '--format=%H%x1f%P%x1f%ct%x1f%an%x1f%s',
-  ]);
-  const commits: GitGraphPayload['commits'] = [];
-  for (const line of (logRaw ?? '').split('\n')) {
-    if (!line.trim()) continue;
-    const [sha, parentsStr, tsStr, author, subject] = line.split('\x1f');
-    if (!sha) continue;
-    commits.push([
-      sha,
-      parentsStr ? parentsStr.split(' ').filter(Boolean) : [],
-      Number(tsStr) || 0,
-      author || '',
-      subject || '',
-    ]);
-  }
-
   const wtRaw = runGit(repoDir, ['worktree', 'list', '--porcelain']);
   const worktrees: GitGraphPayload['worktrees'] = [];
   let cur: { path: string; sha: string; branch: string | null } | null = null;
@@ -92,6 +71,34 @@ export function readGitGraph(repoDir: string, repoName = 'main'): GitGraphPayloa
     }
   }
   if (cur) worktrees.push(cur);
+
+  // Include all real branches, tags, HEAD, plus any detached worktree HEADs while skipping internal checkpoint refs.
+  const extraShas = worktrees
+    .filter((w) => !w.branch && /^[0-9a-f]{7,40}$/i.test(w.sha))
+    .map((w) => w.sha);
+  const logArgs = ['--format=%H%x1f%P%x1f%ct%x1f%an%x1f%s'];
+  const logRaw = runGit(repoDir, ['log', '--branches', '--tags', 'HEAD', ...extraShas, '-n', '600', ...logArgs]);
+  // Always include recent trunk (`HEAD` / `main` / `master`) commits so the primary trunk lane is never crowded out.
+  const trunkRaw = runGit(repoDir, ['log', '--first-parent', 'HEAD', '-n', '80', ...logArgs]);
+
+  const seenCommitShas = new Set<string>();
+  const commits: GitGraphPayload['commits'] = [];
+  for (const rawBlock of [logRaw ?? '', trunkRaw ?? '']) {
+    for (const line of rawBlock.split('\n')) {
+      if (!line.trim()) continue;
+      const [sha, parentsStr, tsStr, author, subject] = line.split('\x1f');
+      if (!sha || seenCommitShas.has(sha)) continue;
+      seenCommitShas.add(sha);
+      commits.push([
+        sha,
+        parentsStr ? parentsStr.split(' ').filter(Boolean) : [],
+        Number(tsStr) || 0,
+        author || '',
+        subject || '',
+      ]);
+    }
+  }
+  commits.sort((a, b) => b[2] - a[2]);
 
   return {
     repo: repoName,
