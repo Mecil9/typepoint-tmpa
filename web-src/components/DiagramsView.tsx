@@ -21,7 +21,7 @@ export function DiagramsView({ lang, fetchDiagrams, onRedraw }: DiagramsViewProp
   const [configured, setConfigured] = useState(false);
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<string>('');
-  const [category, setCategory] = useState<'all' | 'diagram' | 'prototype'>('diagram');
+  const [folderFilter, setFolderFilter] = useState<string>('all');
   const [search, setSearch] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -29,17 +29,12 @@ export function DiagramsView({ lang, fetchDiagrams, onRedraw }: DiagramsViewProp
     setLoading(true);
     try {
       const payload = await fetchDiagrams();
-      setItems(payload.items);
-      setSources(payload.sources);
+      const diagItems = payload.items.filter((d) => (d.category ?? 'diagram') === 'diagram');
+      setItems(diagItems);
+      setSources(payload.sources.filter((s) => s.category === 'diagram'));
       setConfigured(payload.configured);
-      const hasDiagrams = payload.items.some((d) => (d.category ?? 'diagram') === 'diagram');
-      const initialCat = hasDiagrams ? 'diagram' : 'all';
-      setCategory((prev) => (prev === 'diagram' && !hasDiagrams ? 'all' : prev));
-      const candidates = initialCat === 'diagram'
-        ? payload.items.filter((d) => (d.category ?? 'diagram') === 'diagram')
-        : payload.items;
-      if (candidates.length > 0 && !candidates.some((d) => d.name === selected)) {
-        setSelected(candidates[0].name);
+      if (diagItems.length > 0 && !diagItems.some((d) => d.name === selected)) {
+        setSelected(diagItems[0].name);
       }
     } finally {
       setLoading(false);
@@ -50,27 +45,25 @@ export function DiagramsView({ lang, fetchDiagrams, onRedraw }: DiagramsViewProp
     void load();
   }, []);
 
-  const counts = useMemo(() => {
-    let diag = 0;
-    let proto = 0;
+  const folders = useMemo(() => {
+    const set = new Set<string>();
     for (const item of items) {
-      if (item.category === 'prototype') proto += 1;
-      else diag += 1;
+      if (item.folder) set.add(item.folder);
     }
-    return { all: items.length, diagram: diag, prototype: proto };
+    return Array.from(set).sort();
   }, [items]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return items.filter((d) => {
-      if (category !== 'all' && (d.category ?? 'diagram') !== category) return false;
+      if (folderFilter !== 'all' && (d.folder || '') !== folderFilter) return false;
       if (q) {
         const hay = `${d.title} ${d.name} ${d.relPath ?? ''} ${d.sourceLabel ?? ''} ${d.folder ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [items, category, search]);
+  }, [items, folderFilter, search]);
 
   const active = filtered.find((d) => d.name === selected) ?? filtered[0] ?? null;
 
@@ -118,10 +111,11 @@ export function DiagramsView({ lang, fetchDiagrams, onRedraw }: DiagramsViewProp
                 }}
               />
               <code>{s.path}</code>
-              <span style={{ color: 'var(--text-muted)' }}>
-                [{s.category === 'prototype' ? (lang === 'zh' ? '原型' : 'prototype') : lang === 'zh' ? '图' : 'diagram'}]
-                {s.exists ? '' : lang === 'zh' ? ' (目录不存在)' : ' (missing)'}
-              </span>
+              {!s.exists && (
+                <span style={{ color: 'var(--text-muted)' }}>
+                  {lang === 'zh' ? '(目录不存在)' : '(missing)'}
+                </span>
+              )}
             </div>
           ))}
         </div>
@@ -161,53 +155,56 @@ export function DiagramsView({ lang, fetchDiagrams, onRedraw }: DiagramsViewProp
                 gap: '8px',
               }}
             >
-              {(counts.diagram > 0 && counts.prototype > 0) && (
-                <div class="seg-row">
+              {folders.length > 0 && (
+                <div class="seg-row" style={{ flexWrap: 'wrap' }}>
                   <button
                     type="button"
-                    class={`fx-chip ${category === 'all' ? 'is-active' : ''}`}
-                    onClick={() => setCategory('all')}
+                    class={`fx-chip ${folderFilter === 'all' ? 'is-active' : ''}`}
+                    onClick={() => setFolderFilter('all')}
                   >
-                    {lang === 'zh' ? `全部 (${counts.all})` : `All (${counts.all})`}
+                    {lang === 'zh' ? `全部 (${items.length})` : `All (${items.length})`}
                   </button>
                   <button
                     type="button"
-                    class={`fx-chip ${category === 'diagram' ? 'is-active' : ''}`}
-                    onClick={() => setCategory('diagram')}
+                    class={`fx-chip ${folderFilter === '' ? 'is-active' : ''}`}
+                    onClick={() => setFolderFilter('')}
                   >
-                    {lang === 'zh' ? `图表 (${counts.diagram})` : `Diagrams (${counts.diagram})`}
+                    {lang === 'zh' ? '根目录' : 'Root'}
                   </button>
-                  <button
-                    type="button"
-                    class={`fx-chip ${category === 'prototype' ? 'is-active' : ''}`}
-                    onClick={() => setCategory('prototype')}
-                  >
-                    {lang === 'zh' ? `原型 (${counts.prototype})` : `Prototypes (${counts.prototype})`}
-                  </button>
+                  {folders.map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      class={`fx-chip ${folderFilter === f ? 'is-active' : ''}`}
+                      onClick={() => setFolderFilter(f)}
+                    >
+                      {f}
+                    </button>
+                  ))}
                 </div>
               )}
               <input
                 class="hud-search-input"
                 value={search}
                 onInput={(e) => setSearch((e.target as HTMLInputElement).value)}
-                placeholder={lang === 'zh' ? '搜索图名、子目录或原型…' : 'Search title, folder, or prototype…'}
+                placeholder={lang === 'zh' ? '搜索架构图、流程图或子目录…' : 'Search architecture diagram, flowchart, or folder…'}
               />
             </div>
           )}
           <div class="panel-body" style={{ gap: '8px' }}>
             {loading && items.length === 0 ? (
               <div style={{ color: 'var(--text-dim)', padding: '12px' }}>
-                {lang === 'zh' ? '正在扫描图与原型目录…' : 'Scanning diagram & prototype directories…'}
+                {lang === 'zh' ? '正在扫描图表目录…' : 'Scanning diagram directories…'}
               </div>
             ) : items.length === 0 ? (
               <div style={{ color: 'var(--text-dim)', padding: '12px', fontSize: '12px', lineHeight: 1.5 }}>
                 {lang === 'zh'
-                  ? '暂无图表/原型。请在右侧查看 .tmpa/config.json 配置说明。'
-                  : 'No diagrams or prototypes yet. See .tmpa/config.json setup guide on the right.'}
+                  ? '暂无架构图/流程图。请在右侧查看 .tmpa/config.json 配置说明。'
+                  : 'No diagrams yet. See .tmpa/config.json setup guide on the right.'}
               </div>
             ) : filtered.length === 0 ? (
               <div style={{ color: 'var(--text-dim)', padding: '12px', fontSize: '12px' }}>
-                {lang === 'zh' ? '没有匹配的图表或原型。' : 'No matching diagrams or prototypes.'}
+                {lang === 'zh' ? '没有匹配的图表。' : 'No matching diagrams.'}
               </div>
             ) : (
               filtered.map((d) => (
@@ -219,15 +216,7 @@ export function DiagramsView({ lang, fetchDiagrams, onRedraw }: DiagramsViewProp
                   <div class="task-card-top">
                     <b style={{ color: 'var(--accent-bright)' }}>{d.title}</b>
                     <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
-                      <span class={`badge ${d.category === 'prototype' ? 'working' : ''}`}>
-                        {d.category === 'prototype'
-                          ? lang === 'zh'
-                            ? '原型'
-                            : 'PROTO'
-                          : lang === 'zh'
-                            ? '图'
-                            : 'DIAG'}
-                      </span>
+                      {d.folder && <span class="badge">{d.folder}</span>}
                       {d.stale && <span class="badge verify">{uiT(lang, 'diagNeedsRedraw')}</span>}
                     </div>
                   </div>

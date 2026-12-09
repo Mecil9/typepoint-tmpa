@@ -985,7 +985,7 @@ export function App() {
                   fetchDiagrams={
                     staticFallback
                       ? async () => ({ items: [], sources: [], configured: false })
-                      : () => clientRef.current.fetchDiagrams()
+                      : () => clientRef.current.fetchDiagrams('diagram')
                   }
                   onRedraw={async (name) => {
                     if (!staticFallback) await clientRef.current.rerenderDiagram(name);

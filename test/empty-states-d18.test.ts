@@ -17,7 +17,6 @@ test('D18: Pages and Diagrams empty guides clearly state what is missing and whe
     assert.ok(diagGuide.missingWhat.includes('.html'));
     assert.ok(diagGuide.whereToConfig.includes('.tmpa/config.json'));
     assert.ok(diagGuide.configKeys.includes('diagramDirs'));
-    assert.ok(diagGuide.configKeys.includes('prototypeDirs'));
     assert.ok(diagGuide.snippet.includes('diagramDirs'));
   }
 });

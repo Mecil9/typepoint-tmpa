@@ -945,9 +945,10 @@ export async function startTmpaServer(
       );
       const rawCat = urlObj.searchParams.get('category');
       const category = rawCat === 'diagram' || rawCat === 'prototype' ? rawCat : 'all';
+      const matchingSources = category === 'all' ? sources : sources.filter((s) => s.category === category);
       sendJson(res, 200, {
         items: listDiagrams(sources, { category }),
-        sources: sources.map((s) => ({
+        sources: matchingSources.map((s) => ({
           id: s.id,
           label: s.label,
           path: s.configuredPath,
