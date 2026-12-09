@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
+import { getDiagramsEmptyGuide } from '../../src/core/emptyGuides.js';
 import type { DiagramItem, DiagramSourceMeta, Language } from '../../src/types.js';
 import { uiT } from '../lib/i18n.js';
 
@@ -77,17 +78,20 @@ export function DiagramsView({ lang, fetchDiagrams, onRedraw }: DiagramsViewProp
     }
   };
 
+  const guide = getDiagramsEmptyGuide(lang);
+
   const renderEmptyGuide = () => (
     <div style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '12px', color: 'var(--text-dim)' }}>
-      <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-primary)' }}>
-        {lang === 'zh'
-          ? '尚未发现任何 HTML 架构图或界面原型'
-          : 'No HTML Diagrams or UI Prototypes Found'}
-      </div>
-      <div style={{ fontSize: '12px', lineHeight: 1.6, maxWidth: '640px' }}>
-        {lang === 'zh'
-          ? '缺少 HTML 图表或原型文件。tmpa 默认扫描项目根目录下的 docs/ 与 diagrams/；如果图表或原型位于其他目录（支持多目录递归扫描，以及指向根目录之内的软链），请在 .tmpa/config.json（或根目录 tmpa.config.json）中配置 diagramDirs / prototypeDirs：'
-          : 'No HTML diagram or prototype files were found. By default tmpa scans docs/ and diagrams/ under the project root. To scan external or nested directories (recursively, including symlinks inside each configured root), configure diagramDirs and prototypeDirs in .tmpa/config.json (or tmpa.config.json):'}
+      <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text-primary)' }}>{guide.title}</div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: '680px', fontSize: '12.5px', lineHeight: 1.65 }}>
+        <div>
+          <strong style={{ color: 'var(--warn)' }}>{lang === 'zh' ? '缺少什么：' : 'What is missing: '}</strong>
+          <span>{guide.missingWhat}</span>
+        </div>
+        <div>
+          <strong style={{ color: 'var(--accent-bright)' }}>{lang === 'zh' ? '去哪里配：' : 'Where to configure: '}</strong>
+          <span>{guide.whereToConfig}</span>
+        </div>
       </div>
       {sources.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11px', fontFamily: 'var(--font-mono)' }}>
@@ -127,14 +131,9 @@ export function DiagramsView({ lang, fetchDiagrams, onRedraw }: DiagramsViewProp
           border: '1px solid var(--border-subtle)',
           borderRadius: '6px',
         }}
-      >{`{
-  "diagramDirs": [
-    { "name": "architecture", "path": "/path/to/diagrams" }
-  ],
-  "prototypeDirs": [
-    { "name": "ui-prototype", "path": "/path/to/prototypes" }
-  ]
-}`}</pre>
+      >
+        {guide.snippet}
+      </pre>
     </div>
   );
 

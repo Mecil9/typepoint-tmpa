@@ -971,6 +971,11 @@ export function App() {
                   pages={displayData.pageProgress ?? []}
                   paneHealth={displayData.paneHealth}
                   lang={lang}
+                  fetchPrototypes={
+                    staticFallback
+                      ? undefined
+                      : () => clientRef.current.fetchDiagrams('prototype')
+                  }
                 />
               )}
 
